@@ -6,7 +6,7 @@ This folder was generalised before it entered the public history. The serving ho
 |---|---|---|
 | Home-directory paths (models, venv, scripts, logs) | `download-flash-next.sh`, both run scripts, both systemd units | `/opt/flash-next/...` |
 | Service user and group | both systemd units | `flashnext` |
-| The two nodes' QSFP link addresses | run scripts, download script | `HEAD_IP` / `WORKER_IP`, required environment variables (set them in the units with `Environment=` or an `EnvironmentFile=`) |
+| The two nodes' QSFP link addresses | run scripts (including the preflight address checks), download script | `HEAD_IP` / `WORKER_IP`, required environment variables, supplied to the units through `EnvironmentFile=/opt/flash-next/flash-next.env` (see `flash-next.env.example`) |
 | The API bind address | head run script, head unit comment, `bench/decode-bench.py` | `API_BIND` (default 127.0.0.1); the benchmark takes `BENCH_URL` |
 | Image tag and labels | Dockerfile, run scripts, PROVENANCE.json | `vllm-ray:26.10`, `org.flashnext.*` |
 | A reference to the private source repository | PROVENANCE.json | removed |

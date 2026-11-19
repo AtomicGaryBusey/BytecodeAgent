@@ -10,7 +10,7 @@ MODELS=/opt/flash-next/models
 HEAD=${HEAD_IP}
 SELF=${WORKER_IP}
 
-ip -4 addr show | grep -q '10\.100\.224\.2' || {
+ip -4 addr show | grep -qF "inet ${WORKER_IP}/" || {
   echo "FATAL: ${WORKER_IP} absent -- QSFP link not configured yet" >&2; exit 1; }
 [ -f "$MODELS/qwen3.8-flash-next-nvfp4/config.json" ] || {
   echo "FATAL: weights not synced to Spark 2 yet" >&2; exit 1; }

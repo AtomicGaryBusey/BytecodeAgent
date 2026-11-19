@@ -58,7 +58,7 @@ EXTRA=""
 [ -f "$MODELS/qwen3.8-flash-next-nvfp4/config.json" ] || {
   echo "FATAL: weights missing at $MODELS/qwen3.8-flash-next-nvfp4" >&2; exit 1; }
 
-ip -4 addr show | grep -q '10\.100\.224\.1' || {
+ip -4 addr show | grep -qF "inet ${HEAD_IP}/" || {
   echo "FATAL: ${HEAD_IP} absent -- QSFP link not configured yet" >&2; exit 1; }
 # Jumbo path check: the 2026-10-30 reboot silently reverted both ends to MTU
 # 1500. Fixed persistently 2026-11-16 (/etc/netplan/99-zz-qsfp-mtu.yaml on both
