@@ -25,8 +25,10 @@ MTP position-1 acceptance ~90%. TTFT ~0.25 s on short prompts, ~3.8 s on 8k-toke
 GPU clocks were not capped for these runs.
 
 **The full eval run** (functions 224/224, hex functions 16/16, apps 96/96, hex programs 16/16)
-finished on 2026-11-25. vLLM finished 687 requests, 129 of them over 32 minutes, with 0
-aborts or engine errors and no proxy timeouts.
+finished on 2026-11-25: 711 scored attempts on the client side (functions 469, hex functions
+32, apps 159, hex programs 51) plus a 5-call smoke check. vLLM's own counters, which reset at
+each server restart, cover the last restart (2026-11-22 ~16:33 PST) to the end: 687 requests
+finished, 129 of them over 32 minutes, with 0 aborts or engine errors and no proxy timeouts.
 
 ## What the eval talked to
 
@@ -38,8 +40,8 @@ aborts or engine errors and no proxy timeouts.
   Reasoning parser `mimo`: reasoning arrives in `reasoning_content`, `content` holds only the
   answer. Tool parser `mimo` returns proper `tool_calls`.
 - Sampling: the checkpoint's generation_config (temperature 1.0, top_p 0.95). No override.
-- max-model-len 131072 (native is 1M). Proxy request timeout 3600 s. Parallelism per battery
-  (see "Parallelism" below).
+- max-model-len 131072 (native is 1M). Proxy `--request_timeout` 3600 s (an idle timeout for
+  streams, see "Parallelism" below). Parallelism per battery.
 
 ## Model
 
@@ -82,21 +84,30 @@ checkpoint's own quantization_config), `--mamba-cache-mode` (no Mamba layers),
   from 1 to 8 streams at 9 GiB KV.
 - Arm an alert below the kill line (we used 114-115 GiB, checked every 10-15 s) for any long run.
 
-## Parallelism: the proxy timeout is the limit, not KV
+## Parallelism and the proxy timeout
 
-An output of N tokens must finish within the proxy's 3600 s timeout, so it needs at least
-N / 3600 tok/s per stream:
+**The 3600 s proxy timeout does not cap a streamed call's length.** LiteLLM passes
+`--request_timeout` to httpx as `Timeout(3600)`, which sets the connect, read, write and pool
+timeouts separately: the read timeout applies to each wait for the next chunk, not to the whole
+response. A streamed call keeps sending chunks, so it is cut only if it goes 3600 s without one.
+(A non-streamed call waits for the whole body in one read, so for it the timeout does act as a
+total.) Measured on the client: hex programs at 2 parallel had a median call of 3,673 s, the 8
+longest ran 3,960-4,048 s, and one first text arrived at 3,734 s, with no call cut.
 
-| Output budget | Needs per stream | Max streams (from the table above) |
+The parallelism was chosen as if the timeout were a total, which kept every call well inside it:
+
+| Output budget | Would need per stream (3600 s total) | Max streams (from the table above) |
 |---|---|---|
 | 81,920 tokens (apps, hex programs) | 22.8 tok/s | 2 |
 | 49,152 tokens | 13.7 tok/s | 4 |
 | 32,768 tokens | 9.1 tok/s | 8 |
 
-Per-stream rates in the table are for short contexts; decode slows as a long thinking
-output grows, so keep a margin. The run used functions at 4, hex functions at 4, apps and hex
-programs at 2. Note: the eval harness caps its own worker pool at `min(--jobs, 4)`, so
-`--jobs 8` gives 4.
+Since scoring is by token budget, not wall time, more parallelism would not have changed the
+scores. For streamed calls the real limits are KV capacity (3.2 full 131k requests at 6 GiB) and
+how long you are willing to wait. Per-stream rates in the table are for short contexts; decode
+slows as a long thinking output grows. The run used functions at 2 (at 4 after a server
+restart on 2026-11-22), hex functions at 4, and apps and hex programs at 2. Note: the eval
+harness caps its own worker pool at `min(--jobs, 4)`, so `--jobs 8` gives 4.
 
 ## Downloading: disable hf-xet for big pulls
 
