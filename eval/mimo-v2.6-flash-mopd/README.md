@@ -22,7 +22,7 @@ prompts, 1024-token outputs):
 | Per stream tok/s | 38.0 | 28.4 | 19.8 | 13.5 |
 
 MTP position-1 acceptance ~90%. TTFT ~0.25 s on short prompts, ~3.8 s on 8k-token prompts.
-GPU clocks were not capped for these runs.
+GPU clocks were capped (`nvidia-smi -lgc 300,2000`) on both nodes for all runs, as for Flash-Next.
 
 **The full eval run** (functions 224/224, hex functions 16/16, apps 96/96, hex programs 16/16)
 finished on 2026-11-25: 711 scored attempts on the client side (functions 469, hex functions
