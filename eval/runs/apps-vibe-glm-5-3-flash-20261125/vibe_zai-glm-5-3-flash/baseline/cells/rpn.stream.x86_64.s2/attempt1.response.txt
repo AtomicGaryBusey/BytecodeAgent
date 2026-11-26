@@ -1,0 +1,313 @@
+```asm
+# rpn: evaluate one Reverse Polish Notation expression per input line.
+# Freestanding x86-64 Linux: raw syscalls only, entry at _start, exit status 0.
+
+.globl _start
+
+.equ SYS_READ,  0
+.equ SYS_WRITE, 1
+.equ SYS_EXIT,  60
+
+# character constants
+.equ CH_TAB,   9
+.equ CH_LF,    10
+.equ CH_SPACE, 32
+.equ CH_PCT,   37              # %
+.equ CH_STAR,  42              # *
+.equ CH_PLUS,  43              # +
+.equ CH_MINUS, 45              # -
+.equ CH_SLASH, 47              # /
+.equ CH_ZERO,  48              # '0'
+.equ CH_NINE,  57              # '9'
+
+.equ IN_CAP,      65536        # maximum input size
+.equ STACK_SLOTS, 65536        # value stack capacity (slots of 8 bytes)
+
+.text
+
+# ---------------------------------------------------------------- read all input
+_start:
+    xor     r12d, r12d              # r12 = total bytes read
+rd_loop:
+    mov     eax, SYS_READ
+    xor     edi, edi                # fd 0
+    lea     rsi, [rip + inbuf]
+    add     rsi, r12
+    mov     edx, IN_CAP
+    sub     rdx, r12                # remaining capacity
+    syscall
+    test    rax, rax
+    jz      rd_done                 # 0 = end of input
+    js      rd_done                 # errors treated as EOF (cannot happen)
+    add     r12, rax
+    jmp     rd_loop
+
+rd_done:
+    lea     r13, [rip + inbuf]
+    add     r13, r12                # r13 = one past last input byte
+    lea     r15, [rip + inbuf]      # r15 = cursor
+main_loop:
+    cmp     r15, r13
+    jae     exit_ok
+    call    eval_line               # evaluates line at r15, advances r15
+    jmp     main_loop
+
+exit_ok:
+    xor     edi, edi
+    mov     eax, SYS_EXIT
+    syscall
+
+# ---------------------------------------------------------------- helpers
+# pop two values: b (top) -> rax, a -> rdx. CF set if fewer than two values.
+pop2:
+    cmp     r14, 2
+    jb      pop2_short
+    dec     r14
+    mov     rax, [valuestack + r14*8]
+    dec     r14
+    mov     rdx, [valuestack + r14*8]
+    clc
+    ret
+pop2_short:
+    stc
+    ret
+
+# skip to the end of the current line (consumes the newline if present)
+skip_to_eol:
+    cmp     r15, r13
+    jae     ste_done
+    movzx   eax, byte ptr [r15]
+    inc     r15
+    cmp     al, CH_LF
+    jne     skip_to_eol
+ste_done:
+    ret
+
+# print rax (signed 64-bit) in decimal followed by newline.
+# clobbers rax, rsi, rdx, rdi, r8, r11; preserves r13-r15, r12.
+print_num:
+    test    rax, rax
+    jnz     pn_nonzero
+    lea     rsi, [rip + decbuf]     # zero case: "0\n"
+    mov     byte ptr [rsi], CH_ZERO
+    jmp     pn_emit
+pn_nonzero:
+    xor     r8d, r8d                # r8 = negative flag
+    test    rax, rax
+    jns     pn_mag
+    mov     r8d, 1
+    neg     rax                     # INT64_MIN -> its magnitude as unsigned
+pn_mag:
+    lea     rsi, [rip + decbuf]
+    add     rsi, 20                 # fill digits backwards from decbuf+20
+    mov     r11d, 10
+pn_loop:
+    xor     edx, edx
+    div     r11
+    add     dl, CH_ZERO
+    mov     [rsi], dl
+    dec     rsi
+    test    rax, rax
+    jnz     pn_loop
+    test    r8d, r8d
+    jz      pn_pos
+    mov     byte ptr [rsi], CH_MINUS # sign goes right before the digits
+    jmp     pn_emit
+pn_pos:
+    inc     rsi
+pn_emit:
+    lea     rdx, [rip + decbuf]
+    add     rdx, 22                 # digits .. newline at decbuf+21
+    sub     rdx, rsi                # length (includes newline)
+    mov     edi, 1
+    mov     eax, SYS_WRITE
+    syscall
+    ret
+
+# ---------------------------------------------------------------- line evaluation
+# r14 = value stack depth, r15 = cursor, r13 = end of input.
+eval_line:
+    xor     r14d, r14d              # empty stack at start of each line
+token_loop:
+    cmp     r15, r13
+    jae     line_end                # reached end of input -> end of line
+    movzx   eax, byte ptr [r15]
+    cmp     al, CH_TAB
+    je      sep_skip
+    cmp     al, CH_SPACE
+    je      sep_skip
+    cmp     al, CH_LF
+    je      line_end
+    mov     r10, r15                # start of token
+scan_end:
+    cmp     r15, r13
+    jae     tok_done
+    movzx   eax, byte ptr [r15]
+    cmp     al, CH_TAB
+    je      tok_done
+    cmp     al, CH_SPACE
+    je      tok_done
+    cmp     al, CH_LF
+    je      tok_done
+    inc     r15
+    jmp     scan_end
+tok_done:
+    mov     rcx, r15
+    sub     rcx, r10                # token length
+    movzx   eax, byte ptr [r10]     # first byte
+    cmp     rcx, 1
+    je      single_char
+    jmp     try_literal
+
+sep_skip:
+    inc     r15
+    jmp     token_loop
+
+single_char:
+    # length-1 token: operator, single digit literal, or invalid
+    cmp     al, CH_PCT
+    je      op_mod
+    cmp     al, CH_STAR
+    je      op_mul
+    cmp     al, CH_PLUS
+    je      op_add
+    cmp     al, CH_MINUS
+    je      op_sub
+    cmp     al, CH_SLASH
+    je      op_div
+    cmp     al, CH_ZERO
+    jb      line_err
+    cmp     al, CH_NINE
+    ja      line_err
+    sub     eax, CH_ZERO            # rax = digit value 0..9
+    jmp     push_val
+
+try_literal:
+    # token [r10, r15): optional '-' then 1..18 decimal digits, else invalid
+    xor     eax, eax                # accumulator
+    mov     rcx, r10
+    xor     r11d, r11d              # digit count
+    xor     r8d, r8d                # sign flag
+    cmp     byte ptr [rcx], CH_MINUS
+    jne     lit_loop
+    mov     r8d, 1
+    inc     rcx
+lit_loop:
+    cmp     rcx, r15
+    jae     lit_end
+    movzx   r9d, byte ptr [rcx]
+    sub     r9d, CH_ZERO
+    cmp     r9d, 9
+    ja      line_err
+    inc     r11
+    cmp     r11, 18
+    ja      line_err                # 19 or more digits: invalid
+    imul    rax, rax, 10
+    add     rax, r9
+    inc     rcx
+    jmp     lit_loop
+lit_end:
+    test    r11, r11
+    jz      line_err                # no digits (cannot happen here, safety)
+    test    r8, r8
+    jz      push_val
+    neg     rax
+    jmp     push_val
+
+push_val:
+    mov     [valuestack + r14*8], rax
+    inc     r14
+    jmp     token_loop
+
+op_add:
+    call    pop2
+    jc      line_err
+    add     rdx, rax                # a + b (wraps mod 2^64)
+    mov     rax, rdx
+    jmp     push_val
+
+op_sub:
+    call    pop2
+    jc      line_err
+    sub     rdx, rax                # a - b (wraps mod 2^64)
+    mov     rax, rdx
+    jmp     push_val
+
+op_mul:
+    call    pop2
+    jc      line_err
+    imul    rdx, rax                # a * b (wraps mod 2^64)
+    mov     rax, rdx
+    jmp     push_val
+
+# shared guard for / and %: rcx = b, rax = rdx = a.
+# rdx is doubled: no carry -> a >= 0; carry and nonzero -> a < 0, not min;
+# carry and zero -> a == INT64_MIN, then b == -1 is an error.
+divmod_guard:
+    mov     rcx, rax                # rcx = b
+    mov     rax, rdx                # rax = a
+    test    rcx, rcx
+    jz      line_err                # b == 0: error
+    add     rdx, rdx                # test a == INT64_MIN
+    jnc     1f
+    jnz     1f
+    cmp     rcx, -1
+    je      line_err                # INT64_MIN / -1: error
+1:
+    cqo
+    idiv    rcx                     # safe: no faulting cases remain
+    ret
+
+op_div:
+    call    pop2
+    jc      line_err
+    call    divmod_guard
+    jmp     push_val                # rax = quotient (truncated toward zero)
+
+op_mod:
+    call    pop2
+    jc      line_err
+    call    divmod_guard
+    mov     rax, rdx                # remainder, sign of a
+    jmp     push_val
+
+line_end:
+    cmp     r14, 1
+    jne     line_err                # stack must hold exactly one value
+    mov     rax, qword ptr [rip + valuestack]
+    call    print_num
+    jmp     consume_nl
+
+line_err:
+    lea     rsi, [rip + err_msg]
+    mov     edx, 6
+    mov     edi, 1
+    mov     eax, SYS_WRITE
+    syscall
+    call    skip_to_eol             # rest of the line is ignored
+
+consume_nl:
+    cmp     r15, r13
+    jae     eval_done
+    cmp     byte ptr [r15], CH_LF
+    jne     eval_done
+    inc     r15
+eval_done:
+    ret
+
+# ---------------------------------------------------------------- data
+.section .rodata
+err_msg:
+    .ascii "error\n"
+
+.section .data
+decbuf:                             # 21 digit slots, newline at decbuf+21
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    .byte 10                        # '\n'
+
+.section .bss
+inbuf:
+    .space IN_CAP
+valuestack:
+    .space STACK_SLOTS * 8
+```

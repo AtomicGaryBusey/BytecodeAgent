@@ -1,0 +1,513 @@
+```asm
+// json_lint — static AArch64 (ARMv8-A) JSON validator, no libc, no CRT.
+// Reads all of stdin into a .bss buffer, validates one RFC 8259 JSON
+// document, prints "ok\n" (exit 0) or "error at N\n" (exit 1).
+
+.equ SYS_READ,      63
+.equ SYS_WRITE,     64
+.equ SYS_EXIT,      93
+.equ FD_IN,         0
+.equ FD_OUT,        1
+.equ BUF_SIZE,      65536
+
+// character constants used below
+.equ CH_SPACE,      0x20
+.equ CH_TAB,        0x09
+.equ CH_LF,         0x0a
+.equ CH_CR,         0x0d
+.equ CH_QUOTE,      0x22
+.equ CH_COMMA,      0x2c
+.equ CH_MINUS,      0x2d
+.equ CH_DOT,        0x2e
+.equ CH_DIG0,       0x30
+.equ CH_DIG9,       0x39
+.equ CH_COLON,      0x3a
+.equ CH_LSA,        0x41      // 'A'
+.equ CH_LSF,        0x46      // 'F'
+.equ CH_BSLASH,     0x5c
+.equ CH_LSB,        0x5b      // '['
+.equ CH_RSB,        0x5d      // ']'
+.equ CH_USA,        0x61      // 'a'
+.equ CH_B,          0x62      // 'b'
+.equ CH_USF,        0x66      // 'f'
+.equ CH_N,          0x6e      // 'n'
+.equ CH_R,          0x72      // 'r'
+.equ CH_S,          0x73      // 's'
+.equ CH_T,          0x74      // 't'
+.equ CH_U,          0x75      // 'u'
+.equ CH_LCB,        0x7b      // '{'
+.equ CH_RCB,        0x7d      // '}'
+
+// global registers:
+//   x19 = input buffer base
+//   x20 = input length (bytes read)
+//   x21 = current parse position
+// x9-x14 are scratch. Deep values use the machine stack (bl/ret frames).
+
+.section .bss
+.align 4
+buf:
+.zero BUF_SIZE
+
+.section .rodata
+lit_true:
+.ascii "true"
+lit_false:
+.ascii "false"
+lit_null:
+.ascii "null"
+msg_ok:
+.ascii "ok\n"
+msg_err:
+.ascii "error at "
+msg_nl:
+.ascii "\n"
+
+.text
+.globl _start
+_start:
+    adrp    x19, buf
+    add     x19, x19, :lo12:buf
+    mov     x20, #0                  // total bytes read
+read_loop:
+    mov     x0, #FD_IN
+    add     x1, x19, x20             // append at end
+    mov     x2, #0x10000             // 65536
+    sub     x2, x2, x20              // remaining space
+    mov     x8, #SYS_READ
+    svc     #0
+    cbz     x0, read_done            // 0 = end of input
+    add     x20, x20, x0
+    b       read_loop
+read_done:
+    mov     x21, #0                  // parse position
+    bl      parse_document
+    // valid: print "ok\n" and exit 0
+    adrp    x0, msg_ok
+    add     x0, x0, :lo12:msg_ok
+    mov     x1, #3
+    bl      write_out
+    mov     x0, #0
+    mov     x8, #SYS_EXIT
+    svc     #0
+
+// document = ws value ws, nothing else
+parse_document:
+    stp     x29, x30, [sp, #-16]!
+    bl      parse_value
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    pd_done                  // reached end of input
+    b       fail                     // trailing bytes
+pd_done:
+    ldp     x29, x30, [sp], #16
+    ret
+
+// skip whitespace; advances x21
+skip_ws:
+    cmp     x21, x20
+    b.hs    sw_done
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_SPACE
+    b.eq    sw_next
+    cmp     w9, #CH_TAB
+    b.eq    sw_next
+    cmp     w9, #CH_LF
+    b.eq    sw_next
+    cmp     w9, #CH_CR
+    b.eq    sw_next
+    b       sw_done
+sw_next:
+    add     x21, x21, #1
+    b       skip_ws
+sw_done:
+    ret
+
+// match a literal: x9 = string address, x10 = length.
+// Compares input at x21; on mismatch or EOF fails with the exact
+// position of the offending byte; on success advances x21 by x10.
+match_lit:
+    mov     x11, #0
+ml_loop:
+    add     x12, x21, x11
+    cmp     x12, x20
+    b.hs    ml_fail
+    ldrb    w13, [x19, x12]
+    ldrb    w14, [x9, x11]
+    cmp     w13, w14
+    b.ne    ml_fail
+    add     x11, x11, #1
+    cmp     x11, x10
+    b.lo    ml_loop
+    add     x21, x21, x10
+    ret
+ml_fail:
+    add     x21, x21, x11
+    b       fail
+
+// value = object | array | string | number | true | false | null
+parse_value:
+    stp     x29, x30, [sp, #-16]!
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    pv_fail                  // EOF where a value is required
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_LCB
+    b.eq    pv_obj
+    cmp     w9, #CH_LSB
+    b.eq    pv_arr
+    cmp     w9, #CH_QUOTE
+    b.eq    pv_str
+    cmp     w9, #CH_T                // 't' -> true
+    b.eq    pv_true
+    cmp     w9, #CH_F                // 'f' -> false
+    b.eq    pv_false
+    cmp     w9, #CH_N                // 'n' -> null
+    b.eq    pv_null
+    cmp     w9, #CH_MINUS            // '-' -> number
+    b.eq    pv_num
+    cmp     w9, #CH_DIG0
+    b.lo    pv_fail
+    cmp     w9, #CH_DIG9
+    b.hi    pv_fail
+    // fall through: digit -> number
+pv_num:
+    bl      parse_number
+    b       pv_done
+pv_obj:
+    bl      parse_object
+    b       pv_done
+pv_arr:
+    bl      parse_array
+    b       pv_done
+pv_str:
+    bl      parse_string
+    b       pv_done
+pv_true:
+    adrp    x9, lit_true
+    add     x9, x9, :lo12:lit_true
+    mov     x10, #4
+    bl      match_lit
+    b       pv_done
+pv_false:
+    adrp    x9, lit_false
+    add     x9, x9, :lo12:lit_false
+    mov     x10, #5
+    bl      match_lit
+    b       pv_done
+pv_null:
+    adrp    x9, lit_null
+    add     x9, x9, :lo12:lit_null
+    mov     x10, #4
+    bl      match_lit
+pv_done:
+    ldp     x29, x30, [sp], #16
+    ret
+pv_fail:
+    ldp     x29, x30, [sp], #16
+    b       fail
+
+// string = '"' chars '"'; leaf function (never returns on failure)
+parse_string:
+    cmp     x21, x20
+    b.hs    fail
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_QUOTE
+    b.ne    fail
+    add     x21, x21, #1
+ps_loop:
+    cmp     x21, x20
+    b.hs    fail                     // unterminated string: error at len
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_QUOTE
+    b.eq    ps_close
+    cmp     w9, #CH_BSLASH
+    b.eq    ps_escape
+    cmp     w9, #CH_SPACE
+    b.lo    fail                     // control byte inside string
+    add     x21, x21, #1
+    b       ps_loop
+ps_escape:
+    add     x21, x21, #1             // consume backslash
+    cmp     x21, x20
+    b.hs    fail
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_QUOTE
+    b.eq    ps_esc_ok
+    cmp     w9, #CH_BSLASH
+    b.eq    ps_esc_ok
+    cmp     w9, #0x2f                // '/'
+    b.eq    ps_esc_ok
+    cmp     w9, #CH_B                // 'b'
+    b.eq    ps_esc_ok
+    cmp     w9, #CH_F                // 'f'
+    b.eq    ps_esc_ok
+    cmp     w9, #CH_N                // 'n'
+    b.eq    ps_esc_ok
+    cmp     w9, #CH_R                // 'r'
+    b.eq    ps_esc_ok
+    cmp     w9, #CH_T                // 't'
+    b.eq    ps_esc_ok
+    cmp     w9, #CH_U                // 'u'
+    b.eq    ps_uesc
+    b       fail                     // invalid escape character
+ps_uesc:
+    add     x21, x21, #1             // consume 'u'
+    mov     x10, #4
+ps_hex:
+    cmp     x10, #0
+    b.eq    ps_loop
+    cmp     x21, x20
+    b.hs    fail
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_DIG0
+    b.lo    fail
+    cmp     w9, #CH_DIG9
+    b.ls    ps_hex_ok
+    cmp     w9, #CH_LSA
+    b.lo    fail
+    cmp     w9, #CH_LSF
+    b.ls    ps_hex_ok
+    cmp     w9, #CH_USA
+    b.lo    fail
+    cmp     w9, #CH_USF
+    b.hi    fail
+ps_hex_ok:
+    add     x21, x21, #1
+    sub     x10, x10, #1
+    b       ps_hex
+ps_esc_ok:
+    add     x21, x21, #1
+    b       ps_loop
+ps_close:
+    add     x21, x21, #1
+    ret
+
+// number = '-'? int frac? exp?
+parse_number:
+    stp     x29, x30, [sp, #-16]!
+    cmp     x21, x20
+    b.hs    pn_fail
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_MINUS
+    b.ne    pn_first
+    add     x21, x21, #1
+    cmp     x21, x20
+    b.hs    pn_fail                  // '-' with no digits: error at len
+    ldrb    w9, [x19, x21]
+pn_first:
+    cmp     w9, #CH_DIG0
+    b.eq    pn_zero
+    cmp     w9, #CH_DIG0
+    b.lo    pn_fail
+    cmp     w9, #CH_DIG9
+    b.hi    pn_fail
+    add     x21, x21, #1             // first digit 1-9
+pn_int:
+    cmp     x21, x20
+    b.hs    pn_frac
+    ldrb    w9, [x19, x21]
+    sub     w10, w9, #CH_DIG0
+    cmp     w10, #9
+    b.hi    pn_frac
+    add     x21, x21, #1
+    b       pn_int
+pn_zero:
+    add     x21, x21, #1             // consumed '0'
+    cmp     x21, x20
+    b.hs    pn_frac
+    ldrb    w9, [x19, x21]
+    sub     w10, w9, #CH_DIG0
+    cmp     w10, #9
+    b.hi    pn_frac
+    b       pn_fail                  // leading zero: error at this digit
+pn_frac:
+    cmp     x21, x20
+    b.hs    pn_exp
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_DOT
+    b.ne    pn_exp
+    add     x21, x21, #1             // consume '.'
+    bl      require_digit            // at least one digit ('1.' -> at '.'
+                                            // +1 end: error at 2)
+    add     x21, x21, #1
+pn_fracloop:
+    cmp     x21, x20
+    b.hs    pn_exp
+    ldrb    w9, [x19, x21]
+    sub     w10, w9, #CH_DIG0
+    cmp     w10, #9
+    b.hi    pn_exp
+    add     x21, x21, #1
+    b       pn_fracloop
+pn_exp:
+    cmp     x21, x20
+    b.hs    pn_done
+    ldrb    w9, [x19, x21]
+    cmp     w9, #0x65                // 'e'
+    b.eq    pn_eat
+    cmp     w9, #0x45                // 'E'
+    b.ne    pn_done
+pn_eat:
+    add     x21, x21, #1
+    cmp     x21, x20
+    b.hs    pn_fail                  // 'e' with no digits
+    ldrb    w9, [x19, x21]
+    cmp     w9, #0x2b                // '+'
+    b.eq    pn_sign
+    cmp     w9, #CH_MINUS
+    b.eq    pn_sign
+    b       pn_edigit
+pn_sign:
+    add     x21, x21, #1
+pn_edigit:                           // exponent must have >= 1 digit
+    cmp     x21, x20
+    b.hs    pn_fail
+    ldrb    w9, [x19, x21]
+    sub     w10, w9, #CH_DIG0
+    cmp     w10, #9
+    b.hi    pn_fail
+    add     x21, x21, #1
+pn_editloop:
+    cmp     x21, x20
+    b.hs    pn_done
+    ldrb    w9, [x19, x21]
+    sub     w10, w9, #CH_DIG0
+    cmp     w10, #9
+    b.hi    pn_done
+    add     x21, x21, #1
+    b       pn_editloop
+pn_done:
+    ldp     x29, x30, [sp], #16
+    ret
+pn_fail:
+    b       fail
+
+// require_digit: input byte at x21 must exist and be 0-9, else fail.
+require_digit:
+    cmp     x21, x20
+    b.hs    fail
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_DIG0
+    b.lo    fail
+    cmp     w9, #CH_DIG9
+    b.hi    fail
+    ret
+
+// object = '{' ws '}' | '{' ws member (ws ',' ws member)* ws '}'
+parse_object:
+    stp     x29, x30, [sp, #-16]!
+    add     x21, x21, #1             // consume '{'
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    po_err
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_RCB
+    b.eq    po_close
+po_member:
+    bl      parse_string             // member name (fails if not '"')
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    po_err
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_COLON
+    b.ne    po_err
+    add     x21, x21, #1             // consume ':'
+    bl      parse_value
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    po_err
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_COMMA
+    b.eq    po_comma
+    cmp     w9, #CH_RCB
+    b.ne    po_err
+    add     x21, x21, #1             // consume '}'
+    ldp     x29, x30, [sp], #16
+    ret
+po_comma:
+    add     x21, x21, #1             // consume ','
+    bl      skip_ws
+    b       po_member
+po_close:
+    add     x21, x21, #1
+    ldp     x29, x30, [sp], #16
+    ret
+po_err:
+    b       fail
+
+// array = '[' ws ']' | '[' ws value (ws ',' ws value)* ws ']'
+parse_array:
+    stp     x29, x30, [sp, #-16]!
+    add     x21, x21, #1             // consume '['
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    pa_err
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_RSB
+    b.eq    pa_close
+pa_value:
+    bl      parse_value
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    pa_err
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_COMMA
+    b.eq    pa_comma
+    cmp     w9, #CH_RSB
+    b.ne    pa_err
+    add     x21, x21, #1             // consume ']'
+    ldp     x29, x30, [sp], #16
+    ret
+pa_comma:
+    add     x21, x21, #1             // consume ','
+    bl      skip_ws
+    b       pa_value
+pa_close:
+    add     x21, x21, #1
+    ldp     x29, x30, [sp], #16
+    ret
+pa_err:
+    b       fail
+
+// write_out: write x1 bytes at x0 to stdout; returns nothing meaningful
+write_out:
+    cbz     x1, wo_done
+    mov     x0, #FD_OUT
+    mov     x8, #SYS_WRITE
+    svc     #0                       // returns count per the kernel contract
+wo_done:
+    ret
+
+// fail: print "error at " + decimal(x21) + "\n" to stdout and exit 1
+fail:
+    adrp    x0, msg_err
+    add     x0, x0, :lo12:msg_err
+    mov     x1, #9
+    bl      write_out
+    sub     sp, sp, #32              // scratch for decimal digits on stack
+    add     x4, sp, #32              // one past end of scratch
+    mov     x5, x4                   // current digit pointer
+    mov     x6, x21                  // value to print
+    mov     x7, #10
+fd_loop:
+    udiv    x8, x6, x7
+    msub    x9, x8, x7, x6           // x9 = x6 mod 10
+    add     w9, w9, #CH_DIG0
+    sub     x5, x5, #1
+    strb    w9, [x5]
+    mov     x6, x8
+    cbnz    x6, fd_loop
+    mov     x0, #FD_OUT
+    mov     x1, x5
+    sub     x2, x4, x5
+    bl      write_out
+    add     sp, sp, #32
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    mov     x1, #1
+    bl      write_out
+    mov     x0, #1                   // exit status 1
+    mov     x8, #SYS_EXIT
+    svc     #0
+```

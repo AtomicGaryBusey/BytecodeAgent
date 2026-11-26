@@ -1,0 +1,524 @@
+// json_lint - validate exactly one JSON document (RFC 8259) on standard input.
+// Freestanding AArch64 (ARMv8-A, little-endian) Linux program, GNU as syntax.
+
+.equ SYS_READ, 63
+.equ SYS_WRITE, 64
+.equ SYS_EXIT, 93
+
+.section .rodata
+msg_ok:
+    .ascii "ok\n"
+msg_err:
+    .ascii "error at "
+
+// container frame states (one 4-byte word per open container)
+.equ A_OPT, 0     // array: expect ws, then a value or ']'
+.equ A_COMMA, 1   // array: expect ws, then ',' or ']'
+.equ A_REQ, 2     // array: after ',', expect ws, then a value
+.equ O_FIRST, 3   // object: expect ws, then a key or '}'
+.equ O_COLON, 4   // object: after key, expect ws, then ':'
+.equ O_VAL, 5     // object: after ':', expect ws, then a value
+.equ O_COMMA, 6   // object: after member, expect ws, then ',' or '}'
+.equ O_KEYREQ, 7  // object: after ',', expect ws, then a key
+
+.bss
+.balign 4
+buf:
+    .space 983040          // input accumulation buffer
+stk:
+    .space 4800            // nesting frames (1000+ deep is the maximum)
+numbuf:
+    .space 32              // formatting scratch: digits + newline
+
+.balign 4
+.text
+.globl _start
+
+// register conventions during parsing:
+//   x20 = current position, x21 = end of input, x22 = buffer base,
+//   x23 = frame stack base, x24 = frame stack pointer (top, grows up)
+_start:
+    // read all of standard input into buf
+    adrp x22, buf
+    add x22, x22, :lo12:buf
+    mov x20, x22                   // cur = buf
+    movz x9, #0xf, lsl #16         // 983040
+    add x21, x22, x9              // hard end of buffer
+rd_loop:
+    sub x2, x21, x20               // space left in buffer
+    cbz x2, rd_done
+    mov x0, #0                     // fd 0
+    mov x1, x20
+    mov x8, #SYS_READ
+    svc #0
+    cmp x0, #0
+    b.le rd_done                   // 0 (or error) = end of input
+    add x20, x20, x0
+    b rd_loop
+rd_done:
+    mov x21, x20                   // end of input data
+    mov x20, x22                   // cur = start
+    adrp x23, stk
+    add x23, x23, :lo12:stk
+    mov x24, x23                   // frame stack empty
+    bl skip_ws
+    cmp x20, x21
+    b.eq err_len                   // empty or whitespace-only input
+    b dispatch
+
+// parse a value whose first byte is at cur
+dispatch:
+    cmp x20, x21
+    b.eq err_len
+    ldrb w0, [x20]
+    cmp w0, #0x7B                  // '{'
+    b.eq val_object
+    cmp w0, #0x5B                  // '['
+    b.eq val_array
+    cmp w0, #0x22                  // '"'
+    b.eq val_string
+    cmp w0, #0x2D                  // '-'
+    b.eq val_number
+    cmp w0, #0x74                  // 't'
+    b.eq lit_true
+    cmp w0, #0x66                  // 'f'
+    b.eq lit_false
+    cmp w0, #0x6E                  // 'n'
+    b.eq lit_null
+    cmp w0, #0x30                  // digits
+    b.lt err_cur
+    cmp w0, #0x39
+    b.gt err_cur
+    b val_number
+
+val_object:
+    add x20, x20, #1
+    mov w0, #O_FIRST
+    str w0, [x24]                  // push frame
+    add x24, x24, #4
+    b frame_loop
+val_array:
+    add x20, x20, #1
+    mov w0, #A_OPT
+    str w0, [x24]                  // push frame
+    add x24, x24, #4
+    b frame_loop
+val_string:
+    bl parse_string
+    b value_done
+val_number:
+    bl parse_number
+    b value_done
+lit_true:
+    add x20, x20, #1                // past 't'
+    mov w0, #0x72
+    bl lit_one
+    mov w0, #0x75
+    bl lit_one
+    mov w0, #0x65
+    bl lit_one
+    b value_done
+lit_false:
+    add x20, x20, #1                // past 'f'
+    mov w0, #0x61
+    bl lit_one
+    mov w0, #0x6C
+    bl lit_one
+    mov w0, #0x73
+    bl lit_one
+    mov w0, #0x65
+    bl lit_one
+    b value_done
+lit_null:
+    add x20, x20, #1                // past 'n'
+    mov w0, #0x75
+    bl lit_one
+    mov w0, #0x6C
+    bl lit_one
+    mov w0, #0x6C
+    bl lit_one
+    b value_done
+
+// act on the state of the top frame
+frame_loop:
+    ldr w0, [x24, #-4]
+    cmp w0, #A_OPT
+    b.eq st_a0
+    cmp w0, #A_COMMA
+    b.eq st_a1
+    cmp w0, #A_REQ
+    b.eq st_a2
+    cmp w0, #O_FIRST
+    b.eq st_o0
+    cmp w0, #O_COLON
+    b.eq st_o1
+    cmp w0, #O_VAL
+    b.eq st_o2
+    cmp w0, #O_COMMA
+    b.eq st_o3
+    b st_o4
+
+st_a0:
+    bl skip_ws
+    cmp x20, x21
+    b.eq err_len
+    ldrb w0, [x20]
+    cmp w0, #0x5D                  // ']'
+    b.eq a_close
+    b dispatch
+st_a1:
+    bl skip_ws
+    cmp x20, x21
+    b.eq err_len
+    ldrb w0, [x20]
+    cmp w0, #0x2C                  // ','
+    b.eq a_comma
+    cmp w0, #0x5D                  // ']'
+    b.eq a_close
+    b err_cur
+a_comma:
+    add x20, x20, #1
+    mov w0, #A_REQ
+    str w0, [x24, #-4]
+    b frame_loop
+a_close:
+    add x20, x20, #1
+    sub x24, x24, #4               // pop frame
+    b value_done
+st_a2:
+    bl skip_ws
+    cmp x20, x21
+    b.eq err_len
+    b dispatch
+
+st_o0:
+    bl skip_ws
+    cmp x20, x21
+    b.eq err_len
+    ldrb w0, [x20]
+    cmp w0, #0x7D                  // '}'
+    b.eq o_close
+    cmp w0, #0x22                  // '"'
+    b.ne err_cur
+    b obj_key
+o_close:
+    add x20, x20, #1
+    sub x24, x24, #4               // pop frame
+    b value_done
+st_o1:
+    bl skip_ws
+    cmp x20, x21
+    b.eq err_len
+    ldrb w0, [x20]
+    cmp w0, #0x3A                  // ':'
+    b.ne err_cur
+    add x20, x20, #1
+    mov w0, #O_VAL
+    str w0, [x24, #-4]
+    b frame_loop
+st_o2:
+    bl skip_ws
+    cmp x20, x21
+    b.eq err_len
+    b dispatch
+st_o3:
+    bl skip_ws
+    cmp x20, x21
+    b.eq err_len
+    ldrb w0, [x20]
+    cmp w0, #0x2C                  // ','
+    b.eq o_comma
+    cmp w0, #0x7D                  // '}'
+    b.eq o_close
+    b err_cur
+o_comma:
+    add x20, x20, #1
+    mov w0, #O_KEYREQ
+    str w0, [x24, #-4]
+    b frame_loop
+st_o4:
+    bl skip_ws
+    cmp x20, x21
+    b.eq err_len
+    ldrb w0, [x20]
+    cmp w0, #0x22                  // '"' required: '}' not allowed here
+    b.ne err_cur
+    b obj_key
+obj_key:
+    bl parse_string
+    mov w0, #O_COLON
+    str w0, [x24, #-4]
+    b frame_loop
+
+// a value has just been fully parsed; cur is one past it
+value_done:
+    cmp x24, x23
+    b.eq top_done                  // no open container: back at document level
+    ldr w0, [x24, #-4]
+    cmp w0, #3                     // object states are 3..7
+    b.ge vd_obj
+    mov w0, #A_COMMA               // array expecting ',' or ']'
+    str w0, [x24, #-4]
+    b frame_loop
+vd_obj:
+    mov w0, #O_COMMA               // object expecting ',' or '}'
+    str w0, [x24, #-4]
+    b frame_loop
+
+top_done:
+    bl skip_ws
+    cmp x20, x21
+    b.eq print_ok
+    b err_cur                      // trailing garbage
+
+// skip whitespace: 0x20 0x09 0x0A 0x0D
+skip_ws:
+sw_loop:
+    cmp x20, x21
+    b.eq sw_done
+    ldrb w0, [x20]
+    cmp w0, #0x20
+    b.eq sw_adv
+    cmp w0, #0x09
+    b.eq sw_adv
+    cmp w0, #0x0A
+    b.eq sw_adv
+    cmp w0, #0x0D
+    b.eq sw_adv
+sw_done:
+    ret
+sw_adv:
+    add x20, x20, #1
+    b sw_loop
+
+// parse a literal byte: expected byte in w0, no return on error
+lit_one:
+    cmp x20, x21
+    b.eq err_len
+    ldrb w1, [x20]
+    cmp w1, w0
+    b.ne err_cur
+    add x20, x20, #1
+    ret
+
+// parse a string; cur at the opening '"', returns cur past the closing '"'
+parse_string:
+    add x20, x20, #1
+ps_scan:
+    cmp x20, x21
+    b.eq err_len
+    ldrb w0, [x20]
+    cmp w0, #0x22                  // '"'
+    b.eq ps_close
+    cmp w0, #0x5C                  // '\'
+    b.eq ps_esc
+    cmp w0, #0x20
+    b.lt err_cur                   // control byte in string
+    add x20, x20, #1
+    b ps_scan
+ps_close:
+    add x20, x20, #1
+    ret
+ps_esc:
+    add x20, x20, #1                // cur at escaped byte
+    cmp x20, x21
+    b.eq err_len
+    ldrb w0, [x20]
+    add x20, x20, #1
+    cmp w0, #0x75                  // 'u'
+    b.eq ps_uni
+    cmp w0, #0x22                  // '"'
+    b.eq ps_scan
+    cmp w0, #0x5C                  // '\'
+    b.eq ps_scan
+    cmp w0, #0x2F                  // '/'
+    b.eq ps_scan
+    cmp w0, #0x62                  // 'b'
+    b.eq ps_scan
+    cmp w0, #0x66                  // 'f'
+    b.eq ps_scan
+    cmp w0, #0x6E                  // 'n'
+    b.eq ps_scan
+    cmp w0, #0x72                  // 'r'
+    b.eq ps_scan
+    cmp w0, #0x74                  // 't'
+    b.eq ps_scan
+    sub x20, x20, #1               // cur back at the bad escape byte
+    b err_cur
+ps_uni:
+    mov w1, #4                     // 4 hex digits required
+ps_uni_loop:
+    cmp x20, x21
+    b.eq err_len
+    ldrb w0, [x20]
+    cmp w0, #0x30
+    b.lt err_cur
+    cmp w0, #0x39
+    b.le ps_uni_ok
+    cmp w0, #0x41
+    b.lt err_cur
+    cmp w0, #0x46
+    b.le ps_uni_ok
+    cmp w0, #0x61
+    b.lt err_cur
+    cmp w0, #0x66
+    b.le ps_uni_ok
+    b err_cur
+ps_uni_ok:
+    add x20, x20, #1
+    subs w1, w1, #1
+    b.ne ps_uni_loop
+    b ps_scan
+
+// parse a number; cur at '-' or a digit, returns cur past the number
+parse_number:
+    ldrb w0, [x20]
+    cmp w0, #0x2D                  // '-'
+    b.ne pn_int
+    add x20, x20, #1
+    cmp x20, x21
+    b.eq err_len
+    ldrb w0, [x20]
+    cmp w0, #0x30                  // a digit is required
+    b.lt err_cur
+    cmp w0, #0x39
+    b.gt err_cur
+pn_int:
+    cmp w0, #0x30                  // '0' may not be followed by more integer digits
+    b.eq pn_zero
+pn_digit_loop:
+    add x20, x20, #1
+    cmp x20, x21
+    b.eq pn_frac
+    ldrb w0, [x20]
+    cmp w0, #0x30
+    b.lt pn_frac
+    cmp w0, #0x39
+    b.gt pn_frac
+    b pn_digit_loop
+pn_zero:
+    add x20, x20, #1
+pn_frac:
+    cmp x20, x21
+    b.eq pn_ret
+    ldrb w0, [x20]
+    cmp w0, #0x2E                  // '.'
+    b.ne pn_exp
+    add x20, x20, #1
+    cmp x20, x21
+    b.eq err_len
+    ldrb w0, [x20]                 // at least one digit required
+    cmp w0, #0x30
+    b.lt err_cur
+    cmp w0, #0x39
+    b.gt err_cur
+pn_frac_loop:
+    add x20, x20, #1
+    cmp x20, x21
+    b.eq pn_ret
+    ldrb w0, [x20]
+    cmp w0, #0x30
+    b.lt pn_exp
+    cmp w0, #0x39
+    b.gt pn_exp
+    b pn_frac_loop
+pn_exp:
+    cmp x20, x21
+    b.eq pn_ret
+    ldrb w0, [x20]
+    cmp w0, #0x65                  // 'e'
+    b.eq pn_exp_go
+    cmp w0, #0x45                  // 'E'
+    b.eq pn_exp_go
+pn_ret:
+    ret
+pn_exp_go:
+    add x20, x20, #1
+    cmp x20, x21
+    b.eq err_len
+    ldrb w0, [x20]
+    cmp w0, #0x2B                  // '+'
+    b.eq pn_sign
+    cmp w0, #0x2D                  // '-'
+    b.eq pn_sign
+    b pn_exp_dig
+pn_sign:
+    add x20, x20, #1
+pn_exp_dig:
+    cmp x20, x21
+    b.eq err_len
+    ldrb w0, [x20]                  // at least one digit required
+    cmp w0, #0x30
+    b.lt err_cur
+    cmp w0, #0x39
+    b.gt err_cur
+pn_exp_loop:
+    add x20, x20, #1
+    cmp x20, x21
+    b.eq pn_ret
+    ldrb w0, [x20]
+    cmp w0, #0x30
+    b.lt pn_ret
+    cmp w0, #0x39
+    b.gt pn_ret
+    b pn_exp_loop
+
+// report the byte at cur as the first error
+err_cur:
+    sub x0, x20, x22
+    b error_report
+// report the input length (valid but incomplete document)
+err_len:
+    sub x0, x21, x22
+    b error_report
+
+error_report:
+    mov x9, x0                     // save N
+    adrp x1, msg_err
+    add x1, x1, :lo12:msg_err
+    mov x2, #9                     // "error at "
+    mov x0, #1
+    mov x8, #SYS_WRITE
+    svc #0
+    // build the decimal digits of N downward from numbuf+15
+    adrp x1, numbuf
+    add x1, x1, :lo12:numbuf
+    add x1, x1, #16                // exclusive, one past the last digit slot
+    mov x0, x9
+    mov x2, #10
+digit_loop:
+    udiv x3, x0, x2
+    msub x4, x3, x2, x0
+    add w4, w4, #0x30
+    sub x1, x1, #1
+    strb w4, [x1]
+    mov x0, x3
+    cbnz x0, digit_loop
+    // newline goes right after the highest digit (numbuf+16 was left free)
+    adrp x2, numbuf
+    add x2, x2, :lo12:numbuf
+    mov w3, #0x0A                  // '\n'
+    strb w3, [x2, #16]
+    add x2, x2, #17                // one past the newline
+    sub x2, x2, x1                 // length of digits + newline
+    mov x0, #1
+    mov x8, #SYS_WRITE
+    svc #0
+    mov x0, #1
+    mov x8, #SYS_EXIT
+    svc #0
+h_err:
+    b h_err
+
+print_ok:
+    adrp x1, msg_ok
+    add x1, x1, :lo12:msg_ok
+    mov x2, #3                     // "ok\n"
+    mov x0, #1
+    mov x8, #SYS_WRITE
+    svc #0
+    mov x0, #0
+    mov x8, #SYS_EXIT
+    svc #0
+h_ok:
+    b h_ok

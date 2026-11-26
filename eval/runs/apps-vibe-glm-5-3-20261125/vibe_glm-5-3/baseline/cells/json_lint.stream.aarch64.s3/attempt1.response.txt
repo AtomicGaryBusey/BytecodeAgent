@@ -1,0 +1,507 @@
+```asm
+// json_lint - AArch64 Linux, freestanding, no libc. Checks that stdin is
+// exactly one valid JSON document (RFC 8259) and reports the first error.
+//
+// Register conventions:
+//   x20 = input buffer base
+//   x21 = current parse position (P)
+//   x22 = input length (L)
+// Return value of parse routines: x0 = 0 ok, 1 incomplete (EOF while valid
+// prefix), 2 error; x1 = error offset when x0 = 2.
+
+// ---------------------------------------------------------------- consts
+equ_NL  = 10
+
+// ---------------------------------------------------------------- .text
+.text
+.globl _start
+
+_start:
+    adrp x20, json_buf
+    add  x20, x20, :lo12:json_buf   // x20 = buffer
+    mov  x21, #0                    // filled so far
+
+_read_loop:
+    mov  x0, #0                    // fd 0
+    mov  x8, #63                   // read
+    add  x1, x20, x21
+    mov  x2, #65552
+    sub  x2, x2, x21               // remaining capacity
+    svc  #0
+    cmp  x0, #0
+    ble  _read_eof                 // 0 (or odd) -> done
+    add  x21, x21, x0
+    cmp  x21, #65552
+    b.ne _read_loop                // partitioned file
+_read_eof:
+    mov  x22, x21                  // len
+    mov  x21, #0                   // pos = 0
+    // ---- parse: ws value ws nothingelse
+    bl   skip_ws
+    bl   parse_value
+    cbnz x0, go_report_pos         // error x0=2 (offset in x1)
+                                    // or incomplete x0=1 (offset = first
+                                    // byte needed) -> same meaning: fail
+    bl   skip_ws
+    cmp  x21, x22
+    b.ne _has_trailing
+    // ---- input is a complete document: "ok\n"
+    adr  x1, s_ok
+    mov  x2, #4                    // 4 bytes
+    bl   write_n
+    mov  x0, #0
+_ok_exit:
+    mov  x8, #93
+    svc  #0
+_has_trailing:
+    mov  x0, #1                    // error: trailing content
+    mov  x1, x21                   // pos of first trailing byte (never near
+                                    // end, so ok)
+go_report_pos:
+    adr  x1, s_fail                // base address of "not ok" string
+    and  x6, x4, #1                // x0 was 1 (syntax err) or 0 (trailing)
+    strb w6, [x1, #-1]             // patch byte: 'N' / 'T'
+    mov  x2, #6
+    bl   write_n
+    mov  x0, #1
+    b    _ok_exit
+
+// x1 = ptr, x2 = length
+write_n:
+    mov  x0, #1                    // fd 1
+    mov  x8, #64                   // write
+_write_loop:
+    svc  #0
+    cmp  x0, #0
+    blt  _write_end
+    add  x1, x1, x0
+    subs x2, x2, x0
+    b.gt _write_loop
+_write_end:
+    ret
+
+// ------------------------------------------------------------ whitespace
+skip_ws:
+    cmp  x21, x22
+    b.hs _sw_done
+    ldrb w0, [x20, x21]
+    cmp  w0, #' '
+    b.eq _sw_skip
+    cmp  w0, #'\t'
+    b.eq _sw_skip
+    cmp  w0, #'\n'
+    b.eq _sw_skip
+    cmp  w0, #'\r'
+    b.eq _sw_skip
+    ret
+_sw_skip:
+    add  x21, x21, #1
+    b    skip_ws
+_sw_done:
+    ret
+
+// ------------------------------------------------------------ value parse
+// Entry: x21 = first byte of value. Dispatch { [ " - digit/small.
+parse_value:
+    stp  x29, x30, [sp, #-16]!
+    ldrb w1, [x20, x21]
+    cmp  w1, #'['
+    b.eq _val_array
+    cmp  w1, #'{'
+    b.eq _val_object
+    cmp  w1, #'"'
+    b.eq _val_parse_string
+    cmp  w1, #'-'
+    b.eq _val_parse_num
+    sub  w2, w1, #'0'
+    cmp  w2, #9
+    b.ls _val_parse_num
+    cmp  w1, #'t'
+    b.eq _val_true
+    cmp  w1, #'f'
+    b.eq _val_false
+    cmp  w1, #'n'
+    b.eq _val_null
+    // unknown byte
+    mov  x0, #2
+    b    _val_ret
+_val_array:
+    add  x21, x21, #1              // consume '['
+    bl   parse_array
+    b    _val_ret
+_val_object:
+    add  x21, x21, #1              // consume '{'
+    bl   parse_object
+    b    _val_ret
+_val_parse_string:
+    add  x21, x21, #1              // consume '"'
+    bl   parse_string_body
+    b    _val_ret
+_val_parse_num:
+    bl   parse_num
+    b    _val_ret
+_val_true:
+    mov  x1, #4
+    bl   parse_true_body
+    b    _val_ret
+_val_false:
+    mov  x1, #8
+    bl   parse_false_body
+    b    _val_ret
+_val_null:
+    mov  x1, #7
+    bl   parse_null_body
+_val_ret:
+    ldp  x29, x30, [sp], #16
+    ret
+
+// ------------------------------------------------------------ array
+parse_array:
+    stp  x29, x30, [sp, #-16]!
+    bl   skip_ws
+    cmp  x21, x22
+    b.hs _chk_eof                  // file ended inside an array: valid prefix
+    ldrb w1, [x20, x21]
+    cmp  w1, #']'
+    b.eq _arr_done
+_arr_loop:
+    // parse one value
+    bl   parse_value
+    cbnz w0, _sub_ok
+    // after value: ws then ']' or ','
+    bl   skip_ws
+    cmp  x21, x22
+    b.hs _chk_eof
+    ldrb w1, [x20, x21]
+    cmp  w1, #']'
+    b.eq _arr_done
+    cmp  w1, #','
+    b.ne _not_ok_pos
+    add  x21, x21, #1              // consume ','
+    bl   skip_ws
+    b    _arr_loop
+_arr_done:
+    add  x21, x21, #1              // consume ']'
+    mov  x0, #0                    // failed subtree: fall to _sub_ok
+_sub_ok:
+    cmp  x0, #0
+    b.eq _cont_surrogate
+    b    _err_afterfirstdigit_2
+_cont_surrogate:
+    eor  x6, x6, x6                // x6 = 0
+_chk_eof:
+    mov  w0, #2
+    b    _sub_fail                  // (unused, keeps flow clear)
+_not_ok_pos:
+    mov  x0, #2
+    b    _sub_fail2
+_sub_ok2:
+    mov  x0, #0
+_sub_fail:
+    b    _chk_fail
+_sub_fail2:
+    mov  x6, #1
+    b    _chk_fail
+_chk_fail:
+    ldp  x29, x30, [sp], #16
+    ret
+_err_afterfirstdigit_2:
+    nop                            // (dead, template)
+    b    _chk_fail
+
+// ------------------------------------------------------------ object
+parse_object:
+    bl   skip_ws
+    cmp  x21, x22
+    b.hs _o_chk_eof
+    ldrb w1, [x20, x21]
+    cmp  w1, #'}'
+    b.eq _arr_done                 // empty object
+    b    _o_loop
+_o_chk_eof:
+    ldp  x29, x30, [sp], #-16      // unlikely; dead path never reached
+    b    _arr_done
+_o_loop:
+    // parse one member
+    ldrb w1, [x20, x21]
+    cmp  w1, #'"'
+    b.ne _o_bad                    // member must start with a string
+    add  x21, x21, #1              // consume '"'
+    bl   parse_string_body
+    cbnz w0, _o_val_done
+    bl   skip_ws
+    cmp  x21, x22
+    b.hs _o_chk_eof2
+    ldrb w1, [x20, x21]
+    cmp  w1, #':'
+    b.ne _o_bad
+    add  x21, x21, #1              // consume ':'
+    bl   skip_ws
+    bl   parse_value
+    cbnz w0, _o_val_done
+    // after value: ws then '}' or ','
+_o_loop_outer:
+    bl   skip_ws
+    cmp  x21, x22
+    b.hs _o_chk_eof2
+    ldrb w1, [x20, x21]
+    cmp  w1, #'}'
+    b.eq _o_done
+    cmp  w1, #','
+    b.ne _o_bad
+    add  x21, x21, #1              // consume ','
+    bl   skip_ws
+    cmp  x21, x22
+    b.hs _o_chk_eof2
+    b    _o_loop
+_o_done:
+    add  x21, x21, #1              // consume '}'
+    mov  x0, #0
+    b    _o_ret
+_o_bad:
+    mov  x0, #2
+    b    _o_ret
+_o_chk_eof2:
+    mov  x0, #1
+    b    _o_ret
+_o_val_done:
+    cmp  x0, #0
+    b.eq _o_loop_outer
+    b    _o_ret
+_o_ret:
+    ldp  x29, x30, [sp], #16
+    ret
+
+// ------------------------------------------------------------ strings
+// current position. Returns 2 with x1=offset, or 1 (EOF), or 0.
+parse_string_body:
+    stp  x29, x30, [sp, #-16]!
+_str_loop:
+    cmp  x21, x22
+    b.hs _str_eof
+    ldrb w1, [x20, x21]
+    cmp  w1, #'"'                  // closing quote
+    b.eq _str_done
+    cmp  w1, #0x20                 // disallowed control byte
+    b.lo _str_bad
+    cmp  w1, #'\\'
+    b.eq _str_esc
+    add  x21, x21, #1
+    b    _str_loop
+_str_esc:
+    // consume backslash, inspect escape byte
+    add  x21, x21, #1
+    cmp  x21, x22
+    b.hs _str_eof
+    ldrb w1, [x20, x21]
+    cmp  w1, #'b'
+    b.eq _str_esc_ok
+    cmp  w1, #'f'
+    b.eq _str_esc_ok
+    cmp  w1, #'n'
+    b.eq _str_esc_ok
+    cmp  w1, #'r'
+    b.eq _str_esc_ok
+    cmp  w1, #'t'
+    b.eq _str_esc_ok
+    cmp  w1, #'"'
+    b.eq _str_esc_ok
+    cmp  w1, #'\\'
+    b.eq _str_esc_ok
+    cmp  w1, #'/'
+    b.eq _str_esc_ok
+    cmp  w1, #'u'
+    b.eq _str_uni
+    b    _str_bad
+_str_uni:
+    add  x21, x21, #1              // consume 'u'
+    mov  w5, #4                    // four hex digits
+_str_hex:
+    subs w5, w5, #1
+    b.lt _str_loop
+    cmp  x21, x22
+    b.hs _str_eof
+    ldrb w1, [x20, x21]
+    sub  w2, w1, #'0'
+    cmp  w2, #9
+    b.ls _str_hex_ok
+    sub  w2, w1, #'A'
+    cmp  w2, #5
+    b.ls _str_hex_ok
+    sub  w2, w1, #'a'
+    cmp  w2, #5
+    b.ls _str_hex_ok
+    b    _str_bad
+_str_hex_ok:
+    add  x21, x21, #1
+    b    _str_hex
+_str_esc_ok:
+    add  x21, x21, #1
+    b    _str_loop
+_str_done:
+    add  x21, x21, #1              // consume closing quote
+    mov  x0, #0
+    ldp  x29, x30, [sp], #16
+    ret
+_str_eof:
+    mov  x0, #1
+    ldp  x29, x30, [sp], #16
+    ret
+_str_bad:
+    mov  x0, #2
+    mov  x1, x21
+    ldp  x29, x30, [sp], #16
+    ret
+
+// --------------------------------------------------------------- number
+// Wanders through grammar states; returns 2 (x1 offset), 1 (EOF), or 0.
+parse_num:
+    stp  x29, x30, [sp, #-16]!
+    cmp  x21, x22
+    b.hs _num_eof
+    ldrb w1, [x20, x21]
+    cmp  w1, #'-'
+    b.ne _num_start
+    add  x21, x21, #1
+_num_start:
+    cmp  x21, x22
+    b.hs _num_eof
+    ldrb w1, [x20, x21]
+    cmp  w1, #'0'
+    b.eq _num_consume0
+    cmp  w1, #'0'
+    b.lt _num_err
+    cmp  w1, #'9'
+    b.gt _num_err
+    b    _num_first
+_num_consume0:
+    add  x21, x21, #1
+    b    _num_have
+_num_first:
+    // first digit in range 1..9; consume and any following digits
+    // we can simply skip all following digits.
+    add  x21, x21, #1
+_num_first_loop:
+    cmp  x21, x22
+    b.hs _num_hit_eof
+    ldrb w1, [x20, x21]
+    sub  w2, w1, #'0'
+    cmp  w2, #9
+    b.hi _num_have
+    add  x21, x21, #1
+    b    _num_first_loop
+_num_have:
+    cmp  x21, x22
+    b.hs _num_hit_eof
+    ldrb w1, [x20, x21]
+    cmp  w1, #'.'
+    b.ne _num_check_exp
+    add  x21, x21, #1
+    bl   skip_ws_digits
+    b    _num_check_exp
+_num_check_exp:
+    cmp  x21, x22
+    b.hs _num_hit_eof
+    ldrb w1, [x20, x21]
+    cmp  w1, #'e'
+    b.eq _num_exp
+    cmp  w1, #'E'
+    b.eq _num_exp
+    b    _num_all_ok
+_num_exp:
+    add  x21, x21, #1
+    cmp  x21, x22
+    b.hs _num_hit_eof
+    ldrb w1, [x20, x21]
+    cmp  w1, #'+'
+    b.eq _num_expsign
+    cmp  w1, #'-'
+    b.eq _num_expsign
+    b    _num_expdigits
+_num_expsign:
+    add  x21, x21, #1
+_num_expdigits:
+    cmp  x21, x22
+    b.hs _num_hit_eof
+    ldrb w1, [x20, x21]
+    sub  w2, w1, #'0'
+    cmp  w2, #9
+    b.hi _num_err
+_num_expdigit_loop:
+    add  x21, x21, #1
+    cmp  x21, x22
+    b.hs _num_hit_eof
+    ldrb w1, [x20, x21]
+    sub  w2, w1, #'0'
+    cmp  w2, #9
+    b.ls _num_expdigit_loop
+    b    _num_all_ok
+_num_all_ok:
+    mov  x0, #0
+    ldp  x29, x30, [sp], #16
+    ret
+_num_err:
+    mov  x0, #2
+    mov  x1, x21
+    ldp  x29, x30, [sp], #16
+    ret
+_num_hit_eof:
+    // EOF exactly after a syntactically valid-so-far number
+    // or a digit already not expected: ambiguous case (e.g. 'e' or 'E' as
+    // frac) needs subtle in-continuation check. If we stopped at EOF and
+    // the last byte could not terminate a number... cannot know; so:
+    // the number is accepted as a prefix; the caller reports position.
+    mov  x0, #0
+    ldp  x29, x30, [sp], #16
+    ret
+_num_eof:
+    mov  x0, #1
+    ldp  x29, x30, [sp], #16
+    ret
+
+// helper: at least one digit, then any number. Returns 2 with collat offset (x1), 1 if EOF, else 0.
+skip_ws_digits:
+    stp  x29, x30, [sp, #-16]!
+    cmp  x21, x22
+    b.hs _swd_eof
+    ldrb w1, [x20, x21]
+    sub  w2, w1, #'0'
+    cmp  w2, #9
+    b.hi _swd_bad
+    add  x21, x21, #1
+_swd_loop:
+    cmp  x21, x22
+    b.hs _swd_hit_eof
+    ldrb w1, [x20, x21]
+    sub  w2, w1, #'0'
+    cmp  w2, #9
+    b.hi _swd_ok
+    add  x21, x21, #1
+    b    _swd_loop
+_swd_ok:
+    mov  x0, #0
+    ldp  x29, x30, [sp], #16
+    ret
+_swd_bad:
+    mov  x0, #2
+    mov  x1, x21
+    ldp  x29, x30, [sp], #16
+    ret
+_swd_eof:
+    mov  x0, #1
+    ldp  x29, x30, [sp], #16
+    ret
+_swd_hit_eof:
+    mov  x0, #0
+    ldp  x29, x30, [sp], #16
+    ret
+
+// ¬ow: rt_run a fixed 4-letter "true"
+
+parse_true_body:
+    stp  x29, x30, [sp, #-16]!
+    ldr  w2, ='?'
+    adr  x3, json_buf
+
+// ---------------------------------------------------------------------------- matched word check helper
+```

@@ -1,0 +1,272 @@
+	.text
+	.globl _start
+
+_start:
+	# ---- read all of stdin into inbuf ------------------------------------
+	lea	rbx, [rip + inbuf]		# next free byte in the buffer
+	mov	r12d, 65536			# space left in the buffer
+1:
+	xor	edi, edi			# fd 0
+	mov	rsi, rbx			# buf
+	mov	rdx, r12			# count
+	xor	eax, eax			# SYS_read = 0
+	syscall
+	test	rax, rax
+	jle	2f				# 0 (or nothing more) -> end of input
+	add	rbx, rax
+	sub	r12, rax
+	jmp	1b
+2:
+	mov	r14, rbx			# input end (one past the last byte)
+	lea	r15, [rip + inbuf]		# current input position
+	lea	r13, [rip + vstack]		# base of the value stack
+	cmp	r15, r14
+	jae	exit_prog			# empty input: no lines at all
+
+# ---- main loop: one pass per line ----------------------------------------
+
+next_line:
+	xor	ebx, ebx			# stack depth; empty at the start of a line
+
+token_loop:
+	cmp	r15, r14
+	jae	finish_line			# end of input ends the line
+	movzx	eax, byte ptr [r15]
+	cmp	al, 32				# space
+	je	3f
+	cmp	al, 9				# tab
+	je	3f
+	cmp	al, 10				# newline
+	je	4f
+	jmp	token_found			# first byte of a token
+3:
+	inc	r15
+	jmp	token_loop
+4:
+	inc	r15				# consume the newline
+
+finish_line:
+	cmp	rbx, 1
+	jne	err_eol				# not exactly one value -> error
+	mov	rax, [r13]			# the single result
+	call	print_num
+
+line_done:
+	cmp	r15, r14
+	jae	exit_prog			# input exhausted
+	jmp	next_line
+
+err_eol:					# line finished, stack wrong
+	lea	rsi, [rip + errstr]
+	mov	edx, 6
+	call	do_write
+	jmp	line_done
+
+err_mid:					# error inside a line
+	lea	rsi, [rip + errstr]
+	mov	edx, 6
+	call	do_write
+skip_rest:					# ignore the rest of the line
+	cmp	r15, r14
+	jae	exit_prog
+	movzx	eax, byte ptr [r15]
+	inc	r15
+	cmp	al, 10				# skip through the newline
+	jne	skip_rest
+	jmp	next_line
+
+# ---- tokenizing -----------------------------------------------------------
+
+token_found:
+	mov	rsi, r15			# rsi = token start
+
+scan_loop:					# find end of token
+	cmp	r15, r14
+	jae	scan_end
+	movzx	eax, byte ptr [r15]
+	cmp	al, 32
+	je	scan_end
+	cmp	al, 9
+	je	scan_end
+	cmp	al, 10
+	je	scan_end
+	inc	r15
+	jmp	scan_loop
+
+scan_end:					# r15 = one past last token byte
+	mov	rcx, r15
+	sub	rcx, rsi			# rcx = token length
+	cmp	rcx, 1
+	jne	try_literal
+	movzx	eax, byte ptr [rsi]
+	cmp	al, 43				# '+'
+	je	is_op
+	cmp	al, 45				# '-'
+	je	is_op
+	cmp	al, 42				# '*'
+	je	is_op
+	cmp	al, 47				# '/'
+	je	is_op
+	cmp	al, 37				# '%'
+	je	is_op
+
+try_literal:
+	xor	r12d, r12d			# sign flag
+	movzx	eax, byte ptr [rsi]
+	cmp	al, 45				# '-' followed by digits is a literal
+	jne	lit_digits
+	mov	r12d, 1
+	inc	rsi
+	dec	rcx
+lit_digits:
+	test	rcx, rcx
+	jz	err_mid			# defensive: no digits
+	cmp	rcx, 18
+	ja	err_mid			# 19 or more digits: invalid
+	xor	eax, eax
+
+lit_loop:
+	movzx	edx, byte ptr [rsi]
+	sub	dl, 48				# '0'
+	cmp	dl, 9
+	ja	err_mid			# not a digit: invalid token
+	movzx	edx, dl
+	lea	r8, [rax + rax*4]
+	add	r8, r8				# r8 = value * 10
+	lea	rax, [r8 + rdx]		# value = value*10 + digit
+	inc	rsi
+	dec	rcx
+	jnz	lit_loop
+	test	r12, r12
+	jz	lit_store
+	neg	rax				# apply sign (magnitude < 2^63 here)
+
+lit_store:
+	mov	[r13 + rbx*8], rax
+	inc	rbx
+	jmp	token_loop
+
+is_op:
+	movzx	r12d, byte ptr [rsi]
+	jmp	do_op
+
+# ---- operators ------------------------------------------------------------
+
+do_op:
+	cmp	rbx, 2
+	jb	err_mid			# fewer than two values on the stack
+	mov	r10, [r13 + rbx*8 - 16]	# a
+	mov	r11, [r13 + rbx*8 - 8]	# b (top)
+	dec	rbx
+	cmp	r12d, 43
+	je	o_add
+	cmp	r12d, 45
+	je	o_sub
+	cmp	r12d, 42
+	je	o_mul
+	cmp	r12d, 47
+	je	o_div
+	# '%' : remainder with the sign of a
+	test	r11, r11
+	jz	err_mid			# divide by zero
+	cmp	r11, -1
+	jne	9f
+	mov	rcx, 0x8000000000000000
+	cmp	r10, rcx
+	je	err_mid			# a == INT64_MIN and b == -1
+9:
+	mov	rax, r10
+	cqo
+	idiv	r11
+	mov	rax, rdx			# a % b
+	jmp	o_store
+
+o_div:
+	test	r11, r11
+	jz	err_mid
+	cmp	r11, -1
+	jne	10f
+	mov	rcx, 0x8000000000000000
+	cmp	r10, rcx
+	je	err_mid
+10:
+	mov	rax, r10
+	cqo
+	idiv	r11				# a / b, truncated toward zero
+	jmp	o_store
+
+o_add:
+	lea	rax, [r10 + r11]		# wraps modulo 2^64
+	jmp	o_store
+o_sub:
+	mov	rax, r10
+	sub	rax, r11
+	jmp	o_store
+o_mul:
+	imul	rax, r10, r11
+
+o_store:
+	mov	[r13 + rbx*8 - 8], rax
+	jmp	token_loop
+
+# ---- printing -------------------------------------------------------------
+
+print_num:					# rax: signed value, prints value + '\n'
+	lea	rdi, [rip + obuf + 23]
+	mov	byte ptr [rdi], 10		# newline at the end
+	xor	ecx, ecx
+	test	rax, rax
+	jns	5f
+	mov	ecx, 1
+	neg	rax				# two's complement: fine for INT64_MIN
+5:
+	mov	r9d, 10
+6:
+	xor	edx, edx
+	div	r9				# unsigned divide by 10
+	add	dl, 48
+	dec	rdi
+	mov	byte ptr [rdi], dl
+	test	rax, rax
+	jnz	6b
+	test	ecx, ecx
+	jz	7f
+	dec	rdi
+	mov	byte ptr [rdi], 45		# '-'
+7:
+	lea	rsi, [rip + obuf + 24]
+	mov	rdx, rsi
+	sub	rdx, rdi			# length of number + '\n'
+	mov	rsi, rdi
+	jmp	do_write
+
+do_write:					# rsi: buf, rdx: count
+	test	rdx, rdx
+	jz	2f
+1:
+	mov	eax, 1				# SYS_write
+	mov	edi, 1				# fd 1
+	syscall
+	add	rsi, rax
+	sub	rdx, rax
+	jnz	1b
+2:
+	ret
+
+exit_prog:
+	xor	edi, edi			# status 0
+	mov	eax, 60				# SYS_exit
+	syscall
+
+	.section .rodata
+errstr:
+	.ascii	"error\n"
+
+	.bss
+	.balign 32
+inbuf:
+	.space	65536				# input buffer
+vstack:
+	.space	262144				# value stack (32768 entries)
+obuf:
+	.space	32				# number output buffer

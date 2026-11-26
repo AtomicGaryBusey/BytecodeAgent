@@ -1,0 +1,310 @@
+.equ SYS_READ,           63
+.equ SYS_WRITE,          64
+.equ SYS_EXIT,           93
+
+.equ STDIN_FD,           0
+.equ STDOUT_FD,          1
+
+.equ INBUF_SIZE,         131072
+.equ OUTBUF_SIZE,        16384
+.equ OUTBUF_FLUSH_LIMIT, 12288
+.equ RPN_STACK_BYTES,    8192
+.equ ERR_STR_LEN,        6
+
+.text
+.globl _start
+
+_start:
+    // Read all of stdin into inbuf until read returns 0
+    adrp    x19, inbuf
+    add     x19, x19, :lo12:inbuf
+    mov     x20, x19
+    mov     x9, #INBUF_SIZE
+    add     x9, x19, x9
+
+read_loop:
+    sub     x2, x9, x20
+    cbz     x2, read_done
+    mov     x0, #STDIN_FD
+    mov     x1, x20
+    mov     x8, #SYS_READ
+    svc     #0
+    cmp     x0, #0
+    b.le    read_done
+    add     x20, x20, x0
+    b       read_loop
+
+read_done:
+    adrp    x21, outbuf
+    add     x21, x21, :lo12:outbuf
+    mov     x22, #0
+
+    adrp    x23, rpn_stack
+    add     x23, x23, :lo12:rpn_stack
+
+line_loop:
+    cmp     x19, x20
+    b.hs    all_done
+
+    // Find end of current line (0x0A or in_end)
+    mov     x24, x19
+find_nl:
+    cmp     x24, x20
+    b.hs    nl_not_found
+    ldrb    w0, [x24]
+    cmp     w0, #10
+    b.eq    nl_found
+    add     x24, x24, #1
+    b       find_nl
+
+nl_found:
+    add     x25, x24, #1
+    b       eval_line
+
+nl_not_found:
+    mov     x25, x24
+
+eval_line:
+    mov     x26, x23
+
+tok_skip_sep:
+    cmp     x19, x24
+    b.hs    line_end_reached
+    ldrb    w0, [x19]
+    cmp     w0, #32
+    b.eq    tok_sep_next
+    cmp     w0, #9
+    b.ne    tok_start_found
+tok_sep_next:
+    add     x19, x19, #1
+    b       tok_skip_sep
+
+tok_start_found:
+    mov     x9, x19
+    add     x19, x19, #1
+tok_scan_end:
+    cmp     x19, x24
+    b.hs    tok_end_found
+    ldrb    w1, [x19]
+    cmp     w1, #32
+    b.eq    tok_end_found
+    cmp     w1, #9
+    b.eq    tok_end_found
+    add     x19, x19, #1
+    b       tok_scan_end
+
+tok_end_found:
+    sub     x10, x19, x9
+    cmp     x10, #1
+    b.ne    parse_literal
+
+    // Length-1 token: check operators (+, -, *, /, %)
+    cmp     w0, #43
+    b.eq    do_op
+    cmp     w0, #45
+    b.eq    do_op
+    cmp     w0, #42
+    b.eq    do_op
+    cmp     w0, #47
+    b.eq    do_op
+    cmp     w0, #37
+    b.eq    do_op
+
+parse_literal:
+    mov     x11, #0
+    cmp     w0, #45
+    b.ne    1f
+    mov     x11, #1
+    add     x9, x9, #1
+1:
+    sub     x10, x19, x9
+    cbz     x10, line_error
+    cmp     x10, #18
+    b.hi    line_error
+
+    mov     x12, #0
+    mov     x13, #10
+parse_digit_loop:
+    ldrb    w1, [x9], #1
+    sub     w1, w1, #48
+    cmp     w1, #9
+    b.hi    line_error
+    mul     x12, x12, x13
+    add     x12, x12, x1
+    cmp     x9, x19
+    b.lo    parse_digit_loop
+
+    cbz     x11, 2f
+    neg     x12, x12
+2:
+    str     x12, [x26], #8
+    b       tok_skip_sep
+
+do_op:
+    sub     x10, x26, x23
+    cmp     x10, #16
+    b.lo    line_error
+
+    ldr     x11, [x26, #-8]!
+    ldur    x10, [x26, #-8]
+
+    cmp     w0, #43
+    b.eq    op_add
+    cmp     w0, #45
+    b.eq    op_sub
+    cmp     w0, #42
+    b.eq    op_mul
+
+    // Division or remainder
+    cbz     x11, line_error
+    cmn     x11, #1
+    b.ne    op_div_ok
+    movz    x12, #0x8000, lsl #48
+    cmp     x10, x12
+    b.eq    line_error
+
+op_div_ok:
+    sdiv    x12, x10, x11
+    cmp     w0, #47
+    b.eq    op_store
+    msub    x12, x12, x11, x10
+    b       op_store
+
+op_add:
+    add     x12, x10, x11
+    b       op_store
+
+op_sub:
+    sub     x12, x10, x11
+    b       op_store
+
+op_mul:
+    mul     x12, x10, x11
+
+op_store:
+    stur    x12, [x26, #-8]
+    b       tok_skip_sep
+
+line_end_reached:
+    sub     x10, x26, x23
+    cmp     x10, #8
+    b.ne    line_error
+
+    ldr     x0, [x23]
+    bl      write_int
+    mov     x19, x25
+    b       line_loop
+
+line_error:
+    bl      write_error
+    mov     x19, x25
+    b       line_loop
+
+all_done:
+    bl      flush_out
+    mov     x0, #0
+    mov     x8, #SYS_EXIT
+    svc     #0
+
+// flush_out: write x22 buffered bytes from x21 to stdout and reset x22 = 0
+flush_out:
+    cbz     x22, flush_done
+    mov     x9, x21
+    mov     x10, x22
+flush_loop:
+    mov     x0, #STDOUT_FD
+    mov     x1, x9
+    mov     x2, x10
+    mov     x8, #SYS_WRITE
+    svc     #0
+    cmp     x0, #0
+    b.le    flush_reset
+    add     x9, x9, x0
+    sub     x10, x10, x0
+    cbnz    x10, flush_loop
+flush_reset:
+    mov     x22, #0
+flush_done:
+    ret
+
+// write_error: append "error\n" to outbuf
+write_error:
+    stp     x29, x30, [sp, #-16]!
+    mov     x10, #OUTBUF_FLUSH_LIMIT
+    cmp     x22, x10
+    b.lo    1f
+    bl      flush_out
+1:
+    adrp    x9, err_str
+    add     x9, x9, :lo12:err_str
+    add     x10, x21, x22
+    mov     x11, #ERR_STR_LEN
+2:
+    ldrb    w12, [x9], #1
+    strb    w12, [x10], #1
+    subs    x11, x11, #1
+    b.ne    2b
+    add     x22, x22, #ERR_STR_LEN
+    ldp     x29, x30, [sp], #16
+    ret
+
+// write_int: format signed 64-bit integer in x0 followed by '\n' into outbuf
+write_int:
+    sub     sp, sp, #48
+    stp     x29, x30, [sp, #32]
+
+    mov     x11, x0
+    mov     x10, #OUTBUF_FLUSH_LIMIT
+    cmp     x22, x10
+    b.lo    1f
+    bl      flush_out
+1:
+    add     x9, sp, #32
+    mov     w10, #10
+    strb    w10, [x9, #-1]!
+
+    mov     x12, #0
+    cmp     x11, #0
+    b.ge    2f
+    mov     x12, #1
+    neg     x11, x11
+2:
+    mov     x13, #10
+3:
+    udiv    x14, x11, x13
+    msub    x15, x14, x13, x11
+    add     w15, w15, #48
+    strb    w15, [x9, #-1]!
+    mov     x11, x14
+    cbnz    x11, 3b
+
+    cbz     x12, 4f
+    mov     w10, #45
+    strb    w10, [x9, #-1]!
+4:
+    add     x10, sp, #32
+    sub     x11, x10, x9
+    add     x12, x21, x22
+    add     x22, x22, x11
+5:
+    ldrb    w13, [x9], #1
+    strb    w13, [x12], #1
+    subs    x11, x11, #1
+    b.ne    5b
+
+    ldp     x29, x30, [sp, #32]
+    add     sp, sp, #48
+    ret
+
+.section .rodata
+err_str:
+    .ascii  "error\n"
+
+.bss
+.balign 8
+rpn_stack:
+    .space  RPN_STACK_BYTES
+inbuf:
+    .space  INBUF_SIZE
+outbuf:
+    .space  OUTBUF_SIZE

@@ -1,0 +1,409 @@
+```asm
+# json_lint: read stdin, check it is exactly one valid JSON document
+# (RFC 8259 grammar), print "ok\n" (exit 0) or "error at N\n" (exit 1).
+# x86-64, no libc, raw syscalls only.
+
+.globl _start
+
+.equ BUF_LEN, 65536
+
+.section .rodata
+msg_ok:
+        .ascii "ok\n"
+msg_err:
+        .ascii "error at "
+msg_err_end:
+msg_nl:
+        .ascii "\n"
+.equ msg_err_len, msg_err_end - msg_err
+s_true:
+        .ascii "true"
+s_false:
+        .ascii "false"
+s_null:
+        .ascii "null"
+
+.section .bss
+.align 8
+buf:
+        .zero BUF_LEN
+
+.section .text
+# Register usage:
+#   rbx = current parse position pointer
+#   r12 = one past end of input
+#   r13 = input length (byte count)
+#   r14 = base address of buf (so pointer -> offset = rbx - r14)
+_start:
+        xor r13, r13
+        lea r12, [rip + buf]
+        lea rbx, [rip + buf]
+        lea r14, [rip + buf]
+read_loop:
+        mov rax, 0                  # sys_read
+        xor rdi, rdi                # fd 0
+        lea rsi, [r12 + r13]        # buf + len
+        mov rdx, BUF_LEN
+        sub rdx, r13                # remaining space
+        syscall
+        test rax, rax
+        jz read_done
+        add r13, rax
+        cmp r13, BUF_LEN
+        jae read_done               # buffer full (input <= limit per spec)
+        jmp read_loop
+read_done:
+        add r12, r13                # r12 = end pointer
+        call parse_value
+        call skip_ws
+        cmp rbx, r12
+        jb error_pos                # trailing junk after document
+        # valid
+        mov rax, 1                  # sys_write
+        mov rdi, 1
+        lea rsi, [rip + msg_ok]
+        mov rdx, 3
+        syscall
+        mov rax, 60                 # sys_exit
+        xor rdi, rdi
+        syscall
+
+# ---------------------------------------------------------------- skip whitespace
+skip_ws:
+1:      cmp rbx, r12
+        jae sw_done
+        movzx eax, byte ptr [rbx]
+        cmp al, 0x20
+        je 2f
+        cmp al, 0x09
+        je 2f
+        cmp al, 0x0A
+        je 2f
+        cmp al, 0x0D
+        je 2f
+        ret
+2:      inc rbx
+        jmp 1b
+sw_done:
+        ret
+
+# ---------------------------------------------------------------- value dispatcher
+parse_value:
+        call skip_ws
+        cmp rbx, r12
+        jae error_len               # needed a value, hit end of input
+        movzx eax, byte ptr [rbx]
+        cmp al, '{'
+        je parse_object
+        cmp al, '['
+        je parse_array
+        cmp al, '"'
+        je parse_string
+        cmp al, 't'
+        je pv_true
+        cmp al, 'f'
+        je pv_false
+        cmp al, 'n'
+        je pv_null
+        cmp al, '-'
+        je parse_number
+        cmp al, '0'
+        jb error_pos                # no value can start here
+        cmp al, '9'
+        ja error_pos
+        # fall through into parse_number (rbx at first digit)
+
+# ---------------------------------------------------------------- number
+parse_number:
+        cmp byte ptr [rbx], '-'
+        jne num_int
+        inc rbx
+        cmp rbx, r12
+        jae error_len               # '-' with nothing after it
+        movzx eax, byte ptr [rbx]
+        cmp al, '0'
+        jb error_pos
+        cmp al, '9'
+        ja error_pos
+num_int:
+        movzx eax, byte ptr [rbx]   # first integer digit
+        inc rbx
+        cmp al, '0'
+        je num_zero_lead
+num_digs:                           # consume any further digits
+        cmp rbx, r12
+        jae num_frac
+        movzx eax, byte ptr [rbx]
+        cmp al, '0'
+        jb num_frac
+        cmp al, '9'
+        ja num_frac
+        inc rbx
+        jmp num_digs
+num_zero_lead:                      # leading '0' must not be followed by a digit
+        cmp rbx, r12
+        jae num_frac
+        movzx eax, byte ptr [rbx]
+        cmp al, '0'
+        jb num_frac
+        cmp al, '9'
+        ja num_frac
+        jmp error_pos
+num_frac:
+        cmp rbx, r12
+        jae num_exp
+        cmp byte ptr [rbx], '.'
+        jne num_exp
+        inc rbx
+        call digits_min1            # '.' needs at least one digit
+num_exp:
+        cmp rbx, r12
+        jae num_end
+        movzx eax, byte ptr [rbx]
+        cmp al, 'e'
+        je num_e
+        cmp al, 'E'
+        je num_e
+        jmp num_end
+num_e:
+        inc rbx
+        cmp rbx, r12
+        jae error_len               # EOF right after e/E
+        movzx eax, byte ptr [rbx]
+        cmp al, '+'
+        je num_sign
+        cmp al, '-'
+        je num_sign
+        jmp num_exp_digs
+num_sign:
+        inc rbx
+num_exp_digs:
+        call digits_min1            # exponent needs at least one digit
+num_end:
+        ret
+
+# require at least one digit at rbx, then consume all digits
+digits_min1:
+        cmp rbx, r12
+        jae error_len
+        movzx eax, byte ptr [rbx]
+        cmp al, '0'
+        jb error_pos
+        cmp al, '9'
+        ja error_pos
+1:      inc rbx
+        cmp rbx, r12
+        jae 9f
+        movzx eax, byte ptr [rbx]
+        cmp al, '0'
+        jb 9f
+        cmp al, '9'
+        ja 9f
+        jmp 1b
+9:      ret
+
+# ---------------------------------------------------------------- literals
+pv_true:
+        mov edx, 4
+        lea rsi, [rip + s_true]
+        jmp lit_call
+pv_false:
+        mov edx, 5
+        lea rsi, [rip + s_false]
+        jmp lit_call
+pv_null:
+        mov edx, 4
+        lea rsi, [rip + s_null]
+lit_call:
+        call do_lit
+        ret
+
+# rsi = literal bytes, edx = length
+do_lit:
+1:      test edx, edx
+        jz 9f
+        cmp rbx, r12
+        jae error_len               # EOF inside literal
+        movzx eax, byte ptr [rbx]
+        cmp al, byte ptr [rsi]
+        jne error_pos
+        inc rbx
+        inc rsi
+        dec edx
+        jmp 1b
+9:      ret
+
+# ---------------------------------------------------------------- string
+# rbx points at the opening quote
+parse_string:
+        inc rbx
+str_loop:
+        cmp rbx, r12
+        jae error_len               # unterminated string
+        movzx eax, byte ptr [rbx]
+        cmp al, '"'
+        je str_done
+        cmp al, '\'
+        je str_esc
+        cmp al, 0x20
+        jb error_pos                # control byte inside string
+        inc rbx
+        jmp str_loop
+str_done:
+        inc rbx
+        ret
+str_esc:
+        inc rbx
+        cmp rbx, r12
+        jae error_len               # EOF after backslash
+        movzx eax, byte ptr [rbx]
+        cmp al, '"'
+        je str_esc_ok
+        cmp al, '\'
+        je str_esc_ok
+        cmp al, '/'
+        je str_esc_ok
+        cmp al, 'b'
+        je str_esc_ok
+        cmp al, 'f'
+        je str_esc_ok
+        cmp al, 'n'
+        je str_esc_ok
+        cmp al, 'r'
+        je str_esc_ok
+        cmp al, 't'
+        je str_esc_ok
+        cmp al, 'u'
+        je str_esc_u
+        jmp error_pos               # bad escape character
+str_esc_ok:
+        inc rbx
+        jmp str_loop
+str_esc_u:
+        inc rbx
+        mov ecx, 4                  # exactly 4 hex digits
+2:      cmp rbx, r12
+        jae error_len
+        movzx eax, byte ptr [rbx]
+        cmp al, '0'
+        jb error_pos
+        cmp al, '9'
+        jbe 3f
+        or al, 0x20                 # lowercase for A-F check
+        cmp al, 'a'
+        jb error_pos
+        cmp al, 'f'
+        ja error_pos
+3:      inc rbx
+        dec ecx
+        jnz 2b
+        jmp str_loop
+
+# ---------------------------------------------------------------- object
+# rbx points at '{'
+parse_object:
+        inc rbx
+        call skip_ws
+        cmp rbx, r12
+        jae error_len
+        cmp byte ptr [rbx], '}'
+        je obj_close
+obj_loop:
+        cmp rbx, r12
+        jae error_len
+        cmp byte ptr [rbx], '"'
+        jne error_pos               # member key must be a string
+        call parse_string
+        call skip_ws
+        cmp rbx, r12
+        jae error_len
+        cmp byte ptr [rbx], ':'
+        jne error_pos
+        inc rbx
+        call parse_value
+        call skip_ws
+        cmp rbx, r12
+        jae error_len
+        movzx eax, byte ptr [rbx]
+        cmp al, ','
+        je obj_next
+        cmp al, '}'
+        je obj_close
+        jmp error_pos
+obj_next:
+        inc rbx
+        call skip_ws
+        jmp obj_loop
+obj_close:
+        inc rbx
+        ret
+
+# ---------------------------------------------------------------- array
+# rbx points at '['
+parse_array:
+        inc rbx
+        call skip_ws
+        cmp rbx, r12
+        jae error_len
+        cmp byte ptr [rbx], ']'
+        je arr_close
+arr_loop:
+        call parse_value
+        call skip_ws
+        cmp rbx, r12
+        jae error_len
+        movzx eax, byte ptr [rbx]
+        cmp al, ','
+        je arr_next
+        cmp al, ']'
+        je arr_close
+        jmp error_pos
+arr_next:
+        inc rbx
+        jmp arr_loop
+arr_close:
+        inc rbx
+        ret
+
+# ---------------------------------------------------------------- errors
+# error at end of input: offset = total length (an absolute offset already)
+error_len:
+        mov rbx, r13
+        jmp print_error
+# error inside the input: rbx holds a pointer; convert to a 0-based offset
+error_pos:
+        sub rbx, r14
+print_error:
+        mov rax, 1                  # sys_write
+        mov rdi, 1
+        lea rsi, [rip + msg_err]
+        mov rdx, msg_err_len
+        syscall
+        # convert rbx to decimal in a stack buffer
+        sub rsp, 40
+        lea r10, [rsp + 40]
+        mov rsi, r10
+        mov rax, rbx
+        mov r9, 10
+1:      xor edx, edx
+        div r9                      # rax = quotient, rdx = remainder
+        add dl, 48
+        dec rsi
+        mov byte ptr [rsi], dl
+        test rax, rax
+        jnz 1b
+        mov rdx, r10
+        sub rdx, rsi                # number of digits
+        mov rax, 1                  # sys_write
+        mov rdi, 1
+        syscall
+        add rsp, 40
+        mov rax, 1                  # sys_write
+        mov rdi, 1
+        lea rsi, [rip + msg_nl]
+        mov rdx, 1
+        syscall
+        mov rax, 60                 # sys_exit
+        mov edi, 1
+        syscall
+```

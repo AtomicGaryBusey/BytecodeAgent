@@ -1,0 +1,251 @@
+.text
+	.globl _start
+
+// ------------------------------------------------------------------
+// read the whole of stdin into inbuf (at most 65536 bytes)
+// ------------------------------------------------------------------
+_start:
+	adrp	x9, inbuf
+	add	x9, x9, :lo12:inbuf
+	movz	x10, #1, lsl #16		// remaining = 65536
+rd_loop:
+	cbz	x10, rd_done
+	mov	x0, #0				// fd = stdin
+	mov	x1, x9				// buf
+	mov	x2, x10				// count
+	mov	x8, #63				// read
+	svc	#0
+	cbz	x0, rd_done			// end of input
+	add	x9, x9, x0
+	sub	x10, x10, x0
+	b	rd_loop
+rd_done:					// x9 = inbuf + total length
+
+// ------------------------------------------------------------------
+// program = bytes before the first '!', input = bytes after it
+// ------------------------------------------------------------------
+	adrp	x19, inbuf
+	add	x19, x19, :lo12:inbuf
+	mov	x11, x19			// scan pointer
+	mov	x13, x9				// program end (no '!' found)
+	mov	x14, x9				// input pointer (empty input)
+sp_loop:
+	cmp	x11, x9
+	b.hs	sp_done
+	ldrb	w12, [x11]
+	cmp	w12, #0x21			// '!'
+	b.eq	sp_hit
+	add	x11, x11, #1
+	b	sp_loop
+sp_hit:
+	mov	x13, x11
+	add	x14, x11, #1
+sp_done:
+	mov	x20, x13			// program end
+	mov	x22, x14			// program input pointer
+	mov	x23, x9				// program input end
+
+// ------------------------------------------------------------------
+// validate brackets, building matchtab (offset -> matching offset)
+// ------------------------------------------------------------------
+	adrp	x26, matchtab
+	add	x26, x26, :lo12:matchtab
+	adrp	x15, mstack
+	add	x15, x15, :lo12:mstack
+	mov	x11, x15			// stack top
+	mov	x12, x19			// program counter
+va_loop:
+	cmp	x12, x20
+	b.hs	va_end
+	ldrb	w13, [x12], #1
+	cmp	w13, #0x5B			// '['
+	b.eq	va_open
+	cmp	w13, #0x5D			// ']'
+	b.ne	va_loop
+	// closing bracket with an empty stack: unbalanced
+	cmp	x11, x15
+	b.eq	fail
+	sub	x11, x11, #4
+	ldr	w14, [x11]			// offset of matching '['
+	sub	x10, x12, #1
+	sub	x10, x10, x19			// offset of this ']'
+	add	x9, x26, x10, lsl #2
+	str	w14, [x9]			// match[']'] = '['
+	add	x9, x26, x14, lsl #2
+	str	w10, [x9]			// match['['] = ']'
+	b	va_loop
+va_open:
+	sub	x10, x12, #1
+	sub	x10, x10, x19			// offset of this '['
+	str	w10, [x11]
+	add	x11, x11, #4
+	b	va_loop
+va_end:
+	cmp	x11, x15			// unclosed '[': unbalanced
+	b.ne	fail
+
+// ------------------------------------------------------------------
+// interpreter state
+// ------------------------------------------------------------------
+	adrp	x21, tape
+	add	x21, x21, :lo12:tape
+	adrp	x25, outbuf
+	add	x25, x25, :lo12:outbuf
+	mov	x24, x25
+	movz	x16, #1, lsl #16
+	add	x16, x25, x16			// outbuf + 65536
+	adrp	x28, cmdid
+	add	x28, x28, :lo12:cmdid
+	adrp	x14, jumptab
+	add	x14, x14, :lo12:jumptab
+	mov	x27, x19			// program counter
+
+// ------------------------------------------------------------------
+// fetch / dispatch
+// ------------------------------------------------------------------
+run:
+	cmp	x27, x20
+	b.hs	run_end
+	ldrb	w9, [x27], #1
+	cmp	w9, #127
+	b.hi	run				// not a command byte
+	ldrb	w11, [x28, x9]
+	ldr	x12, [x14, x11, lsl #3]
+	br	x12
+
+// ------------------------------------------------------------------
+// commands
+// ------------------------------------------------------------------
+h_gt:
+	add	x21, x21, #1
+	b	run
+h_lt:
+	sub	x21, x21, #1
+	b	run
+h_plus:
+	ldrb	w9, [x21]
+	add	w9, w9, #1
+	strb	w9, [x21]
+	b	run
+h_minus:
+	ldrb	w9, [x21]
+	sub	w9, w9, #1
+	strb	w9, [x21]
+	b	run
+h_dot:
+	ldrb	w9, [x21]
+	strb	w9, [x24], #1
+	cmp	x24, x16
+	b.lo	run
+	bl	flush_out
+	b	run
+h_comma:
+	cmp	x22, x23
+	b.hs	1f
+	ldrb	w9, [x22], #1
+	strb	w9, [x21]
+	b	run
+1:
+	strb	wzr, [x21]
+	b	run
+h_lbr:
+	ldrb	w9, [x21]
+	cbnz	w9, run
+	b	do_jump
+h_rbr:
+	ldrb	w9, [x21]
+	cbz	w9, run
+do_jump:
+	sub	x10, x27, #1
+	sub	x10, x10, x19			// offset of this bracket
+	add	x11, x26, x10, lsl #2
+	ldr	w11, [x11]			// offset of the matching one
+	add	x27, x19, x11
+	add	x27, x27, #1			// just after it
+	b	run
+h_skip:
+	b	run
+
+// ------------------------------------------------------------------
+// unbalanced brackets: no output, status 1
+// ------------------------------------------------------------------
+fail:
+	mov	x0, #1
+	mov	x8, #93				// exit
+	svc	#0
+	b	fail
+
+// ------------------------------------------------------------------
+// write out the buffered output
+// ------------------------------------------------------------------
+flush_out:
+	mov	x0, #1
+	mov	x1, x25
+	sub	x2, x24, x25
+3:	cbz	x2, 4f
+	mov	x8, #64				// write
+	svc	#0
+	cmp	x0, #1
+	b.lo	4f
+	add	x1, x1, x0
+	sub	x2, x2, x0
+	b	3b
+4:	mov	x24, x25
+	ret
+
+// ------------------------------------------------------------------
+// normal termination: flush, status 0
+// ------------------------------------------------------------------
+run_end:
+	bl	flush_out
+	mov	x0, #0
+	mov	x8, #93				// exit
+	svc	#0
+	b	run_end
+
+	.section .rodata
+	.align	3
+jumptab:
+	.quad	h_skip				// 0
+	.quad	h_plus				// 1 '+'
+	.quad	h_comma				// 2 ','
+	.quad	h_minus				// 3 '-'
+	.quad	h_dot				// 4 '.'
+	.quad	h_lt				// 5 '<'
+	.quad	h_gt				// 6 '>'
+	.quad	h_lbr				// 7 '['
+	.quad	h_rbr				// 8 ']'
+
+	.align	3
+cmdid:
+	.byte	0,0,0,0,0,0,0,0,0,0		// 0x00-0x09
+	.byte	0,0,0,0,0,0,0,0,0,0		// 0x0A-0x13
+	.byte	0,0,0,0,0,0,0,0,0,0		// 0x14-0x1D
+	.byte	0,0,0,0,0,0,0,0,0,0		// 0x1E-0x27
+	.byte	0,0,0				// 0x28-0x2A
+	.byte	1,2,3,4			// 0x2B '+' 0x2C ',' 0x2D '-' 0x2E '.'
+	.byte	0,0,0,0,0,0,0,0,0,0,0,0,0	// 0x2F-0x3B
+	.byte	5,0,6				// 0x3C '<' 0x3D 0x3E '>'
+	.byte	0,0,0,0,0,0,0,0,0,0,0,0,0,0	// 0x3F-0x4C
+	.byte	0,0,0,0,0,0,0,0,0,0,0,0,0,0	// 0x4D-0x5A
+	.byte	7,0,8				// 0x5B '[' 0x5C 0x5D ']'
+	.byte	0,0,0,0,0,0,0,0,0,0,0,0,0,0	// 0x5E-0x6B
+	.byte	0,0,0,0,0,0,0,0,0,0,0,0,0,0	// 0x6C-0x79
+	.byte	0,0,0,0,0,0			// 0x7A-0x7F
+
+	.bss
+	.align	3
+inbuf:
+	.zero	65536
+	.align	3
+outbuf:
+	.zero	65536
+	.align	3
+matchtab:
+	.zero	262144
+	.align	3
+mstack:
+	.zero	262144
+	.align	3
+tape:
+	.zero	30000

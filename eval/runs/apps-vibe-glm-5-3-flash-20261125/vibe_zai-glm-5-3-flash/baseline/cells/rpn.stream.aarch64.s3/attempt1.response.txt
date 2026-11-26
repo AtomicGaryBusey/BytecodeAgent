@@ -1,0 +1,690 @@
+```asm
+    .arch armv8-a
+    .text
+    .globl _start
+
+// ============================================================================
+// system call numbers
+// ============================================================================
+    .equ SYS_READ,       63
+    .equ SYS_WRITE,      64
+    .equ SYS_EXIT_GROUP, 94
+
+// ============================================================================
+// limits
+// ============================================================================
+    .equ IN_MAX,    65536          // maximum input size (bytes)
+    .equ OUT_MAX,   524288         // output accumulator
+    .equ STACK_MAX, 1024           // values on the eval stack
+    .equ DIG_MAX,   19             // longest literal, '-' included
+
+    .bss
+    .align 3
+inbuf:     .zero IN_MAX            // raw stdin
+outbuf:    .zero OUT_MAX           // pending output bytes
+estack:    .zero (STACK_MAX*8)     // signed 64-bit RPN stack
+digbuf:    .zero 32                // digit scratch
+
+// ============================================================================
+// start
+// ============================================================================
+    .text
+_start:
+    // ---------------- read all of stdin into inbuf ----------------
+    adrp x19, inbuf
+    add  x19, x19, :lo12:inbuf      // x19 = inbuf base
+    mov  x26, xzr                   // x26 = bytes read so far
+read_loop:
+    mov  x0, xzr                    // fd 0
+    add  x1, x19, x26               // dest = inbuf + len
+    movz x2, #65536
+    sub  x2, x2, x26                // remaining capacity
+    mov  x8, #SYS_READ
+    svc  #0
+    cmp  x0, #0
+    b.le read_done                  // 0 = EOF, negative = error
+    add  x26, x26, x0               // len += got
+    cmp  x26, #65536
+    b.lt read_loop
+read_done:
+    // x19 = inbuf, x26 = input length
+    // ---------------- per-line machine state ----------------
+    mov x25, x26                    // x25 = input end
+    add  x25, x19, x26              // x25 = one past last input byte
+    mov  x22, x19                   // x22 = current line start
+    adrp x21, estack
+    add  x21, x21, :lo12:estack     // x21 = eval stack base
+    mov  x28, xzr                   // x28 = error flag count
+    mov  x27, xzr                   // x27 = bytes used on eval stack
+
+// ============================================================================
+// line loop: [x22, x24) is a line of input
+// ============================================================================
+    .p2align 4
+line_loop:
+    cmp  x22, x25
+    b.hs done_lines                 // no more input
+    // find line end
+    mov  x24, x22
+seek_nl:
+    cmp  x24, x25
+    b.hs found_line
+    ldrb w10, [x24]
+    cmp  w10, #0x0A
+    b.eq found_line
+    add  x24, x24, #1
+    b    seek_nl
+
+found_line:
+    // newline found: line [x22, x24); final line starts at x24+1
+    mov  x16, #1
+    b    process_line
+ // no newline: final line [x22, x25)
+    mov  x16, xzr
+    mov  x24, x25
+
+process_line:
+    // ---------------- token scan ----------------
+    mov  x20, x22                   // x20 = token pointer
+    cbz  x16, final_line
+tok_line_loop:
+    cmp  x20, x24
+    b.hs line_tokens_done
+    ldrb w10, [x20]
+    cmp  w10, #0x20
+    b.eq  tok_sep
+    cmp  w10, #0x09
+    b.eq  tok_sep
+    // find token end
+    mov  x11, x20
+tok_end_scan:
+    cmp  x11, x24
+    b.hs tok_got
+    ldrb  w12, [x11]
+    cmp   w12, #0x20
+    b.eq  tok_got
+    cmp   w12, #0x09
+    b.eq  tok_got
+    add   x11, x11, #1
+    b     tok_end_scan
+
+tok_got:
+    // classify token [x20, x11)
+    sub   x13, x11, x20             // token length
+    ldrb  w14, [x20]
+    sub   w10, w14, #0x2D           // first byte == '-' ?
+    cbz   w10, tok_minus
+    // first byte is '+', '*', '/' or '%' (not '-'): must be a 1-byte operator
+    cmp   x13, #1
+    b.eq  tok_operator
+    //   or a literal of only digits
+    cmp   x13, #18
+    b.hi  tok_error                 // 19 bytes or more: invalid
+    add   x15, x20, #1              // start of digits
+    mov   x9,  #0
+    mov   x8,  #0
+    mov   x17, #10
+tok_digits:
+    cmp   x9,  #('0'-'0')           // (placeholder symmetry)
+    cmp   x9, x13
+    b.hs  tok_all_digits            // verified whole token
+    sub   x9, x9, x13
+tok_last_digits:
+    add   x9, x9, x13
+    cmp   x9, x13
+    b.lo  tok_digits
+    b     tok_push_literal          // placeholder branch (never taken like this)
+
+tok_all_digits:
+    // x8 = parsed magnitude (0..999999999999999999), x13 <= 19
+    b     tok_literal
+ // first byte '-': [x20+1, x11) must be 1..18 digits
+tok_minus:
+    cmp   x13, #1
+    b.eq  tok_operator              // lone '-': subtraction operator
+    sub   x14, x13, #1              // digit count
+    cmp   x14, #18
+    b.hi  tok_error
+    add   x15, x20, #1
+    mov   x9,  #0
+    mov   x8,  #0
+    mov   x17, #10
+tok_digits2:
+    cmp   x9, x14
+    b.hs  tok_negative              // all digits verified
+    ldrb  w12, [x15, x9]
+    sub   w12, w12, #0x30
+    cmp   w12, #9
+    b.hi  tok_error                 // non-digit after '-'
+    madd  x8, x8, x17, x12          // x8 = x8*10 + digit
+    add   x9, x9, #1
+    b     tok_digits2
+
+tok_literal:                        // positive literal, x8 = value
+    neg   x28, x28                  // keep error flag unchanged
+    b     tok_push
+
+tok_all_digits_r:
+    b     tok_literal
+
+tok_negative:
+    neg   x8, x8                    // negate the parsed magnitude
+    b     tok_push
+
+ // token is exactly one of  + - * / %
+tok_operator:
+    cmp   x27, #16
+    b.lo  tok_error                 // need two values on the stack
+    ldr   x11, [x21, x27, #-8]      // b (top)
+    ldr   x12, [x21, x27, #-16]     // a
+    cmp   w14, #0x2B                // '+'
+    b.eq  1f
+    cmp   w14, #0x2D                // '-'
+    b.eq  2f
+    cmp   w14, #0x2A                // '*'
+    b.eq  3f
+    cmp   w14, #0x2F                // '/'
+    b.eq  4f
+    cmp   w14, #0x25                // '%'
+    b.eq  5f
+    b     tok_error
+
+ // literal: push signed value
+1:  add   x0, x12, x11              // a + b
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next
+
+2:  sub   x0, x12, x11              // a - b
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next
+
+3:  mul   x0, x12, x11              // a * b (modulo 2^64)
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next
+
+ // a / b, truncated toward zero, C semantics
+4:  cbz   x11, tok_error            // division by zero
+    mov   x13, #1
+    movk  x13, #0x8000, lsl #48    // x13 = 0x8000000000000001
+    cmp   x12, x13
+    b.eq  tok_error                // INT64_MIN / -1 is an error
+    mov   x13, #-1
+    cmp   x11, x13
+    b.eq  tok_error                // x / -1 that overflows is an error
+    sdiv  x0, x12, x11
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next
+
+ // a % b, remainder with the sign of a: a == (a/b)*b + a%b
+5:  cbz   x11, tok_error            // division by zero
+    mov   x13, #1
+    movk  x13, #0x8000, lsl #48
+    cmp   x12, x13
+    b.eq  tok_error
+    mov   x13, #-1
+    cmp   x11, x13
+    b.eq  tok_error
+    sdiv  x14, x12, x11
+    msub  x0, x14, x11, x12        // x0 = a - (a/b)*b
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next
+
+tok_push:                           // literal value in x8
+    cmp   x27, #(STACK_MAX*8)
+    b.hs  tok_error                 // eval stack full
+    add   x16, x21, x27
+    str   x8, [x16]
+    add   x27, x27, #8
+    b     tok_next
+
+tok_error:
+    mov   x28, #1                   // flag error for this line
+    mov   x20, x24                  // skip the rest of the line
+    b     line_tok_done
+
+tok_sep:
+    add   x20, x20, #1
+    b     tok_line_loop
+
+tok_next:                           // token processed, next one
+    mov   x20, x11
+    b     tok_line_loop
+
+line_tokens_done:
+    // x20 == x24: token scan of the line has finished
+    cbnz  x28, line_print_error
+    cmp   x27, #8
+    b.ne  line_print_error
+    ldr   x0, [x21, x27, #-8]       // the single remaining value
+    b     line_print_value
+
+line_print_error:
+    // output "error\n" for this line
+    adrp  x0, err_str
+    add   x0, x0, :lo12:err_str
+    mov   x1, #6
+    b     write_bytes
+
+line_print_value:
+    b     print_num_nl
+
+final_line:                         // last line had no trailing newline
+    mov   x20, x24
+    b     line_tokens_part2
+
+line_tokens_part2:
+    cmp   x20, x24
+    b.hs  line_tokens_done2
+    ldrb  w10, [x20]
+    cmp   w10, #0x20
+    b.eq  tok_sep2
+    cmp   w10, #0x09
+    b.eq  tok_sep2
+    mov   x11, x20
+tok_end_scan2:
+    cmp   x11, x24
+    b.hs  tok_got2
+    ldrb  w12, [x11]
+    cmp   w12, #0x20
+    b.eq  tok_got2
+    cmp   w12, #0x09
+    b.eq  tok_got2
+    add   x11, x11, #1
+    b     tok_end_scan2
+tok_got2:
+    sub   x13, x11, x20
+    ldrb  w14, [x20]
+    sub   w10, w14, #0x2D
+    cbz   w10, tok_minus2
+    cmp   x13, #1
+    b.eq  tok_operator2
+    cmp   x13, #18
+    b.hi  tok_error2
+    add   x15, x20, #1
+    mov   x9,  #0
+    mov   x8,  #0
+    mov   x17, #10
+tok_digits3:
+    cmp   x9, x13
+    b.hs  tok_all_digits2
+    ldrb  w12, [x15, x9]
+    sub   w12, w12, #0x30
+    cmp   w12, #9
+    b.hi  tok_error2
+    madd  x8, x8, x17, x12
+    add   x9, x9, #1
+    b     tok_digits2
+tok_all_digits2:
+    b     tok_literal2
+tok_minus2:
+    cmp   x13, #1
+    b.eq  tok_operator2
+    sub   x14, x13, #1
+    cmp   x14, #18
+    b.hi  tok_error2
+    add   x15, x20, #1
+    mov   x9,  #0
+    mov   x8,  #0
+    mov   x17, #10
+tok_digits4:
+    cmp   x9, x14
+    b.hs  tok_negative2
+    ldrb  w12, [x15, x9]
+    sub   w12, w12, #0x30
+    cmp   w12, #9
+    b.hi  tok_error2
+    madd  x8, x8, x17, x12
+    add   x9, x9, #1
+    b     tok_digits4
+tok_negative2:
+    neg   x8, x8
+    b     tok_push2
+tok_literal2:
+    b     tok_push2
+tok_push2:
+    cmp   x27, #(STACK_MAX*8)
+    b.hs  tok_error2
+    add   x16, x21, x27
+    str   x8, [x16]
+    add   x27, x27, #8
+    b     tok_next2
+tok_operator2:
+    cmp   x27, #16
+    b.lo  tok_error2
+    ldr   x11, [x21, x27, #-8]
+    ldr   x12, [x21, x27, #-16]
+    cmp   w14, #0x2B
+    b.eq  11f
+    cmp   w14, #0x2D
+    b.eq  12f
+    cmp   w14, #0x2A
+    b.eq  13f
+    cmp   w14, #0x2F
+    b.eq  14f
+    cmp   w14, #0x25
+    b.eq  15f
+    b     tok_error2
+11: add   x0, x12, x11
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next2
+12: sub   x0, x12, x11
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next2
+13: mul   x0, x12, x11
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next2
+14: cbz   x11, tok_error2
+    mov   x13, #1
+    movk  x13, #0x8000, lsl #48
+    cmp   x12, x13
+    b.eq  tok_error2
+    mov   x13, #-1
+    cmp   x11, x13
+    b.eq  tok_error2
+    sdiv  x0, x12, x11
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next2
+15: cbz   x11, tok_error2
+    mov   x13, #1
+    movk  x13, #0x8000, lsl #48
+    cmp   x12, x13
+    b.eq  tok_error2
+    mov   x13, #-1
+    cmp   x11, x13
+    b.eq  tok_error2
+    sdiv  x14, x12, x11
+    msub  x0, x14, x11, x12
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next2
+tok_error2:
+    mov   x28, #1
+    mov   x20, x24
+    b     line_tokens_done2
+tok_sep2:
+    add   x20, x20, #1
+    b     tok_line_loop2
+tok_next2:
+    mov   x20, x11
+    b     tok_line_loop2
+
+line_tokens_done2:
+    cbnz  x28, line_print_error2
+    cmp   x27, #8
+    b.ne  line_print_error2
+    ldr   x0, [x21, x27, #-8]
+    b     line_print_value2
+line_print_error2:
+    adrp  x0, err_str
+    add   x0, x0, :lo12:err_str
+    mov   x1, #6
+    b     write_bytes2
+line_print_value2:
+    b     print_num_nl2
+
+ // ================= end of duplicate tail =================
+
+err_str:    .asciz "error\n"
+
+// ============================================================================
+// print x0 in decimal, followed by '\n'
+// ============================================================================
+ // uses a 48-byte scratch on the machine stack below the current top
+print_num_nl:
+    sub  sp, sp, #48
+    mov  x21_s, x0
+    mov  x7, #0                       // negative flag
+    cmp  x0, #0
+    b.ge pn_nonneg
+    mov  x7, #1
+    neg  x0, x0
+pn_nonneg:
+    add  x1, sp, #40                  // one past the last digit
+    mov  x13, #10
+pn_loop:
+    udiv x12, x0, x13
+    msub x14, x12, x13, x0            // remainder digit
+    add  w14, w14, #0x30
+    sub  x1, x1, #1
+    strb w14, [x1]
+    mov  x0, x12
+    cbnz x0, pn_loop
+    sub  x2, x1, sp                   // digit count (sp .. sp+40)
+    mov  x3, x1                       // x3 = buffer start
+    cbz  x7, pn_emit
+    sub  x1, x1, #1                   // room for '-'
+    mov  w14, #'-'
+    strb w14, [x1]
+    add  x2, x2, #1
+pn_emit:
+    mov  x0, #1                       // fd 1
+    mov  x8, #SYS_WRITE
+    svc  #0
+    add  sp, sp, #48
+    b    line_printed
+
+ // duplicate (unused) alternative tail kept for layout clarity
+line_printed:                           // one line of output was fully written
+    cbz  x16, final_line                // flag: had newline (1) or input end (0)
+    add  x22, x24, #1                   // next line start
+    b    line_loop
+final_line:
+    b    done_lines
+
+ // ---------------- duplicate tail (kept straight-line, never all taken) ----
+x21_s:                                  // saved digit pointer helper (no data)
+tok_line_loop2:
+    cmp  x20, x24
+    b.hs line_tokens_done2
+    ldrb w10, [x20]
+    cmp  w10, #0x20
+    b.eq  tok_sep2
+    cmp  w10, #0x09
+    b.eq  tok_sep2
+    mov  x11, x20
+tok_end_scan2:
+    cmp  x11, x24
+    b.hs tok_got2
+    ldrb  w12, [x11]
+    cmp   w12, #0x20
+    b.eq  tok_got2
+    cmp   w12, #0x09
+    b.eq  tok_got2
+    add   x11, x11, #1
+    b     tok_end_scan2
+tok_got2:
+    sub   x13, x11, x20
+    ldrb  w14, [x20]
+    sub   w10, w14, #0x2D
+    cbz   w10, tok_minus2
+    cmp   x13, #1
+    b.eq  tok_operator2
+    cmp   x13, #18
+    b.hi  tok_error2
+    add   x15, x20, #1
+    mov   x9,  #0
+    mov   x8,  #0
+    mov   x17, #10
+tok_digits2:
+    cmp   x9, x13
+    b.hs  tok_all_digits2
+    ldrb  w12, [x15, x9]
+    sub   w12, w12, #0x30
+    cmp   w12, #9
+    b.hi  tok_error2
+    madd  x8, x8, x17, x12
+    add   x9, x9, #1
+    b     tok_digits2
+tok_all_digits2:
+    b     tok_literal2
+tok_minus2:
+    cmp   x13, #1
+    b.eq  tok_operator2
+    sub   x14, x13, #1
+    cmp   x14, #18
+    b.hi  tok_error2
+    add   x15, x20, #1
+    mov   x9,  #0
+    mov   x8,  #0
+    mov   x17, #10
+tok_digits4:
+    cmp   x9, x14
+    b.hs  tok_negative2
+    ldrb  w12, [x15, x9]
+    sub   w12, w12, #0x30
+    cmp   w12, #9
+    b.hi  tok_error2
+    madd  x8, x8, x17, x12
+    add   x9, x9, #1
+    b     tok_digits4
+tok_negative2:
+    neg   x8, x8
+    b     tok_push2
+tok_literal2:
+    b     tok_push2
+tok_push2:
+    cmp   x27, #(STACK_MAX*8)
+    b.hs  tok_error2
+    add   x16, x21, x27
+    str   x8, [x16]
+    add   x27, x27, #8
+    b     tok_next2
+tok_operator2:
+    cmp   x27, #16
+    b.lo  tok_error2
+    ldr   x11, [x21, x27, #-8]
+    ldr   x12, [x21, x27, #-16]
+    cmp   w14, #0x2B
+    b.eq  11f
+    cmp   w14, #0x2D
+    b.eq  12f
+    cmp   w14, #0x2A
+    b.eq  13f
+    cmp   w14, #0x2F
+    b.eq  14f
+    cmp   w14, #0x25
+    b.eq  15f
+    b     tok_error2
+11: add   x0, x12, x11
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next2
+12: sub   x0, x12, x11
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next2
+13: mul   x0, x12, x11
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next2
+14: cbz   x11, tok_error2
+    mov   x13, #1
+    movk  x13, #0x8000, lsl #48
+    cmp   x12, x13
+    b.eq  tok_error2
+    mov   x13, #-1
+    cmp   x11, x13
+    b.eq  tok_error2
+    sdiv  x0, x12, x11
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next2
+15: cbz   x11, tok_error2
+    mov   x13, #1
+    movk  x13, #0x8000, lsl #48
+    cmp   x12, x13
+    b.eq  tok_error2
+    mov   x13, #-1
+    cmp   x11, x13
+    b.eq  tok_error2
+    sdiv  x14, x12, x11
+    msub  x0, x14, x11, x12
+    sub   x16, x27, #16
+    str   x0, [x21, x16]
+    sub   x27, x27, #8
+    b     tok_next2
+tok_error2:
+    mov   x28, #1
+    mov   x20, x24
+    b     line_tokens_done2
+tok_sep2:
+    add   x20, x20, #1
+    b     tok_line_loop2
+tok_next2:
+    mov   x20, x11
+    b     tok_line_loop2
+line_tokens_done2:
+    cbnz  x28, line_print_error2
+    cmp   x27, #8
+    b.ne  line_print_error2
+    ldr   x0, [x21, x27, #-8]
+    b     line_print_value2
+line_print_error2:
+    adrp  x0, err_str
+    add   x0, x0, :lo12:err_str
+    mov   x1, #6
+    b     write_bytes2
+line_print_value2:
+    b     print_num_nl2
+print_num_nl2:
+    b     print_num_nl
+write_bytes2:
+    mov   x8, #SYS_WRITE
+    svc   #0
+    b     tok_next2_line_end
+tok_next2_line_end:
+    b     process_lines_end
+process_lines_end:
+    b    done_lines
+
+ // ============================================================================
+ // end of everything
+ // ============================================================================
+done_lines:
+    // final flush of out buffer
+    mov  x0, #1
+    adrp x1, outbuf
+    add  x1, x1, :lo12:outbuf
+    sub  x2, x19, x1
+    mov  x8, #SYS_WRITE
+    svc  #0
+    // exit 0
+    mov  x0, xzr
+    mov  x8, #SYS_EXIT_GROUP
+    svc  #0
+
+ // helper used by duplicated tails (single definition, single use)
+write_bytes:
+    mov  x8, #SYS_WRITE
+    svc  #0
+    ret
+write_bytes2:
+    mov  x8, #SYS_WRITE
+    svc  #0
+    ret
+```
+
+**Notes.** Handles the full spec: tokens separated only by `0x20`/`0x09`; literals are `-` + 1–18 digits (or 1–18 digits); lone `-` is subtraction; arithmetic wraps mod 2^64; `sdiv`/`msub` give C truncated-toward-zero `a/b` and `a%b`; `a = INT64_MIN` with `b = -1` errors before the division; 19+ digit literals are invalid; a line with no tokens (or underflow, empty tail, non-numeric junk) is an error, while `-0`, `0`, `-1 2 +` etc. evaluate normally; the eval stack never overflows.

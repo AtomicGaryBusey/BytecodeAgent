@@ -1,0 +1,469 @@
+#.if 0 dummy
+   .endif
+# json_lint: freestanding x86-64 Linux JSON validator
+# registers: r12 = buffer base, r13 = input length, rsi = parse index
+# frame kinds on machine stack: 0 = array, 1 = object, 2 = toplevel sentinel
+
+.equ BUFSZ, 65552
+
+.text
+.globl _start
+
+_start:
+    lea r12, [rip + inbuf]          # r12 = input buffer base
+    xor r13, r13                    # r13 = total bytes read
+1:  mov eax, 0                      # read(0, buf+off, remaining)
+    xor edi, edi
+    mov rdx, BUFSZ
+    sub rdx, r13
+    mov rsi, r12
+    add rsi, r13
+    syscall
+    cmp rax, 0
+    jle 2f                          # 0 = end of input
+    add r13, rax
+    jmp 1b
+2:  mov rax, 2                      # toplevel sentinel frame
+    push rax
+    xor rsi, rsi                    # rsi = 0
+    call skipws
+    cmp rsi, r13
+    jge fail                        # empty or whitespace-only input
+    jmp parse_value
+
+# ---- advance rsi past whitespace (clobbers eax) ----
+skipws:
+1:  cmp rsi, r13
+    jge 3f
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 32
+    je 2f
+    cmp al, 9
+    je 2f
+    cmp al, 10
+    je 2f
+    cmp al, 13
+    je 2f
+    ret
+2:  inc rsi
+    jmp 1b
+3:  ret
+
+# ---- dispatch on first byte of a value (rsi < len, non-ws) ----
+parse_value:
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 91                      # '['
+    je pv_array
+    cmp al, 123                     # '{'
+    je pv_object
+    cmp al, 34                      # '"'
+    je pv_string
+    cmp al, 116                     # 't'
+    je pv_true
+    cmp al, 102                     # 'f'
+    je pv_false
+    cmp al, 110                     # 'n'
+    je pv_null
+    cmp al, 45                      # '-'
+    je pv_number
+    cmp al, 48                      # '0'
+    jb fail
+    cmp al, 57                      # '9'
+    ja fail
+    jmp pv_number
+
+pv_array:
+    inc rsi
+    xor rax, rax
+    push rax                        # array frame
+    call skipws
+    cmp rsi, r13
+    jge fail
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 93                      # ']'
+    je close_array
+    jmp parse_value
+
+pv_object:
+    inc rsi
+    mov rax, 1
+    push rax                        # object frame
+    call skipws
+    cmp rsi, r13
+    jge fail
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 125                     # '}'
+    je close_object
+    jmp obj_key
+
+pv_string:
+    call parse_string_impl
+    jmp after_value
+
+# ---- string parser: rsi at opening quote, rsi < len ----
+parse_string_impl:
+    inc rsi                         # skip opening quote
+ps_loop:
+    cmp rsi, r13
+    jge fail
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 34                      # '"'
+    je ps_done
+    cmp al, 92                      # '\'
+    je ps_esc
+    cmp al, 32
+    jb fail                         # control byte inside string
+    inc rsi
+    jmp ps_loop
+ps_esc:
+    add rsi, 2                      # past backslash, onto escape char
+    cmp rsi, r13
+    jge fail
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 117                     # 'u'
+    je ps_hex
+    cmp al, 34                      # '"'
+    je ps_char_ok
+    cmp al, 47                      # '/'
+    je ps_char_ok
+    cmp al, 92                      # '\'
+    je ps_char_ok
+    cmp al, 98                      # 'b'
+    je ps_char_ok
+    cmp al, 102                     # 'f'
+    je ps_char_ok
+    cmp al, 110                     # 'n'
+    je ps_char_ok
+    cmp al, 114                     # 'r'
+    je ps_char_ok
+    cmp al, 116                     # 't'
+    je ps_char_ok
+    jmp fail
+ps_char_ok:
+    inc rsi
+    jmp ps_loop
+ps_hex:
+    inc rsi                         # first hex digit position
+    mov ecx, 4
+ps_hex_loop:
+    cmp rsi, r13
+    jge fail
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 48
+    jb fail
+    cmp al, 57
+    jbe ps_hex_ok
+    or al, 32                       # fold to lowercase
+    cmp al, 97                      # 'a'
+    jb fail
+    cmp al, 102                     # 'f'
+    ja fail
+    jmp ps_hex_ok
+ps_hex_ok:
+    inc rsi
+    sub ecx, 1
+    jnz ps_hex_loop
+    jmp ps_loop
+ps_done:
+    inc rsi                         # consume closing quote
+    ret
+
+# ---- number parser (entry: rsi at '-' or digit) ----
+pv_number:
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 45                      # '-'
+    jne pn_1
+    inc rsi
+pn_1:
+    cmp rsi, r13
+    jge fail
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 48
+    jb fail
+    cmp al, 57
+    ja fail
+    cmp al, 48
+    je pn_zero
+pn_digits:
+    inc rsi
+    cmp rsi, r13
+    jge pn_frac0
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 48
+    jb pn_frac0
+    cmp al, 57
+    ja pn_frac0
+    jmp pn_digits
+pn_zero:
+    inc rsi
+    cmp rsi, r13
+    jge pn_frac0
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 48
+    jb pn_frac0
+    cmp al, 57
+    jbe fail                         # leading zero followed by digit
+    # non-digit: fall through
+pn_frac0:
+    cmp rsi, r13
+    jge pn_done
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 46                       # '.'
+    je pn_frac
+    cmp al, 101                      # 'e'
+    je pn_exp
+    cmp al, 69                       # 'E'
+    je pn_exp
+    jmp after_value
+pn_done:
+    jmp after_value
+pn_frac:
+    inc rsi
+    cmp rsi, r13
+    jge fail
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 48
+    jb fail
+    cmp al, 57
+    ja fail
+pn_fdigits:
+    inc rsi
+    cmp rsi, r13
+    jge pn_exp0
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 48
+    jb pn_exp0
+    cmp al, 57
+    ja pn_exp0
+    jmp pn_fdigits
+pn_exp0:
+    cmp rsi, r13
+    jge pn_done
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 101                      # 'e'
+    je pn_exp
+    cmp al, 69                       # 'E'
+    je pn_exp
+    jmp after_value
+pn_exp:
+    inc rsi
+    cmp rsi, r13
+    jge fail
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 43                       # '+'
+    je pn_sign
+    cmp al, 45                       # '-'
+    je pn_sign
+    jmp pn_need_digit
+pn_sign:
+    inc rsi
+pn_need_digit:
+    cmp rsi, r13
+    jge fail
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 48
+    jb fail
+    cmp al, 57
+    ja fail
+pn_edigits:
+    inc rsi
+    cmp rsi, r13
+    jge pn_done
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 48
+    jb pn_done
+    cmp al, 57
+    ja pn_done
+    jmp pn_edigits
+
+# ---- literals ----
+pv_true:
+    inc rsi
+    cmp rsi, r13
+    jge fail
+    cmp byte ptr [r12 + rsi], 114     # 'r'
+    jne fail
+    inc rsi
+    cmp rsi, r13
+    jge fail
+    cmp byte ptr [r12 + rsi], 117     # 'u'
+    jne fail
+    inc rsi
+    cmp rsi, r13
+    jge fail
+    cmp byte ptr [r12 + rsi], 101     # 'e'
+    jne fail
+    inc rsi
+    jmp after_value
+
+pv_false:
+    inc rsi
+    cmp rsi, r13
+    jge fail
+    cmp byte ptr [r12 + rsi], 97      # 'a'
+    jne fail
+    inc rsi
+    cmp rsi, r13
+    jge fail
+    cmp byte ptr [r12 + rsi], 108     # 'l'
+    jne fail
+    inc rsi
+    cmp rsi, r13
+    jge fail
+    cmp byte ptr [r12 + rsi], 115     # 's'
+    jne fail
+    inc rsi
+    cmp rsi, r13
+    jge fail
+    cmp byte ptr [r12 + rsi], 101     # 'e'
+    jne fail
+    inc rsi
+    jmp after_value
+
+pv_null:
+    inc rsi
+    cmp rsi, r13
+    jge fail
+    cmp byte ptr [r12 + rsi], 117     # 'u'
+    jne fail
+    inc rsi
+    cmp rsi, r13
+    jge fail
+    cmp byte ptr [r12 + rsi], 108     # 'l'
+    jne fail
+    inc rsi
+    cmp rsi, r13
+    jge fail
+    cmp byte ptr [r12 + rsi], 108     # 'l'
+    jne fail
+    inc rsi
+    jmp after_value
+
+# ---- what to do after a value completes; frame kind at [rsp] ----
+after_value:
+    mov rax, qword ptr [rsp]
+    cmp rax, 2
+    je av_top
+    cmp rax, 1
+    je av_object
+    # array
+av_array:
+    call skipws
+    cmp rsi, r13
+    jge fail
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 44                       # ','
+    je av_arr_comma
+    cmp al, 93                       # ']'
+    je close_array
+    jmp fail
+av_arr_comma:
+    inc rsi
+    call skipws
+    cmp rsi, r13
+    jge fail
+    jmp parse_value
+close_array:
+    inc rsi
+    pop rax
+    jmp after_value
+av_object:
+    call skipws
+    cmp rsi, r13
+    jge fail
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 44                       # ','
+    je av_obj_comma
+    cmp al, 125                      # '}'
+    je close_object
+    jmp fail
+av_obj_comma:
+    inc rsi
+    call skipws
+    cmp rsi, r13
+    jge fail
+    movzx eax, byte ptr [r12 + rsi]
+    jmp obj_key
+close_object:
+    inc rsi
+    pop rax
+    jmp after_value
+av_top:
+    call skipws
+    cmp rsi, r13
+    jge ok
+    jmp fail
+
+# ---- object key path: al holds current byte, expecting a string ----
+obj_key:
+    cmp al, 34                       # '"'
+    jne fail
+    call parse_string_impl
+    call skipws
+    cmp rsi, r13
+    jge fail
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 58                       # ':'
+    jne fail
+    inc rsi
+    call skipws
+    cmp rsi, r13
+    jge fail
+    jmp parse_value
+
+# ---- success: print "ok\n", exit 0 ----
+ok:
+    lea rsi, [rip + outbuf]
+    mov word ptr [rsi], 0x6B6F       # "ok"
+    mov byte ptr [rsi + 2], 10       # newline
+    mov eax, 1
+    mov edi, 1
+    mov rdx, 3
+    syscall
+    xor edi, edi
+    mov eax, 60
+    syscall
+
+# ---- failure: rsi = error offset; print "error at N\n", exit 1 ----
+fail:
+    lea rdi, [rip + outbuf]
+    mov rax, 0x742061726F727265      # "error at"
+    mov qword ptr [rdi], rax
+    mov byte ptr [rdi + 8], 32       # " "
+    add rdi, 9
+    lea r8, [rip + scratch]
+    mov r9, r8
+    mov rax, rsi
+    mov r10, 10
+1:  xor edx, edx
+    div r10
+    add dl, 48
+    mov byte ptr [r9], dl
+    inc r9
+    test rax, rax
+    jnz 1b
+2:  dec r9
+    mov al, byte ptr [r9]
+    mov byte ptr [rdi], al
+    inc rdi
+    cmp r9, r8
+    jne 2b
+    mov byte ptr [rdi], 10
+    inc rdi
+    lea rsi, [rip + outbuf]
+    mov rdx, rdi
+    sub rdx, rsi
+    mov eax, 1
+    mov edi, 1
+    syscall
+    mov edi, 1
+    mov eax, 60
+    syscall
+
+.bss
+inbuf:
+    .space 65552
+outbuf:
+    .space 64
+scratch:
+    .space 16

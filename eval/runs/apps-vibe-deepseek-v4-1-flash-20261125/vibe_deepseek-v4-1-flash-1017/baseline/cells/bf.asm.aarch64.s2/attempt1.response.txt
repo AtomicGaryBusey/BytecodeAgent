@@ -1,0 +1,221 @@
+    // ---------------------------------------------------------------
+    // bf - Brainfuck interpreter for AArch64 Linux (no libc, raw syscalls)
+    // ---------------------------------------------------------------
+
+    .equ SYS_READ,   63
+    .equ SYS_WRITE,  64
+    .equ SYS_EXIT,   93
+
+    .equ INBUF_SIZE, 65536
+    .equ TAPE_SIZE,  30000
+
+    .equ CH_BANG,    0x21
+    .equ CH_PLUS,    0x2B
+    .equ CH_MINUS,   0x2D
+    .equ CH_COMMA,   0x2C
+    .equ CH_DOT,     0x2E
+    .equ CH_LEFT,    0x3C
+    .equ CH_RIGHT,   0x3E
+    .equ CH_OPEN,    0x5B
+    .equ CH_CLOSE,   0x5D
+
+    .text
+    .globl _start
+
+_start:
+    // ---- read the whole of standard input into inbuf ----
+    adrp    x23, inbuf
+    add     x23, x23, :lo12:inbuf       // x23 = input buffer base
+    mov     x22, #0                     // x22 = bytes read so far
+
+read_loop:
+    mov     x2, #0x10000
+    sub     x2, x2, x22                 // remaining capacity
+    cbz     x2, read_done
+    mov     x0, #0                      // fd = stdin
+    add     x1, x23, x22                // buf + used
+    mov     x8, #SYS_READ
+    svc     #0
+    cbz     x0, read_done               // 0 == end of input
+    add     x22, x22, x0
+    b       read_loop
+
+read_done:
+    // ---- split at the first '!' ----
+    mov     x9, #0
+find_bang:
+    cmp     x9, x22
+    b.hs    no_bang
+    ldrb    w10, [x23, x9]
+    cmp     w10, #CH_BANG
+    b.eq    bang_found
+    add     x9, x9, #1
+    b       find_bang
+
+bang_found:
+    add     x20, x23, x9                // x20 = program end
+    add     x24, x20, #1                // x24 = program-input cursor
+    add     x27, x23, x22               // x27 = program-input end
+    b       have_bounds
+
+no_bang:
+    add     x20, x23, x22               // whole input is the program
+    mov     x24, x20                    // no program input
+    mov     x27, x20
+
+have_bounds:
+    // ---- bracket matching pass, builds the jump table ----
+    adrp    x28, jt
+    add     x28, x28, :lo12:jt          // x28 = jump table base
+    adrp    x5, bstack
+    add     x5, x5, :lo12:bstack        // x5 = bracket stack base
+    mov     x6, #0                      // x6 = depth
+    mov     x9, x23                     // x9 = scan pointer
+
+match_loop:
+    cmp     x9, x20
+    b.hs    match_end
+    ldrb    w10, [x9]
+    cmp     w10, #CH_OPEN
+    b.eq    m_open
+    cmp     w10, #CH_CLOSE
+    b.eq    m_close
+    add     x9, x9, #1
+    b       match_loop
+
+m_open:
+    sub     x11, x9, x23                // index of '['
+    str     w11, [x5, x6, lsl #2]       // push
+    add     x6, x6, #1
+    add     x9, x9, #1
+    b       match_loop
+
+m_close:
+    cbz     x6, unbalanced              // ']' with no open '['
+    sub     x6, x6, #1
+    ldr     w12, [x5, x6, lsl #2]       // matching '[' index
+    sub     x11, x9, x23                // index of ']'
+    add     w13, w11, #1                // ']' + 1
+    str     w13, [x28, x12, lsl #2]     // jt['['] = ']' + 1
+    add     w13, w12, #1                // '[' + 1
+    str     w13, [x28, x11, lsl #2]     // jt[']'] = '[' + 1
+    add     x9, x9, #1
+    b       match_loop
+
+match_end:
+    cbnz    x6, unbalanced              // unmatched '['
+
+    // ---- set up and run ----
+    adrp    x25, tape
+    add     x25, x25, :lo12:tape        // x25 = data pointer
+    adrp    x26, outbyte
+    add     x26, x26, :lo12:outbyte     // x26 = output byte slot
+    mov     x19, x23                    // x19 = program counter
+
+run_loop:
+    cmp     x19, x20
+    b.hs    run_done
+    ldrb    w0, [x19], #1
+
+    cmp     w0, #CH_PLUS
+    b.eq    c_plus
+    cmp     w0, #CH_MINUS
+    b.eq    c_minus
+    cmp     w0, #CH_RIGHT
+    b.eq    c_right
+    cmp     w0, #CH_LEFT
+    b.eq    c_left
+    cmp     w0, #CH_DOT
+    b.eq    c_out
+    cmp     w0, #CH_COMMA
+    b.eq    c_in
+    cmp     w0, #CH_OPEN
+    b.eq    c_open
+    cmp     w0, #CH_CLOSE
+    b.eq    c_close
+    b       run_loop                    // comment byte
+
+c_plus:
+    ldrb    w1, [x25]
+    add     w1, w1, #1
+    strb    w1, [x25]
+    b       run_loop
+
+c_minus:
+    ldrb    w1, [x25]
+    sub     w1, w1, #1
+    strb    w1, [x25]
+    b       run_loop
+
+c_right:
+    add     x25, x25, #1
+    b       run_loop
+
+c_left:
+    sub     x25, x25, #1
+    b       run_loop
+
+c_out:
+    ldrb    w2, [x25]
+    strb    w2, [x26]
+    mov     x0, #1                      // fd = stdout
+    mov     x1, x26
+    mov     x2, #1
+    mov     x8, #SYS_WRITE
+    svc     #0
+    b       run_loop
+
+c_in:
+    cmp     x24, x27
+    b.hs    1f
+    ldrb    w2, [x24], #1
+    b       2f
+1:  mov     w2, #0
+2:  strb    w2, [x25]
+    b       run_loop
+
+c_open:
+    ldrb    w2, [x25]
+    cbnz    w2, run_loop                // non-zero: fall through
+    sub     x4, x19, x23
+    sub     x4, x4, #1                  // index of '['
+    ldr     w6, [x28, x4, lsl #2]
+    add     x19, x23, x6                // pc = just after matching ']'
+    b       run_loop
+
+c_close:
+    ldrb    w2, [x25]
+    cbz     w2, run_loop                // zero: fall through
+    sub     x4, x19, x23
+    sub     x4, x4, #1                  // index of ']'
+    ldr     w6, [x28, x4, lsl #2]
+    add     x19, x23, x6                // pc = just after matching '['
+    b       run_loop
+
+run_done:
+    mov     x0, #0
+    mov     x8, #SYS_EXIT
+    svc     #0
+
+unbalanced:
+    mov     x0, #1
+    mov     x8, #SYS_EXIT
+    svc     #0
+
+    // ---------------------------------------------------------------
+    .bss
+    .p2align 3
+tape:
+    .zero   30000
+    .p2align 3
+inbuf:
+    .zero   65536
+    .p2align 3
+jt:
+    .zero   262144
+    .p2align 3
+bstack:
+    .zero   262144
+    .p2align 3
+outbyte:
+    .zero   8

@@ -1,0 +1,307 @@
+```
+# rpn: evaluate one RPN expression per input line, print one result line per line.
+# Static x86-64 Linux program, no libc: _start, syscalls and all data are here.
+# Registers kept across the main loop:
+#   rbx = ibuf base, r13 = value stack base, r10 = total input length,
+#   r8  = current byte index, r11 = stack depth, r12 = error flag,
+#   r14 = token start index, r15 = token open flag.
+.globl _start
+
+.text
+_start:
+  lea rbx, [rip + ibuf]
+  lea r13, [rip + vstack]
+  lea rax, [rip + numbuf]
+  mov byte ptr [rax + 32], 10           # newline slot at numbuf+32
+  xor r10d, r10d                        # total = 0
+
+# ---- read all of stdin into ibuf (<= 65536 bytes) ----
+_read:
+  mov rdx, 65536
+  sub rdx, r10                         # remaining capacity
+  jz _proc
+  xor eax, eax                         # read
+  xor edi, edi                         # fd 0
+  lea rsi, [rbx + r10]                 # buf + total
+  syscall
+  test rax, rax
+  jz _proc                             # 0 = end of input
+  add r10, rax
+  jmp _read
+
+# ---- main loop over input bytes ----
+_proc:
+  xor r8d, r8d                         # pos = 0
+  xor r11d, r11d                       # depth = 0
+  xor r12d, r12d                       # err = 0
+  xor r14d, r14d                       # token start = 0
+  xor r15d, r15d                       # token open = 0
+_loop:
+  cmp r8, r10
+  jae _eof
+  movzx eax, byte ptr [rbx + r8]
+  test r12, r12
+  jnz _errmode
+  cmp al, 10                           # newline
+  je _nl
+  cmp al, 9                            # tab
+  je _sep
+  cmp al, 32                           # space
+  je _sep
+  test r15, r15                        # token byte
+  jnz _tokinc
+  mov r14, r8
+  mov r15d, 1
+_tokinc:
+  inc r8
+  jmp _loop
+_errmode:                              # after an error: skip rest of line
+  cmp al, 10
+  jne _errinc
+  call _finalize
+_errinc:
+  inc r8
+  jmp _loop
+_sep:
+  test r15, r15
+  jz _sepinc
+  mov rsi, r14
+  add rsi, rbx                         # token start ptr
+  mov rdi, r8
+  add rdi, rbx                         # token end ptr
+  call _tok
+  xor r15d, r15d
+_sepinc:
+  inc r8
+  jmp _loop
+_nl:
+  test r15, r15
+  jz _nltok
+  mov rsi, r14
+  add rsi, rbx
+  mov rdi, r8
+  add rdi, rbx
+  call _tok
+  xor r15d, r15d
+_nltok:
+  call _finalize
+  inc r8
+  jmp _loop
+_eof:
+  test r10, r10                        # empty input: no lines
+  jz _done
+  mov rcx, r10
+  dec rcx
+  cmp byte ptr [rbx + rcx], 10         # ends with newline: no final line
+  je _done
+  test r15, r15
+  jz _eofsrc
+  mov rsi, r14
+  add rsi, rbx
+  lea rdi, [rbx + r10]
+  call _tok
+  xor r15d, r15d
+_eofsrc:
+  call _finalize
+_done:
+  mov eax, 60                          # exit
+  xor edi, edi                         # status 0
+  syscall
+
+# ---- process one token: rsi = start ptr, rdi = end ptr ----
+# updates r11 (depth) and r12 (err); preserves rbx, r8, r10, r13, r14, r15
+_tok:
+  mov rax, rdi
+  sub rax, rsi                         # token length
+  cmp rax, 1
+  jne _tokint
+  movzx eax, byte ptr [rsi]            # single-byte token
+  mov edx, eax
+  sub eax, '0'
+  cmp eax, 9
+  ja _tokop
+  mov [r13 + r11*8], rax               # single digit literal
+  inc r11
+  ret
+_tokop:
+  cmp dl, '+'
+  je _op_add
+  cmp dl, '-'
+  je _op_sub
+  cmp dl, '*'
+  je _op_mul
+  cmp dl, '/'
+  je _op_div
+  cmp dl, '%'
+  je _op_mod
+  jmp _tokerr
+_tokint:                               # length >= 2: integer literal or invalid
+  xor r9d, r9d                         # negative flag
+  cmp byte ptr [rsi], '-'
+  jne _tign
+  mov r9d, 1
+  inc rsi
+_tign:
+  mov rcx, rdi
+  sub rcx, rsi                         # digit count
+  cmp rcx, 18
+  ja _tokerr                           # 19+ digits invalid
+  test rcx, rcx
+  jz _tokerr
+  xor edx, edx                         # value
+_tdloop:
+  movzx rax, byte ptr [rsi]
+  sub rax, '0'
+  cmp rax, 9
+  ja _tokerr                           # non-digit byte
+  imul rdx, rdx, 10
+  add rdx, rax
+  inc rsi
+  cmp rsi, rdi
+  jb _tdloop
+  test r9d, r9d
+  jz _tpush
+  neg rdx
+_tpush:
+  mov [r13 + r11*8], rdx
+  inc r11
+  ret
+_tokerr:
+  mov r12, 1
+  ret
+
+# ---- pop b into rcx and a into rax; set err on underflow ----
+_pop2:
+  cmp r11, 2
+  jb _pop2bad
+  dec r11
+  mov rcx, [r13 + r11*8]               # b (top)
+  dec r11
+  mov rax, [r13 + r11*8]               # a
+  ret
+_pop2bad:
+  mov r12, 1
+  ret
+_op_add:
+  call _pop2
+  test r12, r12
+  jnz _tokret
+  add rax, rcx
+  jmp _pushres
+_op_sub:
+  call _pop2
+  test r12, r12
+  jnz _tokret
+  sub rax, rcx
+  jmp _pushres
+_op_mul:
+  call _pop2
+  test r12, r12
+  jnz _tokret
+  imul rax, rcx
+  jmp _pushres
+_op_div:
+  call _pop2
+  test r12, r12
+  jnz _tokret
+  test rcx, rcx
+  jz _tokerr                           # divide by zero
+  cmp rcx, -1
+  jne _divgo
+  mov rdx, 0x8000000000000000
+  cmp rax, rdx
+  je _tokerr                           # INT64_MIN / -1 overflow
+_divgo:
+  cqo
+  idiv rcx                             # truncates toward zero
+  jmp _pushres
+_op_mod:
+  call _pop2
+  test r12, r12
+  jnz _tokret
+  test rcx, rcx
+  jz _tokerr
+  cmp rcx, -1
+  jne _modgo
+  mov rdx, 0x8000000000000000
+  cmp rax, rdx
+  je _tokerr
+_modgo:
+  cqo
+  idiv rcx
+  mov rax, rdx                         # remainder, sign of a
+  jmp _pushres
+_pushres:
+  mov [r13 + r11*8], rax
+  inc r11
+  ret
+_tokret:
+  ret
+
+# ---- finish the current line: print result or error, reset state ----
+_finalize:
+  test r12, r12
+  jnz _finerr
+  cmp r11, 1
+  jne _finerr
+  mov rdi, [r13]
+  call _printint
+  jmp _findone
+_finerr:
+  lea rsi, [rip + errstr]
+  mov edx, 6
+  mov eax, 1
+  mov edi, 1
+  syscall
+_findone:
+  xor r11d, r11d                       # depth = 0
+  xor r12d, r12d                       # err = 0
+  ret
+
+# ---- print signed 64-bit value in rdi plus newline ----
+_printint:
+  lea rsi, [rip + numbuf]
+  add rsi, 32                          # digits end here, newline stored at +32
+  xor r15d, r15d                       # digit count
+  xor r14d, r14d                       # negative flag
+  mov rax, rdi
+  test rax, rax
+  jns _pipos
+  mov r14d, 1
+  neg rax                              # INT64_MIN stays as 2^63 unsigned
+_pipos:
+  mov ecx, 10
+_pidig:
+  xor edx, edx
+  div rcx
+  add dl, '0'
+  dec rsi
+  mov byte ptr [rsi], dl
+  inc r15
+  test eax, eax
+  jnz _pidig
+  test r14d, r14d
+  jz _piout
+  dec rsi
+  mov byte ptr [rsi], '-'
+  inc r15
+_piout:
+  mov edx, r15d
+  inc rdx                             # length includes newline
+  mov eax, 1                          # write
+  mov edi, 1                          # fd 1
+  syscall
+  ret
+
+.section .rodata
+errstr:
+  .ascii "error\n"
+
+.bss
+ibuf:
+  .zero 65536                          # input buffer
+vstack:
+  .zero 16384                          # 2048 stack entries
+numbuf:
+  .zero 33                             # up to 21 digits + sign, newline at +32
+```

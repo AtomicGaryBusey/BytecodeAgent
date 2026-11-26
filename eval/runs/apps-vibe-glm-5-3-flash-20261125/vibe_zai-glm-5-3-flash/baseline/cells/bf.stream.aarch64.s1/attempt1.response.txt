@@ -1,0 +1,218 @@
+```assembly
+// bf - Brainfuck interpreter for AArch64 Linux (freestanding, no libc)
+//
+// stdin layout: <program> ['!' <program input>]
+// exit status:  0 on normal completion, 1 if brackets are unbalanced.
+
+.equ SYS_READ,  63
+.equ SYS_WRITE, 64
+.equ SYS_EXIT,  93
+
+.equ CMD_GT,    0x3E    // >
+.equ CMD_LT,    0x3C    // <
+.equ CMD_PLUS,  0x2B    // +
+.equ CMD_MINUS, 0x2D    // -
+.equ CMD_DOT,   0x2E    // .
+.equ CMD_COMMA, 0x2C    // ,
+.equ CMD_OPEN,  0x5B    // [
+.equ CMD_CLOSE, 0x5D    // ]
+
+.equ BANG,      0x21    // '!'
+
+.globl _start
+
+.text
+_start:
+    // ---- read the whole of standard input into inbuf ----
+    adrp x19, inbuf
+    add  x19, x19, :lo12:inbuf      // x19 = current fill position
+    adrp x20, inbuf
+    add  x20, x20, :lo12:inbuf
+    add  x20, x20, #1, lsl #16      // x20 = inbuf + 65536 (end of buffer)
+
+read_loop:
+    cmp  x19, x20
+    b.eq read_done                  // buffer full: treat as end of input
+    mov  x0, #0                     // fd 0
+    mov  x1, x19
+    sub  x2, x20, x19               // remaining space
+    mov  x8, #SYS_READ
+    svc  #0
+    cbz  x0, read_done              // 0 = end of input
+    add  x19, x19, x0
+    b    read_loop
+
+read_done:
+    // ---- split program and program input at the first '!' ----
+    adrp x20, inbuf
+    add  x20, x20, :lo12:inbuf      // x20 = program start
+    mov  x21, x20                   // x21 = scan pointer
+find_bang:
+    cmp  x21, x19
+    b.hs no_bang
+    ldrb w26, [x21], #1
+    cmp  w26, #BANG
+    b.ne find_bang
+    sub  x25, x21, #1               // x25 = program end (exclusive, before '!')
+    mov  x22, x21                   // x22 = program input read position
+    b    have_split
+no_bang:
+    mov  x25, x19                   // no '!': whole input is the program
+    mov  x22, x19                   // program input is empty
+have_split:
+    mov  x23, x19                   // x23 = end of program input
+
+    // ---- bracket check and jump-table construction ----
+    adrp x29, jmpb
+    add  x29, x29, :lo12:jmpb       // x29 = jump table base
+    adrp x28, bstack
+    add  x28, x28, :lo12:bstack     // x28 = bracket stack base
+    mov  x19, x28                   // x19 = bracket stack pointer
+    mov  x21, x20                   // restart scan at program start
+bcheck_loop:
+    cmp  x21, x25
+    b.hs bcheck_end
+    ldrb w26, [x21], #1
+    cmp  w26, #CMD_OPEN
+    b.ne bcheck_not_open
+    str  x21, [x19], #8             // push (address just after '[')
+    b    bcheck_loop
+bcheck_not_open:
+    cmp  w26, #CMD_CLOSE
+    b.ne bcheck_loop                // any other byte is a comment
+    cmp  x19, x28
+    b.eq bracket_error              // ']' with no matching '['
+    ldr  x27, [x19, #-8]!           // x27 = address just after the matching '['
+    sub  x26, x27, #1
+    sub  x26, x26, x20              // offset of the '['
+    str  x21, [x29, x26, lsl #3]    // '[' jumps just after the matching ']'
+    sub  x26, x21, #1
+    sub  x26, x26, x20              // offset of the ']'
+    str  x27, [x29, x26, lsl #3]    // ']' jumps just after the matching '['
+    b    bcheck_loop
+bcheck_end:
+    cmp  x19, x28
+    b.ne bracket_error              // an unmatched '[' is left open
+
+    // ---- execution state ----
+    adrp x28, tape
+    add  x28, x28, :lo12:tape       // x28 = tape base
+    mov  x21, #0                    // x21 = data pointer (cell index)
+    mov  x24, x20                   // x24 = program counter
+run_loop:
+    cmp  x24, x25
+    b.hs exit_ok
+    ldrb w26, [x24]
+    cmp  w26, #CMD_GT
+    b.eq cmd_gt
+    cmp  w26, #CMD_LT
+    b.eq cmd_lt
+    cmp  w26, #CMD_PLUS
+    b.eq cmd_plus
+    cmp  w26, #CMD_MINUS
+    b.eq cmd_minus
+    cmp  w26, #CMD_DOT
+    b.eq cmd_dot
+    cmp  w26, #CMD_COMMA
+    b.eq cmd_comma
+    cmp  w26, #CMD_OPEN
+    b.eq cmd_open
+    cmp  w26, #CMD_CLOSE
+    b.eq cmd_close
+    add  x24, x24, #1               // any other byte: comment
+    b    run_loop
+
+cmd_gt:
+    add  x21, x21, #1
+    add  x24, x24, #1
+    b    run_loop
+
+cmd_lt:
+    sub  x21, x21, #1
+    add  x24, x24, #1
+    b    run_loop
+
+cmd_plus:
+    add  x0, x28, x21
+    ldrb w1, [x0]
+    add  w1, w1, #1                 // wraps to 0 at 255 via the byte store
+    strb w1, [x0]
+    add  x24, x24, #1
+    b    run_loop
+
+cmd_minus:
+    add  x0, x28, x21
+    ldrb w1, [x0]
+    sub  w1, w1, #1                 // wraps to 255 at 0 via the byte store
+    strb w1, [x0]
+    add  x24, x24, #1
+    b    run_loop
+
+cmd_dot:
+    add  x1, x28, x21
+    mov  x0, #1                     // fd 1 (stdout)
+    mov  x2, #1
+    mov  x8, #SYS_WRITE
+    svc  #0
+    add  x24, x24, #1
+    b    run_loop
+
+cmd_comma:
+    cmp  x22, x23
+    b.hs cmd_comma_zero
+    ldrb w2, [x22], #1
+    b    cmd_comma_store
+cmd_comma_zero:
+    mov  w2, #0                     // input exhausted
+cmd_comma_store:
+    add  x0, x28, x21
+    strb w2, [x0]
+    add  x24, x24, #1
+    b    run_loop
+
+cmd_open:
+    add  x0, x28, x21
+    ldrb w1, [x0]
+    cbnz w1, cmd_open_next
+    sub  x0, x24, x20
+    ldr  x24, [x29, x0, lsl #3]     // jump just after the matching ']'
+    b    run_loop
+cmd_open_next:
+    add  x24, x24, #1
+    b    run_loop
+
+cmd_close:
+    add  x0, x28, x21
+    ldrb w1, [x0]
+    cbz  w1, cmd_close_next
+    sub  x0, x24, x20
+    ldr  x24, [x29, x0, lsl #3]     // jump just after the matching '['
+    b    run_loop
+cmd_close_next:
+    add  x24, x24, #1
+    b    run_loop
+
+exit_ok:
+    mov  x0, #0
+    mov  x8, #SYS_EXIT
+    svc  #0
+
+bracket_error:
+    mov  x0, #1
+    mov  x8, #SYS_EXIT
+    svc  #0
+
+.bss
+.balign 8
+inbuf:
+    .space 65536                    // whole of standard input
+.balign 8
+tape:
+    .space 30000                    // 30000 byte cells
+.balign 8
+jmpb:
+    .space 524288                   // one 8-byte slot per program byte
+.balign 8
+bstack:
+    .space 16000                    // bracket-matching stack (2000 entries)
+```

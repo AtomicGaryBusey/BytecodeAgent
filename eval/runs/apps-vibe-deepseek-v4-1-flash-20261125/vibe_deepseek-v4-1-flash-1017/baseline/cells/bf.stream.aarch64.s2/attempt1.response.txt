@@ -1,0 +1,193 @@
+    .text
+    .globl _start
+
+// ---------------------------------------------------------------
+// Register map during execution:
+//   x19 = program base        x20 = program length
+//   x21 = jump table base     x22 = tape base
+//   x23 = data pointer        x24 = input cursor
+//   x25 = input end           x26 = program counter
+// ---------------------------------------------------------------
+
+_start:
+    // ---- Phase 1: read all of standard input into in_buf ----
+    adrp x9, in_buf
+    add  x9, x9, :lo12:in_buf          // x9 = in_buf
+    mov  x10, #0                       // x10 = total bytes read
+    movz x11, #1, lsl #16              // x11 = 65536 (max input)
+read_loop:
+    sub  x2, x11, x10                  // remaining space
+    cbz  x2, read_done
+    mov  x0, #0                        // fd 0
+    add  x1, x9, x10                   // buf + total
+    mov  x8, #63                       // read
+    svc  #0
+    cbz  x0, read_done                 // 0 = end of input
+    add  x10, x10, x0
+    b    read_loop
+read_done:
+    // x9 = buffer base, x10 = total length
+
+    // ---- Phase 2: split program / program input at first '!' ----
+    mov  x12, #0                       // scan index
+    mov  x13, x10                      // prog_len = total (no '!' case)
+find_bang:
+    cmp  x12, x10
+    b.hs find_done
+    ldrb w14, [x9, x12]
+    cmp  w14, #33                      // '!'
+    b.eq found_bang
+    add  x12, x12, #1
+    b    find_bang
+found_bang:
+    mov  x13, x12                      // prog_len = index of '!'
+    add  x12, x12, #1                  // input starts right after '!'
+find_done:
+    // x13 = program length, x12 = input start index
+
+    // ---- Phase 3: validate brackets and build jump table ----
+    adrp x14, jump_tab
+    add  x14, x14, :lo12:jump_tab      // x14 = jump table (4-byte entries)
+    adrp x15, bstack
+    add  x15, x15, :lo12:bstack        // x15 = bracket stack
+    mov  x16, #0                       // depth
+    mov  x17, #0                       // i
+bloop:
+    cmp  x17, x13
+    b.hs bend
+    ldrb w0, [x9, x17]
+    cmp  w0, #91                       // '['
+    b.eq is_open
+    cmp  w0, #93                       // ']'
+    b.eq is_close
+bnext:
+    add  x17, x17, #1
+    b    bloop
+is_open:
+    cmp  x16, #1000
+    b.hs berr
+    str  w17, [x15, x16, lsl #2]       // push position of '['
+    add  x16, x16, #1
+    b    bnext
+is_close:
+    cbz  x16, berr                     // ']' with no unmatched '['
+    sub  x16, x16, #1
+    ldr  w1, [x15, x16, lsl #2]        // position of matching '['
+    str  w17, [x14, x1, lsl #2]        // jump_tab['['] = ']' index
+    str  w1, [x14, x17, lsl #2]        // jump_tab[']'] = '[' index
+    b    bnext
+bend:
+    cbnz x16, berr                     // unclosed '['
+
+    // ---- Phase 4: set up machine state ----
+    mov  x19, x9                       // program base
+    mov  x20, x13                      // program length
+    mov  x21, x14                      // jump table
+    adrp x22, tape
+    add  x22, x22, :lo12:tape
+    mov  x23, #0                       // data pointer
+    add  x24, x9, x12                  // input cursor
+    add  x25, x9, x10                  // input end
+    mov  x26, #0                       // program counter
+
+exec_loop:
+    cmp  x26, x20
+    b.hs exec_done
+    ldrb w0, [x19, x26]
+    cmp  w0, #62                       // '>'
+    b.eq op_inc_ptr
+    cmp  w0, #60                       // '<'
+    b.eq op_dec_ptr
+    cmp  w0, #43                       // '+'
+    b.eq op_inc
+    cmp  w0, #45                       // '-'
+    b.eq op_dec
+    cmp  w0, #46                       // '.'
+    b.eq op_out
+    cmp  w0, #44                       // ','
+    b.eq op_in
+    cmp  w0, #91                       // '['
+    b.eq op_open
+    cmp  w0, #93                       // ']'
+    b.eq op_close
+exec_next:
+    add  x26, x26, #1
+    b    exec_loop
+
+op_inc_ptr:
+    add  x23, x23, #1
+    b    exec_next
+
+op_dec_ptr:
+    sub  x23, x23, #1
+    b    exec_next
+
+op_inc:
+    ldrb w1, [x22, x23]
+    add  w1, w1, #1
+    strb w1, [x22, x23]
+    b    exec_next
+
+op_dec:
+    ldrb w1, [x22, x23]
+    sub  w1, w1, #1
+    strb w1, [x22, x23]
+    b    exec_next
+
+op_out:
+    add  x1, x22, x23
+    mov  x0, #1                        // fd 1
+    mov  x2, #1
+    mov  x8, #64                       // write
+    svc  #0
+    b    exec_next
+
+op_in:
+    cmp  x24, x25
+    b.hs in_eof
+    ldrb w1, [x24]
+    add  x24, x24, #1
+    b    in_store
+in_eof:
+    mov  w1, #0
+in_store:
+    strb w1, [x22, x23]
+    b    exec_next
+
+op_open:
+    ldrb w1, [x22, x23]
+    cbnz w1, exec_next
+    ldr  w0, [x21, x26, lsl #2]
+    mov  x26, x0
+    b    exec_next
+
+op_close:
+    ldrb w1, [x22, x23]
+    cbz  w1, exec_next
+    ldr  w0, [x21, x26, lsl #2]
+    mov  x26, x0
+    b    exec_next
+
+exec_done:
+    mov  x0, #0
+    mov  x8, #93                       // exit
+    svc  #0
+
+berr:
+    mov  x0, #1
+    mov  x8, #93                       // exit(1)
+    svc  #0
+
+    .bss
+    .balign 8
+in_buf:
+    .zero 65536
+    .balign 8
+jump_tab:
+    .zero 262144
+    .balign 8
+tape:
+    .zero 30000
+    .balign 8
+bstack:
+    .zero 4096

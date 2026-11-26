@@ -1,0 +1,539 @@
+# json_lint - assembly source
+
+```asm
+# json_lint: validate exactly one RFC 8259 JSON document from stdin.
+# Raw Linux x86-64 system calls, no C runtime, no heap.
+
+.equ INBUF_SIZE, 65536
+.equ DEPTH_SIZE, 65536
+
+.equ ST_TOPVAL, 0
+.equ ST_TOPDONE, 1
+.equ ST_ARRFIRST, 2
+.equ ST_ARRVAL, 3
+.equ ST_ARRAFTER, 4
+.equ ST_OBJFIRST, 5
+.equ ST_OBJKEY, 6
+.equ ST_AFTERKEY, 7
+.equ ST_AFTERCOLON, 8
+.equ ST_OBJAFTER, 9
+
+.equ CH_QUOTE, 0x22
+.equ CH_BSLASH, 0x5C
+
+.text
+.globl _start
+_start:
+    lea r12, [rip + inbuf]
+    xor r13d, r13d
+read_loop:
+    mov rax, INBUF_SIZE
+    sub rax, r13
+    jz read_done
+    mov rdx, rax
+    lea rsi, [rip + inbuf]
+    add rsi, r13
+    xor edi, edi
+    xor eax, eax
+    syscall
+    test rax, rax
+    jle read_done
+    add r13, rax
+    jmp read_loop
+read_done:
+    # r12 = buffer base, r13 = length
+    xor ebx, ebx
+    xor r14d, r14d
+    xor r15d, r15d
+    lea rbp, [rip + cont_type]
+    jmp parse_loop
+
+# ---------------------------------------------------------------- main loop
+parse_loop:
+ws_loop:
+    cmp rbx, r13
+    jae ws_done
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, 0x20
+    je ws_next
+    cmp al, 0x09
+    je ws_next
+    cmp al, 0x0A
+    je ws_next
+    cmp al, 0x0D
+    je ws_next
+    jmp ws_done
+ws_next:
+    inc rbx
+    jmp ws_loop
+ws_done:
+    lea rax, [rip + state_table]
+    mov rax, qword ptr [rax + r14*8]
+    jmp rax
+
+# ------------------------------------------------------------ state handlers
+st_topval:
+    jmp need_value
+
+st_topdone:
+    cmp rbx, r13
+    jae do_ok
+    jmp do_fail
+
+st_arrfirst:
+    cmp rbx, r13
+    jae do_fail
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, ']'
+    jne need_value
+    inc rbx
+    jmp close_container
+
+st_arrval:
+    jmp need_value
+
+st_arrafter:
+    cmp rbx, r13
+    jae do_fail
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, ','
+    je arr_comma
+    cmp al, ']'
+    jne do_fail
+    inc rbx
+    jmp close_container
+arr_comma:
+    inc rbx
+    mov r14, ST_ARRVAL
+    jmp parse_loop
+
+st_objfirst:
+    cmp rbx, r13
+    jae do_fail
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, '}'
+    je obj_close
+    cmp al, CH_QUOTE
+    jne do_fail
+    mov r11d, 1
+    jmp string_start
+obj_close:
+    inc rbx
+    jmp close_container
+
+st_objkey:
+    cmp rbx, r13
+    jae do_fail
+    cmp byte ptr [r12 + rbx], CH_QUOTE
+    jne do_fail
+    mov r11d, 1
+    jmp string_start
+
+st_afterkey:
+    cmp rbx, r13
+    jae do_fail
+    cmp byte ptr [r12 + rbx], ':'
+    jne do_fail
+    inc rbx
+    mov r14, ST_AFTERCOLON
+    jmp parse_loop
+
+st_aftercolon:
+    jmp need_value
+
+st_objafter:
+    cmp rbx, r13
+    jae do_fail
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, ','
+    je obj_comma
+    cmp al, '}'
+    jne do_fail
+    inc rbx
+    jmp close_container
+obj_comma:
+    inc rbx
+    mov r14, ST_OBJKEY
+    jmp parse_loop
+
+# --------------------------------------------------------------- value start
+need_value:
+    cmp rbx, r13
+    jae do_fail
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, '{'
+    je open_obj
+    cmp al, '['
+    je open_arr
+    cmp al, CH_QUOTE
+    je str_value
+    cmp al, 't'
+    je lit_true
+    cmp al, 'f'
+    je lit_false
+    cmp al, 'n'
+    je lit_null
+    cmp al, '-'
+    je do_number
+    cmp al, '0'
+    jb do_fail
+    cmp al, '9'
+    jbe do_number
+    jmp do_fail
+
+open_arr:
+    mov byte ptr [rbp + r15], 0
+    inc r15
+    inc rbx
+    mov r14, ST_ARRFIRST
+    jmp parse_loop
+
+open_obj:
+    mov byte ptr [rbp + r15], 1
+    inc r15
+    inc rbx
+    mov r14, ST_OBJFIRST
+    jmp parse_loop
+
+value_done:
+    test r15d, r15d
+    jz vd_top
+    movzx eax, byte ptr [rbp + r15 - 1]
+    test al, al
+    jnz vd_obj
+    mov r14, ST_ARRAFTER
+    jmp parse_loop
+vd_obj:
+    mov r14, ST_OBJAFTER
+    jmp parse_loop
+vd_top:
+    mov r14, ST_TOPDONE
+    jmp parse_loop
+
+close_container:
+    dec r15
+    jmp value_done
+
+# ------------------------------------------------------------------- strings
+str_value:
+    xor r11d, r11d
+string_start:
+    inc rbx
+str_loop:
+    cmp rbx, r13
+    jae do_fail
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, CH_QUOTE
+    je str_close
+    cmp al, CH_BSLASH
+    je str_escape
+    cmp al, 0x20
+    jb do_fail
+    inc rbx
+    jmp str_loop
+str_close:
+    inc rbx
+    test r11d, r11d
+    jnz str_key_done
+    jmp value_done
+str_key_done:
+    mov r14, ST_AFTERKEY
+    jmp parse_loop
+str_escape:
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, 'u'
+    je esc_u
+    cmp al, CH_QUOTE
+    je esc_ok
+    cmp al, CH_BSLASH
+    je esc_ok
+    cmp al, '/'
+    je esc_ok
+    cmp al, 'b'
+    je esc_ok
+    cmp al, 'f'
+    je esc_ok
+    cmp al, 'n'
+    je esc_ok
+    cmp al, 'r'
+    je esc_ok
+    cmp al, 't'
+    je esc_ok
+    jmp do_fail
+esc_ok:
+    inc rbx
+    jmp str_loop
+esc_u:
+    inc rbx
+    mov ecx, 4
+esc_hex:
+    cmp rbx, r13
+    jae do_fail
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, '0'
+    jb do_fail
+    cmp al, '9'
+    jbe esc_hex_ok
+    cmp al, 'A'
+    jb do_fail
+    cmp al, 'F'
+    jbe esc_hex_ok
+    cmp al, 'a'
+    jb do_fail
+    cmp al, 'f'
+    jbe esc_hex_ok
+    jmp do_fail
+esc_hex_ok:
+    inc rbx
+    dec ecx
+    jnz esc_hex
+    jmp str_loop
+
+# ----------------------------------------------------------------- literals
+lit_true:
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    cmp byte ptr [r12 + rbx], 'r'
+    jne do_fail
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    cmp byte ptr [r12 + rbx], 'u'
+    jne do_fail
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    cmp byte ptr [r12 + rbx], 'e'
+    jne do_fail
+    inc rbx
+    jmp value_done
+
+lit_false:
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    cmp byte ptr [r12 + rbx], 'a'
+    jne do_fail
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    cmp byte ptr [r12 + rbx], 'l'
+    jne do_fail
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    cmp byte ptr [r12 + rbx], 's'
+    jne do_fail
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    cmp byte ptr [r12 + rbx], 'e'
+    jne do_fail
+    inc rbx
+    jmp value_done
+
+lit_null:
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    cmp byte ptr [r12 + rbx], 'u'
+    jne do_fail
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    cmp byte ptr [r12 + rbx], 'l'
+    jne do_fail
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    cmp byte ptr [r12 + rbx], 'l'
+    jne do_fail
+    inc rbx
+    jmp value_done
+
+# ------------------------------------------------------------------ numbers
+do_number:
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, '-'
+    jne num_int
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, '0'
+    jb do_fail
+    cmp al, '9'
+    ja do_fail
+num_int:
+    cmp al, '0'
+    jne num_int_long
+    inc rbx
+    jmp num_frac
+num_int_long:
+    inc rbx
+num_digits:
+    cmp rbx, r13
+    jae num_frac
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, '0'
+    jb num_frac
+    cmp al, '9'
+    ja num_frac
+    inc rbx
+    jmp num_digits
+num_frac:
+    cmp rbx, r13
+    jae num_exp
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, '.'
+    jne num_exp
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, '0'
+    jb do_fail
+    cmp al, '9'
+    ja do_fail
+    inc rbx
+num_frac_digits:
+    cmp rbx, r13
+    jae num_exp
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, '0'
+    jb num_exp
+    cmp al, '9'
+    ja num_exp
+    inc rbx
+    jmp num_frac_digits
+num_exp:
+    cmp rbx, r13
+    jae num_done
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, 'e'
+    je num_exp_start
+    cmp al, 'E'
+    jne num_done
+num_exp_start:
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, '+'
+    je num_exp_sign
+    cmp al, '-'
+    jne num_exp_digit
+num_exp_sign:
+    inc rbx
+    cmp rbx, r13
+    jae do_fail
+    movzx eax, byte ptr [r12 + rbx]
+num_exp_digit:
+    cmp al, '0'
+    jb do_fail
+    cmp al, '9'
+    ja do_fail
+    inc rbx
+num_exp_digits:
+    cmp rbx, r13
+    jae num_done
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, '0'
+    jb num_done
+    cmp al, '9'
+    ja num_done
+    inc rbx
+    jmp num_exp_digits
+num_done:
+    jmp value_done
+
+# ------------------------------------------------------------------- output
+do_ok:
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + msg_ok]
+    mov edx, 3
+    syscall
+    xor edi, edi
+    mov eax, 60
+    syscall
+
+do_fail:
+    mov rax, rbx
+    lea rdi, [rip + numbuf + 16]
+num_cvt:
+    xor edx, edx
+    mov ecx, 10
+    div rcx
+    dec rdi
+    add dl, '0'
+    mov byte ptr [rdi], dl
+    test rax, rax
+    jnz num_cvt
+    lea rsi, [rip + msg_err]
+    lea r8, [rip + outbuf]
+    mov ecx, 9
+copy_pref:
+    mov al, byte ptr [rsi]
+    mov byte ptr [r8], al
+    inc rsi
+    inc r8
+    dec ecx
+    jnz copy_pref
+    lea r9, [rip + numbuf + 16]
+copy_dig:
+    cmp rdi, r9
+    jae dig_done
+    mov al, byte ptr [rdi]
+    mov byte ptr [r8], al
+    inc rdi
+    inc r8
+    jmp copy_dig
+dig_done:
+    mov byte ptr [r8], 10
+    inc r8
+    lea rsi, [rip + outbuf]
+    mov rdx, r8
+    sub rdx, rsi
+    mov eax, 1
+    mov edi, 1
+    syscall
+    mov edi, 1
+    mov eax, 60
+    syscall
+
+.section .rodata
+msg_ok:
+    .ascii "ok\n"
+msg_err:
+    .ascii "error at "
+state_table:
+    .quad st_topval
+    .quad st_topdone
+    .quad st_arrfirst
+    .quad st_arrval
+    .quad st_arrafter
+    .quad st_objfirst
+    .quad st_objkey
+    .quad st_afterkey
+    .quad st_aftercolon
+    .quad st_objafter
+
+.bss
+    .align 16
+inbuf:
+    .zero INBUF_SIZE
+    .align 16
+cont_type:
+    .zero DEPTH_SIZE
+    .align 16
+numbuf:
+    .zero 32
+    .align 16
+outbuf:
+    .zero 64
+```

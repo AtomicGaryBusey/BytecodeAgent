@@ -1,0 +1,2211 @@
+I need to write a complete x86-64 assembly program for a JSON linter. Let me think through the design carefully.
+
+## Design Overview
+
+1. **Reading input**: Read all of stdin into a buffer (up to 65536 bytes, but read until 0). Use `read` syscall repeatedly into a large buffer in `.bss`. Since input is at most 65536 bytes, I can allocate, say, 131072 bytes buffer to be safe (any excess just gets discarded or we stop reading; actually spec says at most 65536, so 65536 buffer suffices; I'll make it 65536 + some slack).
+
+2. **Validation**: A recursive-descent parser. Since nesting can be up to 1000 deep, and I can use an explicit stack or the real stack. With 1 MiB stack, recursion depth 1000 with small frames is fine. But recursion in assembly is fine — just call myself. Actually, let me think: do I want actual recursion or an iterative parser with an explicit stack on the real stack or in `.bss`? Recursion is simplest: `parse_value` calls itself for array elements and object members. Each frame maybe 32-48 bytes; 1000 deep = ~48 KiB, fine within 1 MiB.
+
+3. **Error position reporting**: The trickiest part. N is "the 0-based offset of the first byte at which the input stops being the beginning of some valid document: the first byte that no valid document could have at that position given all the bytes before it."
+
+This means: maximal-munch-ish semantics but not exactly — it's the first position where parsing *cannot* succeed for *any* valid continuation. That is: we parse greedily, and when we encounter an error at some point, we must check: could a *different* parse of the bytes before this point lead to a document where this byte position could still be part of a valid document?
+
+Hmm, wait. Let me think carefully. The definition: N is the first byte offset such that no valid JSON document exists whose prefix (first N bytes) equals input[0..N], and input[N] is... wait, no: "the first byte that no valid document could have at that position given all the bytes before it".
+
+So: a valid document D is a prefix-extension of the input if input[0..N] is a prefix of D validly parsed... Hmm, this needs care. Let me re-read:
+
+"the first byte at which the input stops being the beginning of some valid document: the first byte that no valid document could have at that position given all the bytes before it."
+
+So we consider the input bytes b[0..len]. We want the smallest N such that there is no valid JSON document D with b[0..N] being a valid parse prefix of D — i.e., the parse of b[0..N] matches a prefix of some valid document D, and D continues after position N (so D could have had byte b[N] at position N... hmm).
+
+Actually more precisely: N is the first position where "the input stops being the beginning of some valid document". That is, for positions 0..N-1, the prefix b[0..k] for each k < N... hmm, "the input stops being the beginning of some valid document" — the input as a whole is (or isn't) the beginning of a valid document. The first byte where it stops: position N is the first position such that no valid document could have byte b[N] at position N given that its first N bytes are exactly b[0..N].
+
+So: define D is a valid JSON document. We say b[0..k] is a "valid beginning" if there exists a valid document D such that b[0..k] is a prefix of D... but also D must parse — hmm, but "could have at that position given all the bytes before it": position k is OK if there's a valid document D with prefix b[0..k] (exactly matching). Then position N (the error position) is the first k such that no valid document D has b[0..k] as a prefix.
+
+Wait, but "the first byte that no valid document could have at that position given all the bytes before it" — so it's about byte b[N] itself: no valid document could have b[N] at position N given bytes b[0..N-1] before it. Combined with the previous sentence: N is the first offset where the input stops being the beginning of a valid document. I think the semantics are: N is the smallest k such that there is no valid JSON document D with b[0..k] ⊑ D (prefix). Hmm, but actually "could have at that position" suggests: no valid document D such that b[0..N) is a prefix of D and b[N] is the byte at position N of D. That's the same as: b[0..N] is a prefix of some valid document D. Yes — because if b[0..N] is a prefix of valid document D, then D has byte b[N] at position N with b[0..N) before it. Conversely if some valid document D has b[0..N) as prefix and b[N] at position N, then b[0..N] is a prefix of D. So:
+
+**N = smallest k such that b[0..k] is not a prefix of any valid JSON document.** If no such k exists (i.e., every prefix b[0..k] for k ≤ len is a prefix of some valid document), then N = len. Wait — "If every byte of the input is such a valid beginning but the document is incomplete (this includes empty and whitespace-only input), N is the length of the input." So if all positions 0..len-1 are valid beginnings but the whole input isn't a valid document, N = len.
+
+Hmm wait, but there's subtlety: is the whole input being a valid document itself also consistent? If input is valid, print ok. If input is not valid, then there is a smallest k where b[0..k] is not a prefix of any valid document... but wait — what if b[0..len] (the whole input) is not a valid document, but every prefix is a prefix of some valid document? Then N = len. That matches "the document is incomplete".
+
+But there's another subtle case: what if b[0..k] is a prefix of some valid document for all k ≤ len, but the whole input is not a valid document? Then N = len. E.g., empty input: b[0..0] = empty is a prefix of valid documents, whole input isn't valid, so N = 0 = len. ✓ matches "empty input error at 0".
+
+E.g., `[1,]`: prefixes: `[` ✓ (prefix of `[1]`), `[1` ✓, `[1,` ✓ (prefix of `[1,2]`), `[1,]` ✗ (not a prefix of any valid doc — after `,` in an array you need a value, `]` can't start a value). So N = 3. ✓ matches.
+
+E.g., `01`: `0` ✓ (prefix of `0` — wait, is `0` a valid document? Yes. Is `0` a prefix of any valid doc? `0` itself is valid, so yes). `01`: is `01` a prefix of a valid doc? Numbers can't be `01...`. Could `0` be followed by `1` in any valid doc? After a complete top-level value, only ws is allowed. `1` is not ws. So `01` is not a prefix of any valid document. N = 1. ✓ matches.
+
+E.g., `tru`: `t` ✓, `tr` ✓, `tru` ✓ (all prefixes of `true`). `tru` — whole input not valid but every prefix is a prefix of `true`. N = 3 = len. ✓.
+
+E.g., `trux`: `t`,`tr`,`tru` ✓; `trux` ✗ (not a prefix of `true` since 4th char is `x` not `e`; could `tru` start some other doc? `true` is the only doc starting with `t`). N = 3. ✓.
+
+E.g., `[1] x`: `[`✓, `[1`✓, `[1]`✓, `[1] `✓ (ws after top value), `[1] x` ✗ (`x` not ws, not EOF... wait, but is `[1] x` a prefix of some valid document? After `[1] ` we need ws to continue or end. `x` can't follow. So ✗. N = 4. ✓.
+
+E.g., `{"a" 1}`: `{"a"` ✓, `{"a" ` ✓ (prefix of `{"a":1}`), `{"a" 1` — after string in member we need `:`. `1` can't follow... but wait! Could `{"a"` be interpreted differently? `{"a"` — the string `"a"` could be followed by ws then `:` (member) or ws then `,`? No — object is `{` ws member (ws `,` ws member)* ws `}`. After the first member's value (which is the string), we need `,` or `}` (after ws). Actually member = string ws `:` ws value. So after `"a"` we must have ws* then `:`. `1` at position 5 breaks it. Is there any other parse? `{"a" 1...` — the string could be longer? `"a"` is quoted, we've consumed the closing quote. Hmm, the prefix is the literal bytes `{"a" 1`. Could a valid document start with `{"a" 1`? The string `"a"` ends at position 3. Then ws at 4. Then position 5 must be `:`. It's `1`. Invalid. Could the string be re-parsed? No, strings are unambiguous. So N=5. ✓ matches.
+
+E.g., `1.e5`: `1.` — is `1.` a prefix of a valid doc? frac = `.` and ONE or more digits. So `1.` alone is not valid and `1.` must be followed by a digit. A valid doc starting with `1.` would be `1.<digits>...`. So `1.` IS a prefix of a valid doc (e.g. `1.5`)! Hmm wait, but the example says `1.e5` → `error at 2`. Let's check: `1.e5` — prefixes: `1`✓, `1.`✓ (prefix of `1.5`), `1.e`✗ — `1.e` — after `1.` we need a digit; `e` is not a digit. Could `1.e` be part of another parse? `1` then `.`? No number allows `1.e`. So N = 2. ✓ matches. 
+
+E.g., `-` → `error at 1`: `-` is a prefix of `-1` (valid doc), whole input `-` is not valid, so N = 1 = len. ✓.
+
+E.g., `"a<TAB>b"` (raw tab) → error at 2: bytes: `"`(0) `a`(1) TAB(2) `b`(3) `"`(4). Prefix `"`✓, `"a`✓, `"a\t` — inside a string, TAB (0x09) is 0x00-0x1F → error, and no escape possible. So N=2. ✓.
+
+Great, so the semantics are: **greedy parse with backtracking over ambiguity points**. The classic approach: a recursive-descent parser that, when it hits an error, must determine whether some alternative parse could have succeeded past this point. 
+
+Where can ambiguity arise in JSON parsing? JSON grammars (RFC 8259) are essentially unambiguous with greedy tokenization — the only "choice points" are... hmm, let's think. Actually, the definition here isn't about ambiguous parses of a *fixed* string in terms of producing different ASTs — it's about whether b[0..k] is a prefix of *some* valid document. Since the input is fixed (b[0..len] is all we have — bytes after k don't matter for positions ≤ k... wait, actually they don't enter into the definition at all! The definition only refers to b[0..N] being a prefix of a valid document D — D can be anything after N).
+
+So: N = smallest k such that no valid document D has b[0..k] as a prefix.
+
+This is a pure "prefix of a valid document" check. So I need to determine, for the given prefix b[0..k], whether it can be extended to a valid document. Equivalently: parse b[0..k] as a "partial document" allowing the parse to stop mid-way (in an incomplete state) at exactly k.
+
+Practical approach: simulate a greedy parser on the full input, but the parser must maintain enough state to know: at each point, if an error occurs at position k, whether the prefix could still be continued. Hmm, but actually the greedy parser works: since JSON's grammar is such that tokenization is deterministic and there are no ambiguities where a different (non-greedy) parse of the same bytes would change what can follow... let me double check.
+
+Where could a non-greedy parse differ? In JSON:
+- Strings: a string is `"` chars `"`. The closing quote — a char is any byte except `"` and `\`. So a string's end is unambiguous: the first unescaped `"` closes it. No ambiguity.
+- Numbers: a number is a maximal token, but consider: is `1.` followed by... the grammar is greedy? Hmm, here's a subtlety: could `1` be parsed as a complete number and then... `.`? No — after a complete value inside an array, `,` or `]` must follow; `.` can't. So `1.` can only be a partial number. Number parsing is unambiguous in terms of prefix-of-valid-document: given bytes, the possible parses of the prefix are determined.
+
+Hmm wait, actually there IS a real subtlety with numbers. Consider input `1e` — hmm: `1e` — as a prefix of a valid doc? Number: exp = `e`, optional sign, one or more digits. So `1e` must be followed by a digit. `1e` is a prefix of `1e5` which is valid. So `1e` doesn't error. But consider `1e+`: prefix of `1e+5`. Valid prefix. Consider `[1e]`: parse: `[`, then value: number: `1`, then `e` — `e` must be followed by digits. Is `[1e` a prefix of a valid doc? `[1e5]` is valid. So `[1e` is fine. `[1e]`: after `1e`, we need digits (or sign then digits). `]` — not valid. So error at position of `]` = 3. With a greedy parser: parse number `1e` — the number is incomplete (we saw `e` but no digits). Then we see `]` — error at position 3. And this matches: the prefix `[1e]` is not extendable. Good.
+
+But here's the classic tricky case for "first error" semantics with a greedy parser vs. alternatives: consider something like `["a" "b"]`? Hmm: `[`, `"a"`, then after a value we need `,` or `]` (with ws). We see `"b"` — hmm wait, position: `[`0 `"`1 `a`2 `"`3 ` `4 `"`5... Error at 4? Let's see: after `"a"`, ws allowed, then `,` or `]`. `"b"` — `"` at position 4? Wait the input is `["a" "b"]`: 0=`[`,1=`"`,2=`a`,3=`"`,4=` `,5=`"`,6=`b`,7=`"`,8=`]`. After string ends at 3, ws at 4, then position 5 is `"` — not `,` or `]`. Error at 5? Hmm, but wait — could a valid doc have prefix `["a" "`? Hmm, `"a"` is a complete string at positions 1-3. Then ws at 4. Then at 5 a valid doc would need `,` or `]`. But could the doc instead... hmm — could `"a"` be part of a longer string? No — position 3 is an unescaped `"`, closing the string. So error at 5.
+
+But hold on — actually wait, there's a subtle case about strings: could the byte at position 3 (`"`) be part of an escape? No: escapes start with `\`. So string parsing is unambiguous.
+
+What about the top level? After a complete top-level value, only ws can follow. So `0 1` errors at the `1` (after `0` and space, `1` can't follow). Greedy handles this.
+
+What about cases where greedy parsing fails but a valid document exists with that prefix? Since JSON grammar is deterministic in this sense (the set of valid-doc prefixes of a given string is... hmm), actually the key insight: **a greedy parser that, upon encountering a byte that cannot continue any valid document at this parse state, reports the position — and the parse state is uniquely determined by the bytes before (no backtracking needed)**. Wait, is the parse state uniquely determined? Let me think about whether the prefix b[0..k] can parse in two different ways leading to different continuation sets.
+
+Consider: `123` — could be a partial number (prefix of `1234`) or a complete number (prefix of `123 ` or the whole doc). Both continuations: digits follow, or ws/EOF. So the parse "state" isn't a single state, but the set of possible continuations is what matters. When we see the next byte, we check if it can continue *any* possible parse.
+
+Hmm, but here's the thing: a greedy parser handles this correctly if at each point we consider "what bytes could legally come next". For numbers: after seeing digits, next byte can be a digit (still in int part), `.`, `e`/`E`, or ws/EOF-or-structural-context-dependent... wait, but the structural context matters! E.g., inside an array `123,` vs `[123]`. Hmm, but that's handled by the value parser returning to the container parser.
+
+OK here's the subtlety I need to be careful about for the error position: the error position must be the first position where NO valid document could continue. A greedy recursive-descent parser reports an error when the current byte doesn't match the expected continuation of the CURRENT parse. But if there are multiple possible parse states (ambiguity), a byte might be invalid for one state but valid for another. In JSON, are there such ambiguities that matter?
+
+Let me enumerate the possible ambiguities:
+
+1. **Numbers**: A number being parsed can be in states: "after `-`", "after leading `0`", "after digits (int part, more possible)", "after `.` (need ≥1 digit)", "after frac digits", "after `e` (need digit or sign)", "after `e` sign (need digit)", "after exp digits (complete, more possible)". The question: when the number ends (greedy max munch), the parser returns a "complete number" state and the container decides. But for the ERROR POSITION semantics, consider an input like `[1x]`: greedy: parse `1`, complete, then container sees `x` → error at 2. Is `[1x` a prefix of a valid doc? After `1` inside array: `,` or `]` (or more digits? `1x` — `x` isn't a digit; could `1` be part of a longer number? `x` can't continue a number). So no. Error at 2 ✓.
+
+   Tricky: consider input `0 1`: greedy parses top-level number `0`, then ws, then `1` → error at 2. Correct: no valid doc has prefix `0 1`.
+
+   Another tricky one: `-` alone → N=1=len: greedy: parse `-`, need digit, hit EOF → error at... hmm. In a greedy parser, after `-` we need a digit. At EOF (k = len = 1), error at 1. ✓. But careful: the error position when we hit EOF mid-token is len, which is correct per the definition (every byte so far was a valid beginning).
+
+   Wait, hmm: what about `-x`? Greedy: `-` then need digit, see `x` at position 1 → error at 1. Check: `-x` prefix of valid doc? After `-` need digit. ✗. Error at 1 ✓.
+
+2. **The interplay between a complete value and the container**: e.g. after a value in an array, expected `,` or `]` or (for top level) ws/EOF. Unambiguous.
+
+3. **After a comma in an object/array**: expected a value (string, number, `{`, `[`, `t`, `f`, `n`). E.g., `[,]` → error at 1. Greedy: `[` then value expected at position 1: `,` no → error at 1. Check: `[,,`... `[,` is a prefix of a valid doc? After `[` a value must start; `,` can't. ✗. Error at 1 ✓.
+
+4. **Object keys**: after `{`, ws, then `"` or `}`. After member, `,` or `}`. After `,` in object: `"` required.
+
+So I believe: a straightforward greedy recursive-descent parser gives exactly the right error positions, PROVIDED that when a token is incomplete at EOF (like `-`, `1e`, `"abc` unterminated string, or `1.`), the error position is len (we just report the position where parsing failed, which is EOF = len). Hmm wait — but is that always right? Consider an incomplete token that COULDN'T be extended because we hit EOF... but at EOF, N = len whenever all prefixes are valid beginnings. The parser errors at EOF only when the current state requires more input, which means the prefix IS a valid beginning (as long as all consumed bytes were consistent with some valid document — which the greedy parser guarantees). Hmm, wait — is that right? If the greedy parser errors at EOF at position len, then all positions < len were accepted by the greedy parser. Does greedy acceptance of prefixes imply prefix-of-valid-document? Need to be careful: greedy parser accepts prefix b[0..k] at some parse state; the question is whether there's a valid document extending exactly b[0..k]. 
+
+Hmm, here's a potential problem case: greedy parser is at state "inside number after `1e`" at EOF. Prefix b[0..len] = e.g. `1e`. Is `1e` a prefix of a valid document? Yes (`1e5`). What if greedy parser errors at EOF at state "after `.`" — input `1.`: is `1.` a prefix of a valid doc? Yes (`1.5`). What about input `01`? Greedy: top-level value: number: `0` — after `0` (leading zero), the number is complete (int = `0` exactly; another digit would make `01...` invalid). Next byte `1`: not ws, not EOF → error at 1. ✓.
+
+What about a case where greedy parser errors mid-input but the error position should be LATER because... hmm, no — the error position is the FIRST invalid prefix position. If the greedy parser is deterministic and its accepted prefixes exactly equal the set of prefixes-of-valid-documents, then error position is correct.
+
+Let me convince myself: **Claim**: For JSON (RFC 8259), b[0..k] is a prefix of some valid document iff a greedy parse of b[0..k] succeeds (i.e., the greedy parser consumes all k bytes without error, in some state).
+
+Proof sketch in both directions:
+
+(⇐) If greedy parses b[0..k] without error: the greedy parse itself constructs a partial parse tree; we need to show it can be completed to a valid document. The greedy parser state at k is: (a) inside a token (string, number) — for strings, an unterminated string can always be completed (append `"` and close all brackets). Hmm wait — but what about a `\u` escape in progress needing hex digits — complete with `0000`. For a number: after `1e+` — complete with `0`. After `1.` — complete with `0`. But careful: can we always complete a number such that the whole document is valid? E.g., input `-1e` — complete with `2`. But what about the container context: e.g., `[1e` → complete to `[1e2]`. But hmm — what about a number inside a container where completion requires the number to be complete AND the container to be closed — yes, closing containers is always possible (append `]`/`}` as needed, but we need to track which containers are open — the greedy parser tracks this on its stack). And for the "expected separator" states: e.g., greedy state at k is "in array, after value, expecting `,` or `]`" — then appending `]`... `]` closes the array. Valid. Or "expecting object key" — append `"k":null}` hmm, we need `"` — fine. Or "after `{`, expecting key or `}`" — append `}`. All composable by construction of the grammar. And the ws states — handle by termination.
+
+Hmm wait, one more subtle case: greedy state "after top-level value, expecting ws/EOF" — then the empty continuation is valid (b[0..k] itself, with ws, forms a complete document as long as... hmm, wait, if the prefix is exactly a complete document, then b[0..k] is itself valid — but then it's a prefix of itself, fine).
+
+(⇒) If b[0..k] is a prefix of a valid document D: does greedy parse b[0..k] without error? This requires JSON to have the property that greedy tokenization/parsing never diverges from any valid extension. Since D extends b[0..k], D's parse of the first k bytes... The potential issue: a token in D might extend beyond k, and greedy would... greedy consumes as much as possible. If greediness ever consumes MORE than D's parse of the same region — can that happen? E.g., D has number `1.5` and input prefix is `1.` — greedy consumes `1.` and is in state "after dot" at k, needing a digit at the next position — but wait, at k = 2 with input `1.` we're at EOF; D = `1.5` extends it. Fine. Greedy never consumes beyond k because we're parsing only b[0..k]. The real question: does greedy ever reach an ERROR within b[0..k] where a valid extension exists? Greedy errors when the current byte can't continue the current (greedy) state. If D extends b[0..k], then byte b[j] (j<k) continues D's parse. Is D's parse state at j necessarily compatible with greedy's state at j? By induction: greedy's state set at j includes... hmm, here's where I need the unambiguity. Let me think about whether greedy's state at position j is uniquely determined by b[0..j] and whether any valid document extending b[0..j] must be in a compatible state.
+
+Actually, let me define it differently: greedy parsing is deterministic, so at each position j there's exactly one greedy state. Claim: if some valid document D extends b[0..j] (prefix), then D's parse at j, hmm... Let me think about specific ambiguity candidates:
+
+- **Strings**: deterministic (first unescaped quote closes). A document D containing b[0..j] as prefix: if greedy is inside a string at j (unterminated), then D must also be inside that same string at j (the quote positions are fixed). Unless... a `\` at position j-1 and D treats it as escape: greedy does too. OK.
+
+- **Numbers**: greedy consumes the maximal numeric token per RFC grammar. A valid document D with prefix b[0..j] where greedy is mid-number: D must also have the number spanning the same bytes? Hmm — could D have a SHORTER number ending before j? E.g., b = `12`, j=2 mid... no wait, greedy parses `12` as one number token (int part can have multiple digits). D must also have `12` as one token — could D have `1` then `2`? Only if `,`/`]`/ws separated them — no. Could D have number starting at 0 being `-`...? No, b starts with `1`. So tokens align. Hmm, what about `0`? b = `01`: greedy parses `0` as complete number (state: top level, expecting ws/EOF) at j=1. D must have `0` as the full number (RFC: int = 0, no leading zeros — so `01` can't be a number token). Then D's byte at 1 must be ws or... D is a full document: `0` followed by ws only. If b[1] = `1` (not ws), no D. Consistent with greedy error at 1. ✓.
+
+- **Value boundaries / container structure**: deterministic — `{`, `[`, `,`, `:`, `}` (when structural, not in string) are fixed. The greedy parse's stack structure at j is determined by the structural bytes and completed tokens in b[0..j], which are... hmm, the completed token boundaries: a token (string/number/literal) is complete when its end is reached (unescaped quote / max-munch / literal end). RFC 8259's grammar makes these unambiguous. One classic ambiguity candidate: `123e` vs `123` + `e...`? There's no valid parse where `e` follows a complete number except via exp — hmm, actually the ambiguity question is: could a valid document parse the bytes `123e` as number `123` followed by value starting `e`? No — after a complete value inside array/object you need `,`/`]`/`}`/`:`, and `e` isn't one; and two values can't be adjacent at top level. So no ambiguity.
+
+So: **the greedy recursive-descent parser's error position exactly equals the first non-extendable prefix position**, with the convention that EOF-mid-token errors report len. And "incomplete document" errors (e.g., ran out of input with open containers, like `[1,2` → N=4=len) also come out naturally: greedy parser consuming all input with open brackets → error at len.
+
+Wait, also need to handle: `[1,2` — greedy: `[`, value 1, `,`, value 2, then EOF expecting `,`/`]` → error at 4 = len. ✓.
+
+And `{"a":1` → error at 6 = len ✓.
+
+What about an input like `[1,2,` → expecting value at EOF → error at 5 = len ✓. 
+
+Now — one more subtle case about the error position semantics: "the first byte that no valid document could have at that position given all the bytes before it". Consider input where greedy errors at position k, but hmm — there's a subtle thing: what if the byte at position k could continue a DIFFERENT parse of b[0..k]? I argued there's no ambiguity, but let me test one classic case: input `[1 2]`. Greedy: `[`, value `1` (positions 1-2: `1`, then space — hmm, number `1` followed by space: max munch — space ends the number). Greedy at 3: ws consumed (position 2 is space). At 3: `2` — expecting `,` or `]` in array → error at 4? Wait let me index: `[`0 `1`1 ` `2 `2`3 `]`4. After value `1` at 1, ws at 2, then position 3 `2` — array expects `,` or `]`. Error at 3. Is `[1 2` a prefix of a valid doc? `1` complete, ws, then `,` or `]` needed; `2` can't. ✗. Error at 3. This is the standard answer for such a linter I believe — e.g., JSON parsers report "expected ',' or ']'". And per the spec definition: no valid document could have `2` at position 3 given bytes before. ✓.
+
+Another: `{"a":1 "b":2}` → error at 7 (the `"`). ✓ similar.
+
+Another classic: `"a\u00` (incomplete unicode at EOF): string unterminated → error at 5? Positions: `"`0 `a`1 `\`2 `u`3 `0`4 `0`5 — EOF at 6 = len. Greedy: needs hex digits, hits EOF → error at 6 = len ✓ (all prefixes are valid beginnings of e.g. `"a\u0000"`).
+
+OK so the design is settled: **simple greedy recursive-descent parser; on error, output position of the offending byte (or len if at EOF); if all consumed fine but containers open / expecting more, output len**.
+
+Hmm wait, one more: trailing content check at top level: after top-level value, consume ws; if a non-ws byte remains → error at its position. If input fully consumed and... valid → `ok`. ✓ (e.g., `[1] x` → error at 4).
+
+Now, also — whitespace between tokens: ws = 0x20, 0x09, 0x0A, 0x0D only.
+
+### Now, the numbers grammar precisely:
+
+number = `-`? int frac? exp?
+int = `0` | [1-9][0-9]*
+frac = `.` [0-9]+
+exp = [eE] [+-]? [0-9]+
+
+Parser for number at position p:
+1. If b[p] == `-`: p++.
+2. Now need int: if b[p] == `0`: p++; else if b[p] in [1-9]: p++; then consume [0-9]*; else error at p (this includes `-` followed by non-digit, or no digit at all).
+3. If b[p] == `.`: p++; need ≥1 digit: if b[p] not digit → error at p; consume digits.
+4. If b[p] == `e` or `E`: p++; if b[p] == `+` or `-`: p++; need ≥1 digit: if not digit → error at p; consume digits.
+5. Number complete.
+
+Note on error positions for numbers: e.g., `1.e5` → after `.`, need digit, `e` at 2 → error at 2 ✓. `-x` → error at 1 (after `-`, need digit... wait, actually let me re-check: `-` is at 0, int needed at 1: b[1]=`x` not digit → error at 1 ✓).
+
+Hmm, wait: `01` → int: b[0]=`0` → p=1, number complete (leading `0` cannot be followed by digit — but that's handled: `0` is complete; the caller then sees `1` and errors at 1) ✓. But wait — inside a container: `[01]` → value `0` parsed, then `,`/`]` expected, `1` at 2 → error at 2. Check: `[01` — prefix of valid doc? After `0`: `,` or `]` (or ws); `1` can't. ✗ error at 2 ✓.
+
+### Strings:
+
+string: at p: b[p]==`"` → p++. Loop:
+- if EOF → error at len (unterminated).
+- if b[p] < 0x20 → error at p. (Note: bytes 0x80-0xFF fine; 0x20-0x7F except `"` `\` fine.)
+- if b[p] == `"` → p++, done.
+- if b[p] == `\`: p++; then escape char: one of `"\/bfnrt` → p++; or `u` → p++, then exactly 4 hex digits: each must be [0-9a-fA-F], else error at its position; else error at p (the byte after `\`).
+- else p++.
+
+### Literals: `true`, `false`, `null` — match exact bytes; mismatch → error at the position of first mismatching byte. E.g., `truex`: match `t r u e`, then... `truex` — after literal `true` complete, top level expects ws/EOF, `x` at 4 → error at 4. Check: `truex` prefix-of-valid-doc? After `true`, ws or EOF only; `x` ✗ → error at 4 ✓. And `trux` → literal match: `t r u` match, then `x` vs `e` mismatch at 3 → error at 3 ✓. So the literal matcher errors at the first mismatching position. ✓.
+
+### Containers with depth limit:
+
+Nesting at most 1000 deep — inputs won't exceed, so I don't need to detect. But my recursion depth: 1000 levels of recursion — fine. But wait — "you do not need to detect or report inputs that exceed them" — so deeper nesting can do anything. OK. But I should be careful my stack doesn't overflow for 1000 deep — with a 1 MiB stack and small frames (~48-64 bytes), 1000 deep ≈ 64 KiB — fine. But hmm, actually — do I even need to enforce a depth limit? No. But to be safe, maybe track depth and... no — simpler: recursion, and inputs are ≤1000 deep. Fine.
+
+Actually wait — should I use recursion or an explicit stack? Recursion is simpler to write. Frame: return address, saved registers. Let me just use recursion with minimal saved state: parse_value takes pointer in rsi (or some register), returns updated pointer in rsi and sets a flag or uses rax for success/failure. On error, we immediately jump to error reporting with the error position — so no need to propagate errors up; just exit directly from deep inside. 
+
+So design: parse functions take current offset in a register (say rsi = pointer into buffer, or rbx/r12 = base, rsi = current pointer). On error: jump to `error_at` with... the error position = current offset if pointer within input, or len if at EOF. Hmm — when we hit EOF mid-parse, pointer == buffer + len; error position = len. When we error at a byte, position = offset of that byte = pointer - base. Actually both cases: error position = pointer offset at the time of error! If pointer == base+len (EOF), position = len ✓. If pointer points at a bad byte within input, position = that offset ✓. 
+
+Wait, is that right for all EOF cases? E.g., input `1e` (len 2): number parser: `1`, then `e`, then optional sign (EOF, skip), then need digit: pointer at 2 = len → error at 2 ✓. Input `[1,2` (len 4): after value 2, array loop: skip ws (EOF), then b[p] != `,`... pointer at 4: not `]` → error at 4 ✓. Nice — uniform rule: **error position = current offset when the parser fails**.
+
+And "ok" when top-level parse completes, all ws consumed, pointer == len.
+
+Let me now also double check one tricky spec point: `[1] x` → error at 4: top parse: array `[1]` ends at 3, ws at 3 (space)... wait indices: `[`0 `1`1 `]`2 ` `3 `x`4. After array, skip ws: consume space at 3 → pointer 4. b[4]=`x`: not ws, not EOF → error at 4 ✓.
+
+And `[1]` + trailing newline → ws consumed, EOF → ok.
+
+### Register allocation plan
+
+- r12 = base pointer of input buffer (or use absolute addressing since fixed low addresses — but rip-relative is safe; actually the program is "linked at fixed low addresses", so `mov esi, offset buffer` works, but rip-relative via lea is fine and always safe).
+- rsi = current pointer.
+- r13 = end pointer (base + len).
+- rbx, rbp, r14, r15 as needed.
+- rcx, rdx, rax, rdi, r8-r11 scratch (careful: syscall clobbers rcx, r11).
+
+Since parse_value calls itself, use the real stack for return addresses; keep current pointer in rsi across calls (callee-saved convention I define myself: I'll say rsi must be preserved by parse_value? Hmm — parse_value's contract: input rsi = pointer, output rsi = pointer past the value. For containers, parse_value calls itself and manages the stack. Let me make the convention: **rsi is the cursor, preserved... no wait, it's both input and output**. For recursion: parse_array calls parse_value; it needs its own state (expecting `,`/`]`) preserved across the call — keep that in a callee-saved register (e.g., push it or use a callee-saved register that parse_value saves).
+
+Simplest: define callee-saved set within my program: parse_value preserves rbx, rbp, r12-r15; rsi is the cursor in/out; rax = 0 on success, nonzero on failure (but on failure we jump directly to exit code, so maybe not needed — but returning a failure status is cleaner for... no, actually, on error we directly jump to the error routine since the error position is already in rsi. Let me do that: on any error, jump to `report_error`, which prints "error at N\n" using rsi - base, and exits 1. That avoids any error propagation. But careful: report_error needs the stack — no, it doesn't unwind recursion; it just needs rsi and base, then exits. Stack alignment for... there are no calls, just syscalls — no alignment requirements beyond what syscalls need (none for read/write/exit). 
+
+Hmm wait — one caveat: `report_error` doesn't return; jumping there from deep recursion is fine, stack just has junk frames — fine.
+
+### Reading input
+
+Buffer: 65536+ bytes in .bss. Actually input "at most 65536 bytes" — read until 0 into buffer of 65536 bytes. But to be safe with off-by-one (input might be exactly 65536 — fits). I'll make buffer 131072 to be safe (bss ≤ 1 MiB total).
+
+Read loop:
+```
+    xor eax, eax        # SYS_read
+    xor edi, edi        # fd 0
+    lea rsi, [rip + inbuf]
+    add rsi, rbx        # rbx = total read so far... 
+```
+Let me write:
+```
+read_loop:
+    mov eax, 0          # read
+    xor edi, edi
+    lea rsi, [rip + inbuf]
+    add rsi, rbp        # rbp = bytes read so far
+    mov rdx, 131072
+    sub rdx, rbp
+    syscall
+    test rax, rax
+    jz read_done        # 0 = EOF (spec: read returns 0 at end; no error handling needed? Spec says only 0 means EOF; reads won't fail per the setup — fd 0 is fine)
+    add rbp, rax
+    jmp read_loop
+read_done:
+```
+Hmm — what if read returns -1? Spec doesn't mention; assume it doesn't happen. But to be safe... "Any other system call number, another file descriptor ... stops the program with an error" — reading fd 0 with read is allowed. Returns 0 at EOF. I'll treat negative as EOF too (or just loop — could infinite loop! Better: treat rax <= 0 as EOF). Actually if rax were negative and I add it, mess. Let me do: `test rax, rax; jle read_done`? Hmm, but spec says only 0 means end of input... but a negative return "stops the program with an error" per harness — meaning it won't happen in valid runs, or if it does the program is stopped anyway. I'll use `jle` to be safe (treat negative as end). Actually — safer to follow spec: `jz`. But an infinite loop risk... The spec says read returns "the number of bytes read, 0 at end of input" — so no -1. I'll use `jle` anyway; harmless.
+
+Then end pointer r13 = base + rbp (total len).
+
+Hmm, buffer size: 65536 input max. I'll size inbuf at 65536. But wait — "you do not need to detect or report inputs that exceed them" — so a larger input just can do anything (buffer overflow would "stop the program" — that's the harness's issue; inputs are within limits). I'll still make it 65536 exactly, or a bit more for safety. Let me make it 65536 + 16. Actually — hmm, reading more than 65536 into a 65536 buffer would write beyond. With `.bss` of 1 MiB allowed, I'll allocate 1 MiB for the buffer (well, let me allocate 131072 = 128 KiB — plenty of headroom, and bss total stays ≤ 1 MiB).
+
+### Writing output
+
+"ok\n" — 3 bytes. "error at N\n" — convert N (up to 65536 → 5 digits) to decimal. Buffer on stack or .bss; convert by repeated division by 10. I'll build digits in a small .bss buffer backwards.
+
+Digit conversion: rax = N (≤ 65536, fits in 32 bits). 
+```
+    mov rsi, offset numbuf_end  # write backwards
+    mov rax, N
+    mov rbx, 10
+loop:
+    xor edx, edx
+    div rbx          # rax /= 10, rdx = remainder
+    add dl, '0'
+    dec rsi
+    mov [rsi], dl
+    test rax, rax
+    jnz loop
+```
+Wait — `div rbx` divides rdx:rax by rbx; zero rdx first. Fine.
+
+Then write(1, rsi, numbuf_end - rsi + 1) — need the "\n" too: simpler: put "\n" after digits... Let me structure: numbuf is 8 bytes; digits right-aligned, then append '\n'. 
+
+Plan:
+```
+report_error:            # rsi = pointer into inbuf (or == end)
+    mov rax, rsi
+    sub rax, r12         # rax = offset  (r12 = base)
+    # convert to decimal into buf
+    lea rsi, [rip + numbuf + 24]   # end of numbuf area; we write digits then newline
+    mov byte ptr [rsi - ...]
+```
+Hmm, let me be careful. Layout: `numbuf: .space 24`, then I'll write newline at numbuf+23 and digits before it? Or simpler: write digits from the end backwards, remember pointer, then a second byte = '\n' after. Let me just do:
+
+```
+    lea rsi, [rip + numbuf + 16]   # rsi = one past last digit slot area
+    mov rbx, 10
+1:  xor edx, edx
+    div rbx
+    add dl, '0'
+    dec rsi
+    mov [rsi], dl
+    test rax, rax
+    jnz 1b
+    mov byte ptr [rsi - 1], ... 
+```
+Hmm wait — I want "error at " + digits + "\n". So: write "error at " (9 bytes) from rodata to a staging buffer? Or do three writes: write "error at ", write digits, write "\n". Three write syscalls — allowed (write returns count). Simplest: 
+
+1. write(1, "error at ", 9)
+2. write(1, rsi_first_digit, numbuf_end - rsi_first_digit)  — digits 
+3. write(1, "\n", 1)
+
+Writes must all succeed (spec: every output byte written before exit — multiple writes fine, they return count).
+
+Even simpler: build the whole "error at N\n" in a .bss buffer: copy "error at " (9 bytes), then digits, then '\n'; single write. Let me do that: msgbuf in .bss, 9 + 5 + 1 = 15 bytes → 16.
+
+```
+report_error:
+    mov rax, rsi
+    sub rax, r12              # rax = error offset (<= 65536)
+    lea rdi, [rip + msgbuf]
+    lea rcx, [rip + err_prefix]   # 9 bytes "error at "
+    mov rdx, 9
+2:  movzx r8d, byte ptr [rcx]     # hmm, or use rep movsb? rep movsb is fine (not a vector).
+```
+`rep movsb` needs rdi, rsi (source!), rcx, and direction flag clear (given). But rsi holds the offset... I computed rax first, so rsi is free. Let me use:
+```
+    mov rax, rsi
+    sub rax, r12           # rax = number
+    lea rdi, [rip + msgbuf]
+    lea rsi, [rip + err_prefix]  # "error at "
+    mov rcx, 9
+    rep movsb               # copies 9 bytes; rdi now msgbuf+9
+    # digits:
+    lea rsi, [rip + msgbuf + 15]  # hmm — let me place digits ending at msgbuf+14 and '\n' at msgbuf+14...
+```
+Let me define msgbuf size 16: bytes 0-8: "error at ", bytes 9-13: up to 5 digits, byte 14: '\n', byte 15: pad. Digits written right-aligned ending at byte 13; then number of digits d = 14 - 9 - start... After conversion, rsi points at first digit; total length = (rsi - msgbuf) ... then set byte at msgbuf+14? Hmm — since digits are right-aligned at 9..13 possibly with fewer, the position of '\n' depends on digit count. Simpler: after digit conversion ending with rsi = first digit, write '\n' at the byte after the last digit: last digit is at msgbuf+13 (fixed), so '\n' goes at msgbuf+14 always. Then write(1, msgbuf, 15 - (rsi - msgbuf) + ... hmm: total length = 14 - (rsi - msgbuf) + 1 = 15 - (rsi - msgbuf). Since digits occupy [rsi, msgbuf+13], then '\n' at 14. Length = (msgbuf+14) - rsi + 1 = 15 - (rsi - msgbuf).
+
+Wait — but if digits occupy 9..13 only when 5 digits... rsi = msgbuf + 14 - d where d = digit count (d ∈ 1..5, 0 → "0"? N=0 → d=1). So digits at [14-d, 13]. '\n' at 14. Total = 9 + d + 1 = 15 - (14 - d - 9) hmm: 9 + d + 1. And rsi - msgbuf = 14 - d, so 15 - (14 - d) = 1 + d... that's wrong. Let me recompute: total length = 9 + d + 1 = 10 + d. rsi_offset = 14 - d. So length = 10 + d = 24 - rsi_offset? 24 - (14 - d) = 10 + d ✓. Hmm: length = msgbuf + 15 - rsi? msgbuf+15 - (msgbuf + 14 - d) = 1 + d. No. Let me just: length = 10 + d where d = (msgbuf + 14) - rsi... d = 14 - rsi_offset. So length = rdi_end - rsi where rdi_end = msgbuf + 15? (msgbuf+15) - rsi = 15 - (14 - d) = 1 + d. Hmm that's just d+1, missing the 9. I'm confusing myself — rsi after conversion points at first digit (offset msgbuf + 14 - d). The full message spans [msgbuf, msgbuf + 9 + d + 1) = [msgbuf, msgbuf + 10 + d). Length = 10 + d = 10 + (14 - rsi_offset) = 24 - rsi_offset. So: `mov rdx, 24; sub rdx, rsi` (with rsi = absolute/rip-relative address of first digit — careful with addressing form; if I use rip-relative lea, rsi holds a real address; using `mov rsi, offset msgbuf+14` absolute form also gives a real address). Since "linked at fixed low addresses", absolute forms work; I'll use lea rip-relative consistently for addresses, then arithmetic on real addresses works: `mov rdx, msgbuf + 24`? Hmm — `mov rdx, offset (msgbuf+24)` then `sub rdx, rsi`. Or compute length differently: 
+
+Alternative simpler approach: convert digits into a small separate numbuf backwards from its end, then build: actually, simplest of all: forget building one buffer — do multiple writes:
+
+- write(1, "error at ", 9)
+- write(1, first_digit_ptr, digit_count)
+- write(1, newline, 1)
+
+And digit buffer: `numbuf: .space 32`, digits written backwards from numbuf+31 (wait, then first digit pointer = numbuf+32-d... let me write digits from the end: rsi starts at numbuf+32 (one past end); each digit: dec rsi; store. After loop, rsi = first digit. Length = numbuf+32 - rsi = 32 - rsi_offset... with real addresses: `mov rdx, offset numbuf+32; sub rdx, rsi`. Hmm — "offset numbuf+32" — syntax: `mov rdx, offset numbuf+32`? In GNU as Intel syntax: `mov rdx, offset numbuf+32` should work, or `lea rdx, [rip + numbuf+32]`. I'll use lea.
+
+Wait — even simpler for digits + newline: after digit loop, prepend nothing, then write digits, then write "\n" (1 byte from rodata). Yes.
+
+Actually, simplest single-buffer approach: build into msgbuf: first `rep movsb` the prefix, then digits append FORWARD? Decimal conversion naturally produces reversed digits. Backwards writing is easiest. I'll do the three-write approach or the compute-length approach. Three-write is clearest. Multiple small writes are fine.
+
+Hmm, wait — "write(fd, buf, count) returns count" — no partial writes. OK.
+
+### The parser
+
+Let me now write the parser in detail.
+
+Registers:
+- r12 = base (inbuf address)
+- r13 = end pointer (base + len)
+- rsi = cursor
+- rbx, rbp, r14, r15 = callee-saved temporaries in container parsers.
+
+skip_ws: loop: if rsi >= r13 → return; c = [rsi]; if c in {0x20, 0x09, 0x0A, 0x0D} → inc rsi, loop; else return.
+
+parse_value: (rsi = cursor at value start; on success rsi past value; on error jumps to report_error)
+```
+parse_value:
+    cmp rsi, r13
+    jae report_error        # EOF where a value expected → error at len ✓
+    movzx eax, byte ptr [rsi]
+    cmp al, '"'
+    je parse_string
+    cmp al, '{'
+    je parse_object
+    cmp al, '['
+    je parse_array
+    cmp al, 't'
+    je parse_true
+    cmp al, 'f'
+    je parse_false
+    cmp al, 'n'
+    je parse_null
+    # else: number
+    jmp parse_number
+```
+Wait — parse_number handles `-` and digits; anything else errors inside parse_number at the right position? E.g., `[!]` → parse_number: b[p]=`!` — first step: not `-`; int: not `0`, not [1-9] → error at p ✓.
+
+But careful: parse_number must error at p when the first char isn't a valid number start. ✓.
+
+parse_string:
+```
+parse_string:
+    # rsi points at '"'
+    inc rsi
+1:  cmp rsi, r13
+    jae report_error         # unterminated at EOF → len
+    movzx eax, byte ptr [rsi]
+    cmp al, '"'
+    je 2f
+    cmp al, '\''
+```
+wait, backslash is 0x5C = `'\'`... in GAS Intel syntax, character literals: `'\''`? Hmm — GAS character constants use single quotes: `'a'`. Backslash char: `'\\'`. Yes GAS supports `'\\'`. And `'"'` — a double-quote inside single quotes: `'"'` should work in GAS. Hmm, but to be safe, I might use numeric constants: `"` = 0x22, `\` = 0x5C. The spec says constants via `.equ`/numeric — using immediate numbers avoids any character-literal syntax issues. I'll use `.equ QUOTE, 0x22` and `.equ BACKSLASH, 0x5C`, or just immediate values 34 and 92. I'll use `.equ` names for clarity.
+
+```
+    cmp al, BACKSLASH
+    je .escape
+    cmp al, 0x20
+    jb report_error      # control char (0x00-0x1F) → error at current position
+    inc rsi
+    jmp 1b
+.escape:
+    inc rsi              # past backslash
+    cmp rsi, r13
+    jae report_error     # EOF after backslash → len
+    movzx eax, byte ptr [rsi]
+    # " \ / b f n r t  → 0x22 0x5C 0x2F 0x62 0x66 0x6E 0x72 0x74
+    cmp al, 'u' (0x75)
+    je .unicode
+    # check membership in the 8-char set
+```
+For the escape char check: set {0x22, 0x5C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74}. Method: a chain of cmps (8 compares) or a 256-byte lookup table in .rodata (indexed: 1 = valid escape). A table is cleaner/faster: `esc_tab: 256 bytes`, value 1 for valid. Then:
+```
+    lea rcx, [rip + esc_tab]
+    movzx eax, byte ptr [rcx + rax]   # hmm — [rcx + rax] with rax = byte value (zero-extended)
+    test al, al
+    jz report_error
+    inc rsi
+    jmp 1b
+.unicode:
+    inc rsi
+    # 4 hex digits
+    mov ebx, 4              # hmm, rbx callee-saved? I decide conventions; within parse_string, rbx scratch is fine, but parse_string is called from parse_value which... doesn't hold anything live in rbx at the call point? parse_object/parse_array keep state in callee-saved regs — parse_string is called from parse_value directly, and parse_value's caller... hmm, parse_value is called from parse_object/parse_array which hold state in e.g. rbx/rbp — so parse_value must preserve those. Let me define: parse_value preserves rbx, rbp, r12, r13, r14, r15. rsi = cursor. That means parse_string must preserve rbx — use push/pop or another reg. In parse_string's local loops I can use rax, rcx, rdx, r8-r11 (caller-saved = allowed to clobber). For the hex-digit counter, use r10d:
+```
+Let me use a local label structure. Since Ican't use `.if` etc., plain labels. Local labels `1:`/`1f`/`1b` are handy but multiple per function get confusing — GNU local numeric labels can be reused (1: multiple times; 1f = next, 1b = previous). I'll mostly use named labels like `.str_loop`? Hmm — in GAS, `.label` (starting with dot) inside .text — labels starting with `.L` are local non-exported; but plain labels with function-prefixed names like `ps_loop:` are clearest. But careful: labels like `.escape:` — GAS treats a label starting with `.` fine (it's just a label). Hmm, actually in Intel syntax, `.escape:` as a label — GAS labels beginning with '.' are allowed and become local symbols. But referencing them as `je .escape` — that works (PC-relative). Hmm, but there can be subtleties with `.L` vs other symbols... plain alphanumeric labels like `ps_loop` are safest. I'll prefix per function: `str_loop`, `str_esc`, `str_uni`, `hex_loop`, etc.
+
+Unicode escape: exactly 4 hex digits:
+```
+str_uni:
+    inc rsi               # now at first hex digit
+    mov r10d, 4
+hex_loop:
+    cmp rsi, r13
+    jae report_error
+    movzx eax, byte ptr [rsi]
+    lea rcx, [rip + hex_tab]
+    movzx eax, byte ptr [rcx + rax]   # 1 if hex digit else 0
+    test al, al
+    jz report_error
+    inc rsi
+    dec r10d
+    jnz hex_loop
+    jmp str_loop
+```
+hex_tab: 256 bytes, 1 for 0x30-0x39, 0x41-0x46, 0x61-0x66. Writing 256 bytes of table by hand with .byte — tedious but fine. Alternatively compute membership with comparisons:
+```
+    # hex check: digit → sub 0x30, cmp 9 jbe; else sub 0x11 from... 
+    or al, 0x20          # lowercase a-f
+    sub al, '0'          # hmm
+```
+Trick: c in [0-9a-fA-F]: if c in '0'..'9' ok; if (c|0x20) in 'a'..'f' ok. 
+```
+    movzx eax, byte ptr [rsi]
+    mov edi... 
+```
+Let me write inline:
+```
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    jbe hex_ok
+    movzx eax, byte ptr [rsi]
+    or al, 0x20
+    sub al, 0x61
+    cmp al, 5
+    ja report_error
+hex_ok:
+    inc rsi
+    dec r10d
+    jnz hex_loop
+```
+That works — avoids tables. Let me double-check: '0' (0x30) - 0x30 = 0 ≤ 9 ✓. '9' - 0x30 = 9 ✓. ':' (0x3A) - 0x30 = 10 > 9 → falls through ✓. 'A' (0x41): not digit; 0x41|0x20 = 0x61; 0x61-0x61=0 ≤5 ✓. 'F' → 0x66-0x61=5 ✓. 'G' → 0x67-0x61=6 >5 → error ✓. '`' (0x60) → 0x60 -0x61 = -1 = 0xFF unsigned > 5 → error ✓ (cmp al,5; ja — ja is unsigned above; 0xFF > 5 unsigned ✓). Good.
+
+Similarly escape char: `cmp al, 0x22 je ok; cmp al, 0x5C je ok; cmp al, 0x2F je ok; or al,0x20; sub al, 0x62...` hmm: {b f n r t} = {0x62, 0x66, 0x6E, 0x72, 0x74} — not contiguous. Chain of 8 cmps is simplest and clear. Or a trick: after `or al, 0x20`: {0x22, 0x5C|0x20=0x7C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74} — b={0x62,0x66}, f=0x66... hmm not contiguous. Just do a chain:
+
+Actually — a neat trick: map via a small lookup using a string search? Overkill. Chain of compares:
+```
+    cmp al, 0x22
+    je esc_ok
+    cmp al, 0x5C
+    je esc_ok
+    cmp al, 0x2F
+    je esc_ok
+    cmp al, 0x62
+    je esc_ok
+    cmp al, 0x66
+    je esc_ok
+    cmp al, 0x6E
+    je esc_ok
+    cmp al, 0x72
+    je esc_ok
+    cmp al, 0x74
+    je esc_ok
+    jmp report_error
+esc_ok:
+    inc rsi
+    jmp str_loop
+```
+Fine. Or reduce with bit tricks — unnecessary.
+
+Wait — careful with `or al, 0x20` type tricks not used here, good.
+
+Hmm, one thing: in parse_string loop, `cmp al, 0x22 / je` for closing quote — but what about the raw closing and escapes — done above.
+
+parse_number (rsi at first byte of number):
+```
+parse_number:
+    cmp rsi, r13
+    jae report_error          # can't happen (parse_value checked) but safe
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2D              # '-'
+    jne 1f
+    inc rsi
+    cmp rsi, r13
+    jae report_error          # '-' at EOF → error at len ✓ (e.g. input "-")
+1:  movzx eax, byte ptr [rsi]
+    cmp al, 0x30
+    je 2f                     # '0' → int done (no more digits allowed)
+    # must be 1-9
+    sub al, 0x31
+    cmp al, 8
+    ja report_error           # not 1-9 → error at current position
+2:  ...
+```
+Hmm wait, bug: if al == '0', jump to 2f skipping digit consumption — correct: int = "0" exactly. If 1-9, consume following digits. Let me restructure:
+
+```
+parse_number:
+    # optional '-'
+    cmp byte ptr [rsi], 0x2D
+    jne .no_sign          # hmm — can't use .if but labels with dots? 
+```
+I decided to avoid dot-labels; use names like `num_sign`.
+
+```
+parse_number:
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2D
+    jne num_int
+    inc rsi
+    cmp rsi, r13
+    jae report_error
+num_int:
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x30
+    je num_frac            # leading zero: int done
+    sub al, 0x30
+    cmp al, 1
+    jb report_error        # < 1 → not 1-9 (and not 0, handled above)
+    cmp al, 9
+    ja report_error
+num_digits:
+    inc rsi
+    cmp rsi, r13
+    jae num_done           # EOF after digits: number complete? 
+```
+Hmm wait — EOF after complete digits: the number is complete; return to caller with rsi = r13 = end. The caller (top level / container) will then see EOF and error at len appropriately (e.g., `12` alone → N=2=len ✓; `[12` → array expects `,`/`]` at EOF → error at 3=len ✓). So consume digits at EOF and return normally.
+
+```
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    jbe num_digits
+num_frac:
+    cmp rsi, r13
+    jae num_done           # EOF: can't have '.' — number complete
+    cmp byte ptr [rsi], 0x2E    # '.'
+    jne num_exp
+    inc rsi
+    # need at least one digit
+    cmp rsi, r13
+    jae report_error       # e.g. "1." at EOF → error at 2=len ✓
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja report_error        # e.g. "1.e5" → error at 2 ✓
+frac_digits:
+    inc rsi
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    jbe frac_digits
+num_exp:
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    or al, 0x20            # lowercase e
+    cmp al, 0x65
+    jne num_done
+    inc rsi
+    # optional sign
+    cmp rsi, r13
+    jae report_error       # "1e" EOF → error at 2 ✓
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2B
+    je exp_sign
+    cmp al, 0x2D
+    jne exp_digit
+    inc rsi
+    cmp rsi, r13
+    jae report_error       # "1e+" EOF → len ✓
+exp_digit:
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja report_error        # "1e]" hmm — e.g. "[1e]" → after e, sign? ']' not sign; exp_digit: ']'-0x30 = 0x5D-0x30=0x2D > 9 → error at 3 ✓
+exp_digits:
+    inc rsi
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    jbe exp_digits
+num_done:
+    ret
+```
+
+Wait, issues:
+1. In num_int path with leading '0': jump to num_frac — at num_frac we check for '.' etc. ✓. But careful — `je num_frac` happens BEFORE consuming... rsi still points at the '0'. num_frac checks b[rsi]=='.' ✓ correct.
+
+Hmm wait, there's a bug: `num_frac` label is reached both after '0' (rsi at the '0'... no wait). Let me re-trace: input "0": num_int: movzx → '0', je num_frac. num_frac: cmp rsi,r13 — not EOF; cmp byte ptr [rsi], 0x2E — b[rsi] is '0'?? No wait — rsi points at the '0' itself. cmp byte ptr [rsi], 0x2E → '0' (0x30) != 0x2E → jne num_exp. num_exp: cmp b[rsi] or 0x20 == 'e'? '0' → no → num_done, ret with rsi still at the '0'!! BUG — I never consumed the '0'.
+
+Fix: leading-'0' path must `inc rsi` first. Let me restructure — cleaner to consume the first int digit before branching:
+
+```
+num_int:
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x30
+    je  num_lead0          # consume as leading zero
+    sub al, 0x30
+    cmp al, 1
+    jb report_error
+    cmp al, 9
+    ja report_error
+    inc rsi
+num_digits:
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    jbe num_digits_inc   # hmm
+```
+Let me rewrite cleanly. Digit-run idiom:
+
+```
+# consume [0-9]* starting at rsi; loop:
+digits:
+    cmp rsi, r13
+    jae done
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja done
+    inc rsi
+    jmp digits
+```
+
+Full parse_number:
+
+```
+parse_number:
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2D            # '-'
+    jne num_int0
+    inc rsi
+    cmp rsi, r13
+    jae report_error        # '-' then EOF
+num_int0:
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x30
+    je num_after_int        # '0' — int done; consume it first!
+    sub al, 0x30
+    cmp al, 9
+    ja report_error         # not a digit at all (covers 1-9 check partially — need ≥1)
+```
+Hmm — wait: sub al,0x30; cmp al,9; ja → error catches non-digits, but digit '0' handled above; digits 1-9 → al in 1..9 ≤ 9 → ok ✓. So the check "is 1-9" = "is digit and not 0" — sub 0x30, cmp 9, jbe → digit; but '0' already excluded by je. So `cmp al, 9 / ja report_error` suffices (al in 0..9 passes, '0' was handled). ✓. Then inc rsi, consume digit run, then:
+
+```
+    inc rsi
+    # consume remaining int digits
+num_int_loop:
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja num_frac_check
+    inc rsi
+    jmp num_int_loop
+num_after_int:
+    inc rsi                 # consume the '0'
+num_frac_check:
+    cmp rsi, r13
+    jae num_done
+    cmp byte ptr [rsi], 0x2E  # '.'
+    jne num_exp_check
+    inc rsi
+    cmp rsi, r13
+    jae report_error        # EOF right after '.': e.g. "1." → error at 2 = len ✓
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja report_error         # need ≥1 frac digit: "1.e5" → error at 2 ✓
+    inc rsi
+num_frac_loop:
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja num_exp_check
+    inc rsi
+    jmp num_frac_loop
+num_exp_check:
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    or al, 0x20
+    cmp al, 0x65            # 'e'
+    jne num_done
+    inc rsi
+    cmp rsi, r13
+    jae report_error        # EOF after 'e': "1e" → error at 2 = len ✓
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2B            # '+'
+    je num_exp_sign
+    cmp al, 0x2D            # '-'
+    jne num_exp_digit
+    inc rsi
+    cmp rsi, r13
+    jae report_error        # EOF after sign: "1e+" → len ✓
+num_exp_digit:
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja report_error         # need ≥1 exp digit
+    inc rsi
+num_exp_loop:
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja num_done
+    inc rsi
+    jmp num_exp_loop
+num_done:
+    ret
+```
+
+Wait — there's a subtle flow bug in num_int0 path: after `je num_after_int` → `inc rsi` consumes '0', then falls into num_frac_check ✓. For the 1-9 path: `sub/cmp/ja` → inc rsi, then num_int_loop consumes more digits, falling to num_frac_check when non-digit or EOF ✓. For non-digit (not '0', not 1-9): error at rsi ✓ (e.g. `-x` → after '-', num_int0 at 'x': not '0', sub → 0x78-0x30=0x48 > 9 → error at 1 ✓; `[a]` → parse_value routes to parse_number; 'a' not '0', 0x61-0x30 > 9 → error at 1 ✓).
+
+Check `01`: num_int0: '0' → num_after_int: inc → rsi=1. num_frac_check: b[1]='1' != '.' → num_exp_check: '1'|0x20='1' != 'e' → num_done. rsi=1. Top level: skip_ws (nothing), rsi != end → invalid continuation → top-level code errors at rsi=1 ✓.
+
+Check `1.e5`: int '1', digits none, frac: '.', inc rsi=2; b[2]='e': sub 0x30=0x45>9 → error at 2 ✓.
+
+Check `1e5]` context `[1e5]`: ... exp digits consume `5`, then b=']' → num_exp_loop: ']'-0x30 >9 → num_done. rsi at ']'. Array continues ✓.
+
+Check `1e` (EOF after e): num_exp_check: 'e' → inc rsi=2; cmp rsi, r13 (2) → jae report_error → error at 2 ✓ (len=2, all prefixes valid ✓).
+
+Check `-` (len 1): '-' → inc rsi=1; rsi==r13 → error at 1 ✓.
+
+Check `1e+` (len 3): ... sign '+' → inc rsi=3 == r13 → error at 3 ✓.
+
+Check `-0`: '-' inc; '0' → num_after_int → inc rsi=2; frac: EOF → done ✓.
+
+Check `-0.5e-2` ✓ traces fine.
+
+parse literals:
+```
+parse_true:
+    # match "true" — rsi at 't'
+    lea rcx, [rip + lit_true]   # 4 bytes "true" — hmm, or compare inline
+```
+Inline compare: 
+```
+parse_true:
+    mov eax, dword ptr [rsi]     # hmm — reading 4 bytes: safe? rsi..rsi+3 must be within memory. If input has "tru" at end (e.g., input "tru" len 3), reading dword at rsi reads 1 byte past end!! Buffer has more bytes? inbuf is 128KiB; beyond len, contents are... .bss = zeros. But wait — reading within the buffer is allowed (it's our own memory). The bytes after len in inbuf are zero (bss). So dword read is safe memory-wise (buffer big enough), but VALUE comparison: "tru\0" vs "true" → mismatch → then where's the error position? If I compare dword and mismatch, I need to find the first mismatching byte for correct error position ("trux" → error at 3, i.e., first mismatch).
+```
+Hmm — "trux" vs "true": first mismatch at index 3 ('x' vs 'e') → error at 3 ✓. If I just compare bytes one at a time, each mismatch errors at that byte's position — that gives exactly "first mismatching byte". So byte-wise:
+```
+parse_true:
+    lea rcx, [rip + lit_true]      # or inline the bytes
+    mov r10d, 4
+lit_loop:
+    cmp rsi, r13
+    jae report_error        # EOF mid-literal: e.g. "tru" → error at 3 = len ✓
+    movzx eax, byte ptr [rsi]
+    movzx edx, byte ptr [rcx]
+    cmp al, dl
+    jne report_error        # mismatch at this byte: "trux" → error at 3 ✓
+    inc rsi
+    inc rcx
+    dec r10d
+    jnz lit_loop
+    ret
+```
+Check "tru" (len 3): loop: t,r,u match (rsi 0→3); 4th iter: rsi==r13 → error at 3 ✓. Check "trux": t,r,u match; 4th: x vs e → error at 3 ✓. Check "truxx"? After match completes... wait — "trux" errors at 3 ✓. What about "true" then more: e.g. "truex"? literal match consumes 4 bytes; top level then sees 'x' at 4 → error at 4 ✓. 
+
+Wait — but is "tru" a valid beginning? Prefix of "true" ✓, and error at 3 = len ✓ consistent.
+
+lit tables in rodata: lit_true: "true", lit_false: "false", lit_null: "null". And parse_false with r10d=5, parse_null r10d=4.
+
+A generic literal matcher: parse_lit with rcx=table ptr, r10d=len. parse_true: lea rcx, lit_true; mov r10d,4; jmp parse_lit. etc.
+
+parse_string full:
+```
+parse_string:
+    inc rsi                    # past opening quote
+str_loop:
+    cmp rsi, r13
+    jae report_error           # unterminated → len
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x22               # '"'
+    je str_end
+    cmp al, 0x5C               # '\'
+    je str_esc
+    cmp al, 0x20
+    jb report_error            # control char → error here ("a<TAB>b" → position of TAB=2 ✓)
+    inc rsi
+    jmp str_loop
+str_end:
+    inc rsi
+    ret
+str_esc:
+    inc rsi
+    cmp rsi, r13
+    jae report_error           # EOF after '\'
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x75               # 'u'
+    je str_uni
+    cmp al, 0x22
+    je esc_ok
+    cmp al, 0x5C
+    je esc_ok
+    cmp al, 0x2F
+    je esc_ok
+    cmp al, 0x62               # b
+    je esc_ok
+    cmp al, 0x66               # f
+    je esc_ok
+    cmp al, 0x6E               # n
+    je esc_ok
+    cmp al, 0x72               # r
+    je esc_ok
+    cmp al, 0x74               # t
+    je esc_ok
+    jmp report_error
+esc_ok:
+    inc rsi
+    jmp str_loop
+str_uni:
+    inc rsi                    # at first hex digit now? 
+```
+Wait — str_esc: inc rsi (past `\`), then b[rsi] = 'u' → str_uni: inc rsi → past 'u' → now rsi at first hex digit ✓.
+
+```
+str_uni:
+    inc rsi
+    mov r10d, 4
+hex_loop:
+    cmp rsi, r13
+    jae report_error
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    jbe hex_ok
+    movzx eax, byte ptr [rsi]
+    or al, 0x20
+    sub al, 0x61
+    cmp al, 5
+    ja report_error
+hex_ok:
+    inc rsi
+    dec r10d
+    jnz hex_loop
+    jmp str_loop
+```
+Note: `sub al, 0x30; cmp al, 9; jbe` — jbe is unsigned ≤; e.g. 0x00-0x09. But chars below 0x30: 0x20 (space): 0x20-0x30 = 0xF0 unsigned > 9 ✓ falls through. ✓. Counting: 4 iterations each verifying and advancing ✓.
+
+Hmm wait — one detail: movzx eax then `sub al` affects only al; flags from the 8-bit sub/cmp — fine.
+
+parse_object:
+```
+# rsi at '{'
+parse_object:
+    inc rsi
+    call skip_ws? 
+```
+Hmm — skip_ws as a `call`ed subroutine or inline jumps? Since parse functions call each other, mixing `call skip_ws` — skip_ws uses only scratch regs and rsi — fine as a call (return address on stack). Or `jmp skip_ws` with skip_ws ending in `jmp <back>` — messy. I'll use `call skip_ws` everywhere; skip_ws returns with rsi advanced. It must preserve all regs except rsi and scratch (rax, rcx, rdx, r8-r11 — careful rcx/rdx... any is fine as long as callers don't hold live data in caller-saved regs across calls — with my convention, callers hold live state only in callee-saved regs (rbx, rbp, r12-r15) + rsi (cursor). I must be consistent: across ANY call (skip_ws, parse_value), preserved = rbx, rbp, r12, r13, r14, r15; rsi = cursor in/out; everything else clobberable.
+
+So parse_object:
+```
+parse_object:
+    inc rsi                 # past '{'
+    call skip_ws
+    cmp rsi, r13
+    jae report_error        # EOF → len? e.g. "{" → error at 1 ✓
+    cmp byte ptr [rsi], 0x7D   # '}'
+    je obj_done_close          # empty object
+    # first member
+obj_member:
+    cmp byte ptr [rsi], 0x22   # '"' — string required
+    jne report_error           # e.g. "{1:2}" → error at 1 ✓ ; after ',' non-'"' → error there ✓
+    call parse_string
+    call skip_ws
+    cmp rsi, r13
+    jae report_error           # EOF expecting ':' → len ✓
+    cmp byte ptr [rsi], 0x3A   # ':'
+    jne report_error           # e.g. {"a" 1} → error at 5 ✓
+    inc rsi
+    call skip_ws
+    call parse_value
+    call skip_ws
+    cmp rsi, r13
+    jae report_error           # EOF after value → len ✓
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2C               # ','
+    je obj_next
+    cmp al, 0x7D               # '}'
+    je obj_end
+    jmp report_error           # e.g. {"a":1 "b":2} → error at '"' ✓ ; {"a":1;;} → ';' ✓
+obj_next:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae report_error           # EOF after ',' → len ✓
+    jmp obj_member
+obj_end:
+    inc rsi
+    ret
+obj_done_close:
+    inc rsi
+    ret
+```
+Wait — flow: after `call skip_ws` at object start: if `}` → done. Else must be `"` (start of member). obj_member checks `"` else error ✓. 
+
+Check `{"a" 1}` (len 7): `{` inc→1; skip_ws none; b[1]='"' → parse_string: consumes "a" → rsi=4; skip_ws: b[4]=' ' → rsi=5; b[5]='1' != ':' → error at 5 ✓.
+
+Check `{"a":1,}`: after value 1, skip_ws, b[6]=',' → obj_next: inc=7; skip_ws; b[7]='}' != '"'... wait obj_member checks `"`: b[7]='}' → jne report_error → error at 7 ✓ (trailing comma in object invalid ✓).
+
+Check `{"a"` (len 4): parse_string → rsi=4; skip_ws: EOF; rsi==r13 → error at 4 = len ✓.
+
+Check `{`: inc→1; skip_ws; rsi==r13 → error at 1 ✓.
+
+Check `{}`: b[1]='}' → done, rsi=2 ✓.
+
+Check `{"a":1` (len 5): after value: skip_ws EOF; rsi==r13 → error at 5 ✓.
+
+Check `{,}`: b[1]=',' != '}' → obj_member: ',' != '"' → error at 1 ✓.
+
+parse_array:
+```
+parse_array:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae report_error        # "[" → error at 1 ✓
+    cmp byte ptr [rsi], 0x5D   # ']'
+    je arr_close
+arr_value:
+    call parse_value
+    call skip_ws
+    cmp rsi, r13
+    jae report_error
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2C
+    je arr_next
+    cmp al, 0x5D
+    je arr_end
+    jmp report_error        # [1 2] → error at '2' ✓ ; [1;] → ';' ✓
+arr_next:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae report_error        # "[1," EOF → len ✓
+    jmp arr_value
+arr_end:
+    inc rsi
+    ret
+arr_close:
+    inc rsi
+    ret
+```
+
+Check `[1,]` (len 4): arr: inc=1; skip_ws; b[1]='1' != ']' → arr_value: parse_number → rsi=2; skip_ws; b[2]=',' → arr_next: inc=3; skip_ws (b[3]=']' not ws); jmp arr_value: parse_value: b[3]=']'... parse_value: not '"', not '{', not '[', not t/f/n → parse_number: ']' — not '-'; not '0'; 0x5D-0x30=0x2D > 9 → error at 3 ✓.
+
+Check `[1 2]` (len 5): value 1 (rsi=2), skip_ws consumes space → rsi=3; b[3]='2' not ',' or ']' → error at 3 ✓ (matches earlier analysis).
+
+Check `[,]` → arr: inc=1; skip_ws; b[1]=',' != ']' → arr_value: parse_value: ',' → parse_number: ',' not 0x2D... 0x2C-0x30 = -4 = 0xFC > 9 → error at 1 ✓.
+
+Check `[1,2` (len 4): value 2 → rsi=4; skip_ws EOF; rsi==r13 → error at 4 ✓.
+
+parse_value — note parse_array and parse_object call parse_value which calls back — recursion depth ≤ 1000 nesting. Each nesting level: parse_array/parse_object frame: return addresses of parse_value→parse_array→parse_value→... Each level: call parse_value (return addr 8) → inside, call skip_ws (ret addr pushed/popped)... max live stack per level ≈ 8 (parse_value ret) + 8 (parse_array ret) + call-scratch... skip_ws pushes/pops transiently. Actually stack per level = 8 (parse_array's ret addr) + 8 (parse_value's ret addr) + 8 (skip_ws's ret addr while active) ≈ 24-32 bytes. 1000 levels ≈ 32 KB. Entry rsp = "1 MiB below the entry sp"... the stack given is 1 MiB total. Fine.
+
+Depth: "arrays and objects are nested at most 1000 deep" — no depth tracking needed. But hmm — what if input has 1000-deep nesting — recursion handles fine. ✓. I won't add depth checks.
+
+skip_ws:
+```
+skip_ws:
+    cmp rsi, r13
+    jae sw_done
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x20
+    je sw_adv
+    cmp al, 0x09
+    je sw_adv
+    cmp al, 0x0A
+    je sw_adv
+    cmp al, 0x0D
+    je sw_adv
+sw_done:
+    ret
+sw_adv:
+    inc rsi
+    jmp skip_ws
+```
+Hmm — the `jae sw_done / ret` at top; when not ws, falls to sw_done ret — ✓.
+
+Top level (_start):
+```
+_start:
+    lea r12, [rip + inbuf]
+    # read all input
+    xor rbp, rbp            # total bytes read
+read_loop:
+    mov eax, 0              # SYS_read
+    xor edi, edi            # fd 0
+    lea rsi, [rip + inbuf]
+    add rsi, rbp
+    mov rdx, 131072
+    sub rdx, rbp
+    syscall                 # hmm: reads "up to count" — if rdx becomes 0 (input == 131072)... input ≤ 65536 so rdx ≥ 65536 always. ✓
+    test rax, rax
+    jle read_done
+    add rbp, rax
+    jmp read_loop
+read_done:
+    lea r13, [rip + inbuf]
+    add r13, rbp            # end pointer
+    lea rsi, [rip + inbuf]
+    call skip_ws
+    cmp rsi, r13
+    jae report_error        # empty/ws-only → error at 0 = len ✓
+    call parse_value
+    call skip_ws
+    cmp rsi, r13
+    jae print_ok
+    jmp report_error        # trailing junk → error at its position: "[1] x" → after ws rsi=4 → error at 4 ✓ ; "[1]x" → skip_ws no-op, rsi=3 → error at 3 ✓
+```
+
+Hmm wait — `[1]x`: after value rsi=3, skip_ws: 'x' not ws → rsi=3, r13=4: rsi < r13 → report_error at 3. Check: is `[1]x` at position 3 extendable? After `]` top-level done, 'x' can't follow ✓ error at 3. ✓.
+
+report_error:
+```
+report_error:
+    mov rax, rsi
+    sub rax, r12            # rax = offset
+```
+Hmm — r12 was set with lea rip-relative → real address ✓. rsi real address ✓.
+
+```
+    # print "error at "
+    mov eax, 1              # write
+    mov edi, 1
+    lea rsi, [rip + err_prefix]
+    mov rdx, 9
+    syscall
+    # digits
+    lea rsi, [rip + numbuf + 31]   # write backwards from numbuf+30? Let me set: numbuf 32 bytes; start rsi = numbuf+31... 
+```
+Hmm — write digits: rsi = numbuf + 32 (one past end)? Then dec rsi before store: first store at numbuf+31. Let me do:
+```
+    lea rsi, [rip + numbuf + 32]
+    mov rbx, 10
+dig_loop:
+    xor edx, edx
+    div rbx                 # unsigned divide rdx:rax / rbx → rax quot, rdx rem
+    add dl, 0x30
+    dec rsi
+    mov [rsi], dl
+    test rax, rax
+    jnz dig_loop
+    # write digits: length = (numbuf+32) - rsi
+    mov eax, 1
+    mov edi, 1
+    mov rdx, 32   # hmm — compute: lea rdx, [rip + numbuf+32]; sub rdx, rsi
+```
+Better:
+```
+    lea rdx, [rip + numbuf + 32]
+    sub rdx, rsi            # digit count
+    mov eax, 1
+    mov edi, 1
+    syscall                 # rsi, rdx set
+    # newline
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + nl_byte]
+    mov rdx, 1
+    syscall
+    mov edi, 1              # exit status 1
+    mov eax, 60             # exit
+    syscall
+```
+Wait — `div rbx` clobbers rdx (remainder) — I zero rdx each iteration ✓. And note `div rbx` — divisor 10 in rbx; rbx = 10 preserved through loop ✓. rax up to 65536 → after 5 divisions → 0 ✓. But wait — rax = 0 case? Error offset can be 0 (empty input): digit loop: 0/10 → quot 0, rem 0 → store '0'; test rax → 0 → exit loop after one digit ✓ "error at 0\n" ✓.
+
+Note — div clobbers... div rbx also needs rdx:rax; zeroing edx before each div ✓ (xor edx,edx — but careful: xor edx,edx then div — the remainder in rdx is overwritten by next xor ✓).
+
+Hmm — one concern: `lea rsi, [rip + numbuf + 32]` — syntax: displacement numbuf+32 — `[rip + numbuf + 32]` is valid GNU as Intel syntax? I believe yes: `[rip + symbol + disp]` assembles. To be safe I could do `lea rsi, [rip + numbuf+32]` — same thing. Alternatively define a label `numend: numbuf .space 32` hmm — simpler: 
+
+```
+numbuf:
+    .zero 24
+numend:
+```
+and `lea rsi, [rip + numend]`, then digits written backwards from numend... first store at numend-1. Then length = numend - rsi. Let me define numbuf size bigger than needed (say 24; 5 digits max for ≤65536 → but let's allow 24 for safety... actually offset ≤ 65536 → ≤ 5 digits ✓; numbuf 8 bytes suffices; I'll use 16). Actually — wait, can rax exceed 65536? offset = rsi - r12 ≤ len ≤ 65536 ✓ (well, input could theoretically exceed read buffer... capped at 131072 read → ≤ 6 digits at 131072. 16-byte numbuf covers 6 digits easily... I start writing at numend-1 going down — 16 bytes allows 16 digits — fine.)
+
+Hmm wait, but actually there's a subtlety: I read up to 131072 bytes into a 131072 buffer. If input were larger than 131072 (out of spec), extra read: rdx would be 0 → read(fd, buf, 0) returns 0 → read_done. OK no overflow. But then parse weird — doesn't matter, out of spec. Actually — hmm, rdx = 131072 - rbp could hit 0 → read returns 0 → done ✓ no crash. Fine.
+
+print_ok:
+```
+print_ok:
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + ok_msg]     # "ok\n"
+    mov rdx, 3
+    syscall
+    mov edi, 0
+    mov eax, 60
+    syscall
+```
+
+### .bss / .rodata layouts
+
+.bss:
+```
+.bss
+.align 8
+inbuf:
+    .zero 131072
+numbuf:
+    .zero 16
+msgbuf? (not needed)
+```
+Total bss = 131088 ≤ 1 MiB ✓.
+
+.rodata:
+```
+.section .rodata
+err_prefix:
+    .ascii "error at "
+nl_byte:
+    .byte 0x0A
+ok_msg:
+    .ascii "ok\n"      # .ascii with \n escape — GAS supports \n in strings ✓. Or .byte 0x6F,0x6B,0x0A.
+lit_true:  .ascii "true"
+lit_false: .ascii "false"
+lit_null:  .ascii "null"
+```
+Hmm — `.ascii "ok\n"` — GAS handles "\n" escape ✓.
+
+### Register conventions check
+
+- rbp = total read in _start; after read_done, rbp unused... wait — I use rbp for byte count during reading, then compute r13. After that rbp free. But — parse functions might use rbp? parse_object/parse_array don't currently use callee-saved temps except via stack. Actually looking at parse_array: state is just "we're in arr_value loop" — the loop logic needs no saved state beyond rsi! Because after parse_value returns, we just check the next byte. Similarly parse_object. parse_value dispatches and calls. So actually NO callee-saved temp usage besides r12, r13 (base, end) and rsi! parse_string uses r10d (hex counter) — caller-saved, fine since... wait — parse_string is called from parse_object which needs nothing live in r10 ✓. parse_lit uses rcx, r10d ✓.
+
+But careful: parse_value itself — dispatch uses rax only ✓.
+
+One more check — does parse_number clobber anything live? It uses rax ✓.
+
+skip_ws uses rax ✓.
+
+- rcx: clobbered by syscall? No — syscall clobbers rcx and r11! Careful: any rcx value live across a syscall is destroyed. In my code, rcx used only within routines with no intervening syscalls ✓ (dig_loop uses rbx, rdx, rax, rsi — after the "error at " write syscall, rcx not live ✓).
+
+- r10/r11: r11 clobbered by syscall — only used in nothing. r10d in parse_string/parse_lit — no syscalls inside ✓.
+
+- rbx used in report_error (divisor) — no syscalls inside dig_loop ✓ (the write syscall comes after digits are complete; rbx dead by then ✓).
+
+### Instruction set check
+
+Only: mov, movzx, lea, cmp, test, sub, add, inc, dec, div, xor, jcc, jmp, call, ret, syscall, byte ptr moves. All baseline x86-64 ✓. No VEX ✓.
+
+### Edge cases re-check against spec examples
+
+1. `[1, 2]` → ok ✓ (array: 1, ',', ws? space consumed by skip_ws after ','... trace: `[` inc=1; ws; b[1]='1' ≠ ']' → arr_value: parse_value → number 1 → rsi=2; skip_ws (b[2]=' ', consume → 3); b[3]=',' → arr_next inc=4; skip_ws (b[4]=' '? input `[1, 2]`: 0='[',1='1',2=',',3=' ',4='2',5=']'. Redo: parse 1 → rsi=2; skip_ws: b[2]=',' not ws → rsi=2; b[2]=',' → arr_next: inc=3; skip_ws: b[3]=' ' → rsi=4; arr_value: parse_value: '2' → number → rsi=5; skip_ws: b[5]=']' no; b[5]=']' → arr_end inc=6 ret. Top: skip_ws EOF → ok ✓.
+
+2. empty input → read_done rbp=0, r13=base; skip_ws: rsi==r13 → jae... wait skip_ws: `cmp rsi, r13; jae sw_done; ret`. Top: cmp rsi, r13 → jae report_error → offset 0 → "error at 0" ✓.
+
+3. `[1,]` → 3 ✓ (shown).
+
+4. `{"a" 1}` → 5 ✓ (shown).
+
+5. `01` → 1 ✓ (shown).
+
+6. `tru` → 3 ✓ (shown: literal loop EOF → rsi=3=r13, error at 3; message prints offset rsi-r12=3 ✓).
+
+7. `trux` → 3 ✓.
+
+8. `[1] x` → 4 ✓.
+
+9. `"a<TAB>b"` → 2 ✓: str_loop: rsi=1: 'a' ok inc; rsi=2: TAB: not '"', not '\', < 0x20 → error at 2 ✓.
+
+10. `-` → 1 ✓.
+
+11. `1.e5` → 2 ✓.
+
+Great.
+
+Formatting: `error at N\n` — err_prefix "error at " is 9 chars ("error at " = e-r-r-o-r-space-a-t-space = 9 ✓).
+
+### One more subtle check on the error-position definition
+
+Hmm, let me reconsider whether the greedy parser's error position could ever be too early in a tricky case involving numbers vs. the "prefix of valid document" definition. The concern: greedy max-munch in numbers — RFC 8259 numbers have no terminator ambiguity: e.g., `12` — could a valid doc parse `1` and `2` as separate values? At top level: no (adjacent values not allowed). In array: need `,` separator. As object values: need `:`/`,` structure — no. And within a number token, digits are maximal. What about `-` then...? `-` must be followed by int immediately. Exclusive: could a valid doc have `-` where greedy... no.
+
+What about exponent letters: `1e2e3`? Greedy: number `1e2` then top/array context sees 'e' → error at 3. Valid-doc-prefix check: `1e2e` — after number `1e2`, 'e' can't follow ✓ error at 3 ✓.
+
+What about `tru[e`? Literal mismatch at 3 ('[' vs 'e') → error at 3 ✓ ('t' prefix requires "true").
+
+Strings: `"a\"b"` — escape handling: `\` + `"` → both consumed as escape; string continues ✓. `"a\` + EOF → error at len ✓.
+
+`\u0022` inside string → fine (surrogates not checked ✓).
+
+Byte 0x7F in string: 0x20-0xFF allowed except 0x22/0x5C ✓ (`cmp al, 0x20; jb error` — 0x7F ≥ 0x20 ✓).
+
+Bytes ≥ 0x80: movzx zero-extends; 0x80 ≥ 0x20 ✓ accepted ✓.
+
+What about a string containing DEL/control 0x00-0x1F → error ✓.
+
+Top-level ws after value then EOF ✓.
+
+What about input like `[]`, `{}` ✓ trivially.
+
+Nested: `[[[]]]` ✓ recursion ✓.
+
+`{"a":[{"b":2}]}` ✓.
+
+Now — one more: the definition says N is the first byte that "no valid document could have at that position given all the bytes before it". I've interpreted as prefix-non-extendability — verified against all 11 examples ✓. I'm confident.
+
+Hmm — wait, one more potentially tricky case: `[1,2,3]` fine; what about.ws inside `[ 1 , 2 ]` — skip_ws everywhere needed: after `[` ✓, after ',' ✓, before value... parse_value starts at non-ws byte because caller did skip_ws ✓. After value before ',' or ']' ✓. Object: after '{' ✓, after string before ':' ✓, after ':' before value ✓, after value before ','/'}' ✓, after ',' ✓. Also after ':' ws before value ✓. Also ws before closing ✓. Also between member string and ':' ✓. What about ws between '{' and first member ✓. What about ws at very start (before top value) ✓ and end ✓.
+
+What about ws before the ':' in... covered. Before ','? covered (skip_ws after value). ✓.
+
+One more: `[1,2,]` — trailing comma → after ',', parse_value at ']' → parse_number: ']' → error at position of ']' ✓. `[1,2,]`: 0='[',1='1',2=',',3='2',4=',',5=']'. arr_next after ',' inc=5; arr_value: parse_value: ']' → error at 5 ✓.
+
+### Now — one potential problem: `call parse_value` from parse_array/parse_object, and parse_value dispatches via `jmp parse_number` etc. parse_number ends with `ret` ✓ — ret goes back to caller of parse_value ✓ since jmp doesn't push. ✓.
+
+parse_string ends with ret (str_end: inc rsi; ret) ✓. parse_lit ends ret ✓.
+
+### _start entry state
+
+"rsp is 16-byte aligned and points at argc = 0" — we don't read the stack; fine. We never `ret` from _start ✓ — ends with exit syscall ✓ (print_ok path and report_error path both end in exit syscall ✓).
+
+Direction flag clear ✓ — I use rep movsb? — actually I removed rep movsb (3-write approach) ✓. No string instructions at all. ✓.
+
+### Write the digits routine once more carefully
+
+```
+report_error:
+    mov rax, rsi
+    sub rax, r12              # rax = error offset (0..len)
+    # write "error at "
+    mov rdx, 9
+    lea rsi, [rip + err_prefix]
+    mov edi, 1
+    mov eax, 1
+    syscall
+    # convert rax to decimal (backwards into numbuf)
+    lea rsi, [rip + numend]
+    mov rbx, 10
+dig_loop:
+    xor edx, edx
+    div rbx
+    add dl, 0x30
+    dec rsi
+    mov [rsi], dl
+    test rax, rax
+    jnz dig_loop
+    # write digits
+    mov rdx, ... length = numend - rsi
+```
+Hmm: after loop, first digit at rsi; length = numend_addr - rsi. But careful: dig loop writes N digits ending at numend-1 ✓. 
+
+```
+    lea rdx, [rip + numend]
+    sub rdx, rsi
+    mov edi, 1
+    mov eax, 1
+    syscall
+```
+Wait — rsi points into .bss (writable) ✓. `mov [rsi], dl` ✓.
+
+Then newline + exit:
+```
+    mov edx, 1
+    lea rsi, [rip + nl_byte]
+    mov edi, 1
+    mov eax, 1
+    syscall
+    mov eax, 60
+    mov edi, 1
+    syscall
+```
+
+Hmm — order of writes: they're sequential syscalls, all succeed ✓.
+
+One concern: in report_error, rax = offset; then `mov eax, 1` for write — but rax's value was consumed... wait: `mov rax, rsi; sub rax, r12` → rax = offset. Then I immediately do the first write which sets eax=1 — WAIT: I need the offset for digit conversion, but I do the "error at " write BEFORE conversion, clobbering rax. Let me reorder: do conversion FIRST (rax=offset → digits), THEN the three writes. Conversion needs rbx=10, rax, rdx, rsi — no syscall ✓.
+
+```
+report_error:
+    mov rax, rsi
+    sub rax, r12
+    lea rsi, [rip + numend]
+    mov rbx, 10
+dig_loop:
+    xor edx, edx
+    div rbx
+    add dl, 0x30
+    dec rsi
+    mov [rsi], dl
+    test rax, rax
+    jnz dig_loop
+    # write "error at "
+    mov r8, rsi              # hmm — save first-digit ptr across syscall? syscall preserves rsi? Syscall clobbers rcx, r11 only (kernel preserves others) — per spec: "The kernel overwrites rcx and r11; every other register is preserved." ✓ rsi preserved across syscall.
+```
+So no need for r8:
+```
+    mov rdx, 9
+    lea rsi, [rip + err_prefix]
+    mov edi, 1
+    mov eax, 1
+    syscall
+    # digits
+    lea rdx, [rip + numend]
+    sub rdx, rsi
+    lea rsi, [rip]   -- no! rsi already correct? After syscall, rsi = err_prefix address (it was the input to write — kernel preserves rsi? Hmm — syscall preserves rsi as a register, but the VALUE in rsi is still err_prefix address, not the digit pointer!). 
+```
+Oops — I overwrote rsi with err_prefix for the first write, losing the digit pointer. Fix order: write digits FIRST, then "error at "?? No — order matters for output. Options: save digit pointer in a callee-saved reg... but wait, is r12 still needed? After computing offset into digits, r12 is dead! Save first-digit ptr in r12? But also careful: nothing else needs r12 after. Let me just keep rsi = digit pointer and put err_prefix address in a different scratch reg — but write args: rsi must be the buffer. Use r8-r11? r11 clobbered by syscall; r8-r10 preserved ✓. So: do first write with rsi=err_prefix, then restore rsi from a saved copy... or simplest: order = compute digits → write digits? No, output order matters. 
+
+Plan: compute digits; digit ptr in rsi. Save it: `mov rbp, rsi` hmm rbp free at this point ✓ (rbp was only used in _start reading; report_error can reuse). So:
+
+```
+report_error:
+    mov rax, rsi
+    sub rax, r12
+    lea rsi, [rip + numend]
+    mov rbx, 10
+1:  xor edx, edx
+    div rbx
+    add dl, 0x30
+    dec rsi
+    mov [rsi], dl
+    test rax, rax
+    jnz 1b
+    mov rbp, rsi              # save first digit ptr
+    mov rdx, 9
+    lea rsi, [rip + err_prefix]
+    mov edi, 1
+    mov eax, 1
+    syscall
+    mov rdx, ...              # digits length
+    mov rsi, rbp
+    lea rdx, [rip + numend]
+    sub rdx, rsi
+    mov edi, 1
+    mov eax, 1
+    syscall
+    mov edx, 1
+    lea rsi, [rip + nl_byte]
+    mov edi, 1
+    mov eax, 1
+    syscall
+    mov eax, 60
+    mov edi, 1
+    syscall
+```
+
+Compute digit length with `lea rdx, [rip + numend]; sub rdx, rsi` — but rsi must be set first: `mov rsi, rbp` then lea rdx... order in my code above: `mov rdx,...` before setting rsi — fix: set rsi first. Fine, I'll write it carefully in the final.
+
+Wait — also in dig_loop I used numeric local label 1: with jnz 1b — fine, but note there are other 1: labels elsewhere in the file — GNU local labels allow reuse; nearest 1b resolves ✓. I'll use named labels anyway for clarity (dig_loop).
+
+### Recursion safety re-check
+
+parse_array/parse_object call parse_value → which calls parse_array... max depth 1000 nesting. Stack: per nesting level: parse_object's frame (ret addr 8B) + parse_value's ret (8B) + transient skip_ws/parse_string rets (popped before returning). Max concurrent ≈ 24-32 B → 1000 levels ≈ 32 KB. Fine.
+
+But wait — depth > 1000? "These limits describe the inputs you will be given; you do not need to detect or report inputs that exceed them." So no worry. But to be really safe against, say, a hostile tester giving depth 1000 exactly — fine. ✓.
+
+Also — each test run limited to 50,000,000 instructions. Worst case: 65536 bytes, deeply nested. Parsing linear-ish; skip_ws rescans... hmm — is there quadratic behavior? In parse_array: after value, skip_ws; after ',', skip_ws; parse_value — each byte consumed once overall since skip_ws advances rsi monotonically and everything is single-pass ✓. Total instructions ≈ a few hundred × 65536 ≈ well under 50M ✓.
+
+### One more think about read loop initial state
+
+Entry: all GPRs zero except rsp... rbp=0 initially anyway; I xor it explicitly for clarity. Note: entry: "Every other general-purpose register is zero" ✓ so I could rely, but explicit is fine.
+
+### Assembler syntax details to double check
+
+- `.intel_syntax noprefix` — harness adds it; don't write.
+- `movzx eax, byte ptr [rsi]` ✓ valid.
+- `cmp byte ptr [rsi], 0x7D` ✓.
+- `lea rsi, [rip + inbuf]` ✓ per examples.
+- `.globl _start` ✓ required.
+- Sections: `.text`, `.section .rodata`, `.bss` — spec says allowed sections `.text`, `.section .rodata`, `.data`, `.bss` — I'll write `.section .rodata` exactly as spec shows, and `.bss`. Hmm — is plain `.bss` the right directive in GAS? Standard GAS: `.bss` isn't a standard directive?? Actually GAS has `.section` and named-section directives: `.text`, `.data` are built-in directives. For bss, common forms: `.section .bss` or `.bss`. GNU as does support `.bss` as a directive? Hmm. In GAS, there is a `.bss` directive (for some targets; on ELF x86, `.bss` is... I recall GAS supports `.bss` directive — yes, `.bss` is listed in GAS manual as a section directive: ".bss — Section: bss". Actually the GAS manual lists `.bss` under "Section directive: .bss" — hmm, I believe `.bss` works in GAS (it switches to the .bss section; used with `.lcomm` normally but `.bss` directive exists). The spec explicitly lists `.bss` as allowed, and says "only `.zero`/`.space` and alignment" within it. The harness presumably handles it. Similarly `.section .rodata` — spec writes it that way; I'll use exactly `.section .rodata`. And spec allows `.data` but I don't need it.
+
+- `.zero 131072` ✓ allowed.
+- Comments with `#` ✓.
+- No `;` comments ✓.
+- `.equ QUOTE, 0x22` — or just use immediates. I'll use raw hex immediates with comments.
+
+### Constants as `.equ` before use
+
+I'll define a few: SYS_READ=0, SYS_WRITE=1, SYS_EXIT=60. Or just inline immediates with comments. Inline is fine.
+
+### Now — the parse_value dispatch order & EOF nuance
+
+parse_value is only called when a value is expected and rsi < r13 has been verified? Let me check each call site:
+- Top level: `call skip_ws; cmp rsi, r13; jae report_error; call parse_value` ✓ (rsi < r13 guaranteed).
+- arr_value: from arr_next: `inc rsi; call skip_ws; cmp rsi, r13; jae report_error; jmp arr_value` → arr_value does `call parse_value` — wait, in my parse_array sketch, arr_value is reached both initially (after the `]` check, rsi < r13 ✓) and from arr_next (checked ✓). ✓.
+- obj_member: same pattern ✓ (checked before jump).
+- After ':' in object: `inc rsi; call skip_ws; call parse_value` — NOT checked for EOF! parse_value starts with `cmp rsi, r13; jae report_error` ✓ — I have that check in parse_value. Good — keep parse_value's EOF check. Then parse_number doesn't need its own EOF check at entry (parse_value guarantees rsi < r13) — I'll keep parse_value's check and remove redundant one... actually keep parse_number's check harmless? If parse_number is only entered via parse_value, the check is redundant but harmless. I'll drop it... hmm, wait — actually one subtle thing: parse_value's dispatch reads `movzx eax, byte ptr [rsi]` AFTER the EOF check ✓. Keep it.
+
+Actually — hmm, parse_value EOF → report_error → error at rsi-r12 = len ✓ correct per definition (e.g., `[1,` → after ',', skip_ws, rsi==r13 → error at 3=len — wait, my arr_next already checks EOF and reports at 3 ✓ same result).
+
+### Assemble the full program
+
+```
+# json_lint — validate stdin as exactly one JSON document (RFC 8259).
+# Print "ok\n" and exit 0, or "error at N\n" and exit 1.
+
+.text
+.globl _start
+
+_start:
+    lea r12, [rip + inbuf]        # r12 = base of input buffer
+    xor rbp, rbp                  # rbp = number of bytes read so far
+read_loop:
+    mov eax, 0                    # SYS_read = 0
+    xor edi, edi                  # fd 0 (stdin)
+    lea rsi, [rip + inbuf]
+    add rsi, rbp
+    mov rdx, 131072
+    sub rdx, rbp                  # room left in buffer
+    syscall
+    test rax, rax
+    jle read_done                 # 0 = end of input
+    add rbp, rax
+    jmp read_loop
+read_done:
+    lea r13, [rip + inbuf]
+    add r13, rbp                  # r13 = one past last input byte
+    lea rsi, [rip + inbuf]
+    call skip_ws
+    cmp rsi, r13
+    jae report_error              # empty or ws-only input: error at len
+    call parse_value
+    call skip_ws
+    cmp rsi, r13
+    jae print_ok                  # whole input consumed: valid
+    jmp report_error              # trailing junk after top-level value
+
+# ---- skip whitespace (0x20, 0x09, 0x0A, 0x0D); rsi in/out; clobbers rax ----
+skip_ws:
+    cmp rsi, r13
+    jae sw_ret
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x20
+    je sw_adv
+    cmp al, 0x09
+    je sw_adv
+    cmp al, 0x0A
+    je sw_adv
+    cmp al, 0x0D
+    je sw_adv
+sw_ret:
+    ret
+sw_adv:
+    inc rsi
+    jmp skip_ws
+
+# ---- parse_value: parse one value at rsi ----
+# rsi in/out; on success returns; on any error jumps to report_error.
+parse_value:
+    cmp rsi, r13
+    jae report_error              # value expected at end of input
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x22                  # '"'
+    je parse_string
+    cmp al, 0x7B                  # '{'
+    je parse_object
+    cmp al, 0x5B                  # '['
+    je parse_array
+    cmp al, 0x74                  # 't'
+    je parse_true
+    cmp al, 0x66                  # 'f'
+    je parse_false
+    cmp al, 0x6E                  # 'n'
+    je parse_null
+    jmp parse_number
+```
+
+parse_string and helpers as designed.
+
+Let me also double-check `parse_lit`:
+
+```
+parse_true:
+    lea rcx, [rip + lit_true]
+    mov r10d, 4
+    jmp parse_lit
+parse_false:
+    lea rcx, [rip + lit_false]
+    mov r10d, 5
+    jmp parse_lit
+parse_null:
+    lea rcx, [rip + lit_null]
+    mov r10d, 4
+parse_lit:
+    cmp rsi, r13
+    jae report_error
+    movzx eax, byte ptr [rsi]
+    movzx edx, byte ptr [rcx]
+    cmp al, dl
+    jne report_error
+    inc rsi
+    inc rcx
+    dec r10d
+    jnz parse_lit
+    ret
+```
+Wait — `jmp parse_lit` from parse_true: fine (parse_lit's ret returns to parse_value's caller... wait no! parse_value → jmp parse_true → jmp parse_lit → ret returns to whoever called parse_value ✓ (jmps don't push) ✓.
+
+Hmm — parse_null: `mov r10d, 4` then falls into parse_lit ✓ (after the two earlier ones use jmp — consistent; let me make all three fall or all jmp — parse_true/false jmp, null falls through to parse_lit. Fine but let me be uniform: use jmp for all, with parse_lit after. Actually falling through from parse_null is fine ✓.)
+
+### .bss and .rodata
+
+```
+.section .rodata
+lit_true:
+    .ascii "true"
+lit_false:
+    .ascii "false"
+lit_null:
+    .ascii "null"
+err_prefix:
+    .ascii "error at "
+nl_byte:
+    .byte 10
+ok_msg:
+    .ascii "ok\n"
+
+.bss
+.align 32
+inbuf:
+    .zero 131072
+numend:                        # digits grow downwards from here
+    .zero 16
+```
+
+Hmm wait — is `.align 32` in .bss allowed? "alignment with .align/.balign/.p2align" allowed ✓. Alignment not really needed (.byte accesses only) — keep small `.align 8` or drop. I'll keep `.align 8`.
+
+Hmm, one thing — in .bss, "only .zero/.space and alignment" — labels allowed too (labels allowed in any section ✓) and numend: label after .zero ✓.
+
+### Double-check skip_ws usage in report_error paths
+
+report_error uses rbp — in deep recursion, rbp is never used by parse functions (I only used rbp in _start read loop) ✓ safe.
+
+Wait — actually, let me double check: does ANY parse function touch rbp? Scanning my code: parse_string (rsi, rax, r10d), parse_number (rax), parse_lit (rcx, r10d, rax, rdx), parse_object/array (no callee-saved), skip_ws (rax), dig path. ✓ rbp only in _start and report_error. And report_error runs to exit — no restore needed anyway.
+
+### Sanity re-check of parse_string closing
+
+str_end: inc rsi; ret ✓.
+
+### Now — think again about `{"a":1 "b":2}` error position more carefully
+
+bytes: 0='{',1='"',2='a',3='"',4=':',5='1',6=' ',7='"'. Trace: obj: inc=1; ws; b[1]='"' → parse_string: inc=2; loop: 'a' ok inc=3; b[3]='"' → str_end inc=4 ret. skip_ws: b[4]=':' no ws. b[4]==':' → inc=5; skip_ws (b[5]='1'); parse_value → number '1' → rsi=6; skip_ws: b[6]=' ' → rsi=7; b[7]='"': not ',' not '}' → error at 7. Hmm — but wait, spec example `{"a" 1}` → 5 analogous ✓. But is 7 correct per definition? `{"a":1 "` — prefix of valid doc? After `1` in object: ws, then ',' or '}'. '"' ✗ ✓ error at 7 ✓.
+
+### Check `[true]` hmm: arr: b[1]='t' — parse_value: cmp 't' → parse_true ✓ consumes 4 → rsi=5; skip_ws; b[5]=']' → arr_end ✓ ok.
+
+Wait — careful: parse_value dispatch: movzx eax, byte ptr [rsi] = 't' = 0x74; cmp al, 0x74 → parse_true ✓.
+
+### Check `[false,null,true]` similar ✓.
+
+### Check numbers with '+' exponent: `[1E+2]`: number: '1' → int loop: b[2]='E' — sub 0x30 = 0x45-0x30 = 0x15 > 9 → num_frac_check: not '.'; num_exp_check: 'E'|0x20='e' ✓ → inc; b[3]='+' → exp_sign → inc=4; exp_digit: '2' ✓ inc=5; exp_loop: b[5]=']' → done. Array: b[5]=']' ✓ ok ✓.
+
+### Check `[0.5e-1]` ✓ similar.
+
+### Check `[1.]`: '1' inc=2; frac: b[2]='.' → inc=3; cmp rsi,r13? len=4: b[3]=']': sub 0x30 = 0x5D-0x30=0x2D > 9 → error at 3 ✓ (per `1.e5` analogy: after '.' need digit ✓).
+
+### Check `[1.x]` → error at 3 ✓.
+
+### Check `["\u00" Charlie..`, skip.
+
+### Potential trap: `["a""b"]` (no ws — legal?): 0='[',1='"',2='a',3='"',4='"',5='b',6='"',7=']'. After string "a" (rsi=4), skip_ws none, b[4]='"' not ','/']' → error at 4 ✓ correct (JSON requires comma).
+
+Hmm wait — but hold on: is `["a""b"]` at position 4 extendable? After `["a"`, need ',' or ']'; '"' ✗ ✓.
+
+### Another: `{"a":"b"}` ✓ fine.
+
+### Check status codes
+
+ok → status 0 ✓; error → status 1 ✓ (well — exit status = low 8 bits; 1 ✓).
+
+### One more look at the definition — "If every byte of the input is such a valid beginning but the document is incomplete..., N is the length of the input."
+
+My parser: when input is exhausted mid-parse, rsi == r13 and I report error at rsi - base = len ✓. When trailing junk, error at junk position < len ✓. When bad byte mid-parse, error at that byte ✓.
+
+Hmm — but one case to think harder: at top level after a complete value: `cmp rsi, r13; jae print_ok; jmp report_error` — if rsi < r13, report_error at rsi (first non-ws junk byte, since skip_ws consumed all ws) ✓ e.g. `[1] x` ✓.
+
+But wait — what about top-level input that's JUST ws then EOF: initial: skip_ws → rsi == r13 → report_error at len ✓ ("ws-only input, N = len" ✓ e.g. "  " len 2 → error at 2 ✓).
+
+What about input that's a complete value followed by ws then EOF: skip_ws → rsi==r13 → print_ok ✓.
+
+### Now — a nagging doubt: are there cases where the greedy parser errors EARLIER than the true first-unextendable-position due to number max-munch inside containers?
+
+Consider `[123]` vs input `[123e` — hmm: greedy: int digits `123`, then b[4]='e' → num_exp_check: 'e' → inc... consume 'e' → EOF expecting digit/sign → error at 5 = len ✓ (`[123e` is prefix of `[123e4]` ✓ all prefixes valid ✓).
+
+Consider `[123e,]` hmm — 'e' then ',' — error at 4 ✓ (can't extend: after e need digit).
+
+Consider fractional in container: `[1.5]` ✓.
+
+OK — and one about LITERALS: could a partial literal match be extendable but greedy... literals are fixed strings, maximal match = only match ✓.
+
+I'm now fairly confident in correctness. Let me also consider: **input with the value being just `true` followed by ws**: ✓.
+
+### Zero-length read edge: input "" → rbp 0, r13 = base. skip_ws: cmp rsi, r13 → equal → jae sw_ret → ret. Top: cmp → jae report_error → rax = 0 → "error at 0\n" status 1 ✓.
+
+### Odd case: read returns data then 0 — handled by loop ✓.
+
+### Wait — one more check on `parse_object` empty-object path and `}` check BEFORE member check — `{"a"...` b[1] != '}' → obj_member: b[1]=='"' ✓ → parse_string... ✓.
+
+Hmm, also: object member parsing — after parse_string, skip_ws, then expect ':' — but what about EOF between string and ':' → error at len ✓ (`{"a"` → 4 ✓).
+
+### Let me also verify hex escape error positions: `"a\uZZ12"`: str_uni: 4 digit loop: first digit 'Z': not digit; or 0x20 → 0x7A ('z'); sub 0x61 = 0x19 = 25 > 5 → report_error at rsi → position of 'Z' = 3 ✓ correct (first byte that can't continue).
+
+### And `\` at string end within a valid-looking escape: `"\u12` + EOF: digits 1,2 matched, 3rd iter: rsi==r13 → error at 5 = len ✓.
+
+### Now write out everything, checking syntax mentally.
+
+One syntax question: `movzx eax, byte ptr [rsi]` — GAS Intel: `movzx eax, byte ptr [rsi]` ✓.
+
+`div rbx` ✓ (64-bit operand → divides rdx:rax).
+
+`jle read_done` — signed test on rax after `test rax, rax` ✓ (treats negative as done; cannot happen; fine).
+
+Labels: unique names; local `1:`-style not needed if all named uniquely. Careful: `sw_ret`, `sw_adv`, `str_loop`, `str_end`, `str_esc`, `str_uni`, `esc_ok`, `hex_loop`, `hex_ok`, `num_*`, `obj_*`, `arr_*`, `parse_*`, `read_loop`, `read_done`, `print_ok`, `report_error`, `dig_loop` ✓ unique.
+
+Also careful — in parse_string I named the escape handler `str_esc` and its ok `esc_ok`, and the unicode loop `hex_loop`/`hex_ok` — but `hex_ok` label shared between... only one hex loop in the file ✓.
+
+Full code check for parse_number — one more trace on `0.5`: num_int0: '0' → num_after_int: inc rsi → at '.'; num_frac_check: rsi<r13 ✓; '.' → inc; digit '5' ✓ inc; frac_loop: EOF → num_done ✓. Top-level: skip_ws; rsi==r13 → ok ✓.
+
+Trace `-1.5e10`: '-' inc; '1': not '0'; sub: al=1 in 1..9 ✓; inc; int_loop: b='.' — 0x2E-0x30 = 0xFE > 9 → num_frac_check ✓; '.' inc; '5' ✓ digit run; 'e' → exp; b='1'... wait 'e' followed by '1' (no sign): exp path: inc past 'e'; b[rsi]='1' not '+'/'-' → num_exp_digit: '1' ✓ inc; exp_loop: done at EOF → ok ✓.
+
+Trace `-"`. Hmm: `-` then `"....` — num_int0: '"' 0x22-0x30 = 0xF2 > 9 → error at 1 ✓.
+
+### Ordering of sections in file
+
+Spec: constants defined before first use — labels are fine anywhere (assembler resolves forward refs for lea rip+label — "Define every constant before its first use" applies to `.equ` constants; labels in other sections are fine forward-referenced? Hmm — "Constants: .equ name, value ... Define every constant before its first use." — that's about `.equ`. Labels: "Labels name: in any section" — referencing forward labels (lit_true in .rodata from .text) must be OK since `msg_len = . - msg` example implies label arithmetic defines constants... and addressing examples use rip+buffer. To be safe, I'll put .rodata BEFORE .text? Hmm — order in file: typically .text first. Forward references to labels assemble fine in GAS (two-pass). The "define before first use" rule is listed under Constants (.equ), so labels forward-referenced should be acceptable. But to be extra safe, I'll order: .rodata first, then .bss, then .text. Entry point label anywhere ✓. Hmm — wait, does order matter for the harness? "The harness puts .intel_syntax noprefix in front of your text" ✓. Fine — I'll write .rodata, .bss, .text in that order? Hmm, .bss before .text — fine. Actually conventional order doesn't matter. Let me do .text first anyway... no — safest read of "define every constant before first use": if labels count as constants, forward refs would break. I'll put .rodata and .bss first, then .text. No downside.
+
+Hmm — one consideration: `lea r13, [rip + inbuf]; add r13, rbp` vs `lea r12, [rip + inbuf]` earlier — fine.
+
+Actually wait, in _start I do `lea r12, [rip + inbuf]` at the very top and also `lea rsi, [rip + inbuf]; add rsi, rbp` in the loop — fine.
+
+### Instruction clobber re-check in _start loop: rbp, rax, rdi, rsi, rdx ✓ all scratch. r12/r13 set after read_done ✓ (read loop uses rbp not r12 — I compute addresses with lea+add instead ✓).
+
+### Final check of report_error register usage: rax, rdx, rbx, rsi, rbp, rdi + r12 fetched... wait — in report_error I use `sub rax, r12` — r12 still holds base ✓ (never clobbered). ✓.
+
+Also numbuf 16 bytes, digits ≤ 6 (131072 has 6 digits) → starting at numend-1 going down ≤ 6 bytes ✓ within numbuf ✓.
+
+### Instruction budget: fine.
+
+### Output-only rule: only "ok\n" / "error at N\n" ✓.
+
+Let me also double check the `err_prefix` length: "error at " — 'e','r','r','o','r',' ','a','t',' ' = 9 ✓ `mov rdx, 9`.
+
+### Write the final file
+
+Also — must NOT use `;` comments; use `#` ✓. Avoid apostrophes issues — none.
+
+One more consideration on `.ascii "ok\n"` — the escape `\n` — GAS .ascii processes C escapes ✓. Safe alternative: `.byte 111, 107, 10` — I'll just use `.ascii "ok\n"` — standard. Hmm, to be extra safe with harness parsing (the source is embedded in JSON — "\n" inside the file content becomes actual newline in the .ascii string?? WAIT — I'm writing this source as a chat answer, but the user says "Output ONLY the assembly source". The file content will contain the two characters `\` and `n` insideQuotes... in .ascii "ok\n" GAS interprets \n escape → newline byte ✓. That's what I want. But careful about my output medium: as the assistant I write the literal text `.ascii "ok\n"` — no JSON escaping needed on my side since I'm answering in plain text ✓.
+
+Similarly `.ascii "error at "` ✓.
+
+Now, an important final look at parse_value clobbering: parse_value clobbers rax — callers don't hold live data in rax ✓. parse_object/parse_array/parse_string/parse_lit clobber rax, rcx, rdx, r10 — do callers hold live data in those? parse_value dispatch: rax used → then jmp — ✓. At object/array level: after `call parse_string` we re-derive everything from memory ✓. Top level: r12/r13/rbp live — preserved ✓.
+
+RDEBUG-check `call skip_ws` inside parse_object between parse_string and ':' check: skip_ws clobbers rax ✓ nothing live ✓.
+
+Everything looks consistent. One more subtle case — hmm, `[:1]`? arr: b[1]=':' != ']' → arr_value → parse_value → parse_number: ':' → 0x3A-0x30 = 0x0A = 10 > 9 → error at 1 ✓.
+
+And `["a",]`: after ',', parse_value at ']' → error at 5 ✓.
+
+And what about `[1 , 2]` — after value 1... trace: parse 1 → rsi=2 (' ' at 2? input `[1 , 2]`: 0='[',1='1',2=' ',3=',',4=' ',5='2',6=']'): skip_ws: ' ' → rsi=3; b[3]=',' → arr_next inc=4; skip_ws ' ' → 5; value 2 → rsi=6; skip_ws none; b[6]=']' ✓ ok ✓.
+
+Now — final re-examination of one potential problem: in parse_object, after `call skip_ws` following `{`, I check `}` for empty object. But the member branch: b[rsi] must be '"'. What if b[rsi] is something else like 'a'? error at that position ✓ (object keys must be strings).
+
+And `{"a":}`: after ':', skip_ws, parse_value: '}' → not matched chars → parse_number: '}' 0x7D-0x30=0x4D>9 → error at position of '}' = 5 ✓.
+
+I also want to re-verify `[{"a":[1,{"b":2},"x"]},3]` mentally-ish — structure balanced ✓ recursion ✓.
+
+Edge: `{"": 0}` — empty string as key ✓ (parse_string handles zero-length ✓).
+
+Edge: `[ "\ud800" ]` — surrogates accepted ✓ (hex digits only, no pairing check — spec says surrogates not checked ✓).
+
+Edge: `[1e999999999999...]` long digits — fine.
+
+Edge: 65536-byte flat array — instructions fine.
+
+Edge: 1000-deep: `[[[...]]]` 1000 open brackets then closes — recursion 1000 ✓ stack fine, plus all reads/writes fine.
+
+Now — one FINAL concern about the error-position definition that I want to triple-check: case `{"a" 1}` gives 5 — but hmm, could the prefix `{"a" 1` be extendable via string reparse? The bytes `{"a" 1` — alternative: could `"a"` be an incomplete string? No — it's closed at 3. Could the object skip the key? Grammar requires member = string ws `:` ws value. Could `{"a"` start something else...? `{` requires member or `}`. So no. 5 ✓.
+
+And case `[01]` → error at 2: but wait — hmm, is `[01` really non-extendable? After `0`, next byte must be `,`/`]`/ws — `1` ✗ ✓.
+
+And `1e5x` → literal... number `1e5` complete at rsi=4... wait: exp digits: '5' consumed → rsi=4... input `1e5x` len 4: exp_loop: b[3]='x': sub 0x30 = 0x48 > 9 → num_done. Top: skip_ws: 'x' not ws; rsi<r13 → error at 3 ✓.
+
+And `1x` → after int '1', num_frac_check: 'x' not '.'; num_exp_check: 'x' != 'e' (lowered: 'x') → num_done rsi=1; top: 'x' at 1 → error at 1 ✓.
+
+Hmm — one question on `num_exp_check` reached from `num_frac_loop` with 'e'? frac_loop exits on non-digit → num_exp_check ✓ (frac then exp allowed: `1.5e3` ✓) and also from int loop ✓ (`1e3` ✓) and after frac without exp at EOF ✓.
+
+Also — `1.` at EOF: frac_check: '.' inc=2; cmp rsi,r13 → rsi==r13 → report_error → offset 2 ✓ matches example `1.e5`-style semantics ("`1.`" isn't an example but `-` is: N=len when incomplete ✓).
+
+Great — also the example `1.e5` re-verify position: '.' at 1, inc → rsi=2 at 'e'; frac needs digit: b[2]='e': 0x65-0x30=0x35>9 → error at 2 ✓.
+
+DONE with design. Now also — hmm — one thing I should double check: GNU as Intel syntax: `movzx eax, byte ptr [rsi]` — GAS Intel mode accepts `byte ptr`. ✓. `mov byte ptr [rsi], dl` ✓ (dig loop: `mov [rsi], dl` — size inferred from dl register ✓ fine without byte ptr).
+
+`cmp byte ptr [rsi], 0x7D` — immediate byte vs memory byte ✓.
+
+`add rsi, rbp` ✓.
+
+Local label names can't collide with directives ✓.
+
+Also hmm — `.align 8` in .bss — allowed per spec ✓. Actually — alignment directives in .bss allowed ("zero-initialised space: only .zero/.space and alignment") ✓.
+
+Wait, also — should `.globl _start` come before `_start:` label — order within .text ✓ fine. I'll put `.globl _start` right at top of .text.
+
+Also note — harness reads stdin; exit codes via exit_group = 231 alternative — I'll use exit = 60 ✓.
+
+Let me also decide buffer size: I'll use 65536... hmm, spec says input at most 65536 bytes. If input is exactly 65536, single read may return fewer and loop; buffer 65536 suffices exactly. But what if the harness gives exactly 65536 and a read returns 65536 in one go → rbp=65536 → next read rdx = 131072-65536 > 0 with my 131072 buffer. With a 65536 buffer, rdx would be 0 → read(fd,ptr,0) → returns 0 → done ✓ safe too. I'll use 131072 anyway — safe margin, within budget (bss 131088 < 1 MiB ✓).
+
+Also: multiple read calls — each read's count param > 0 ✓.
+
+Let me now also double check `movzx edx, byte ptr [rcx]` in parse_lit — rcx advances with inc rcx ✓; reading .rodata ✓.
+
+One more: in parse_lit, `cmp rsi, r13 / jae report_error` — for mismatch-at-EOF mid-literal: e.g., input `fal` (len 3): f,a,l... wait `fal`: l matches 'fa'... "false": f,a,l vs f,a,l ✓ then 4th: rsi==r13 → error at 3 = len ✓ (`fal` is prefix of `false` ✓ N=3=len ✓). Input `falsx`: 4th byte 'x' vs 's' → error at 3 ✓ (`falsx` not extendable ✓).
+
+Now write the final source. Also add a footer comment? "no prose" — comments in the file are fine (part of source).
+
+Also — check that I don't use any forbidden directive: only .text, .section .rodata, .bss, .asciz/.ascii, .zero, .byte, .globl, labels. ✓ macros none, .if none ✓.
+
+Actually one more: use `.asciz` for err_prefix? Not needed (fixed length 9 write) ✓.
+
+Let me assemble the complete listing now, being careful with every branch target.
+
+Also careful in parse_array: after `jmp arr_value` from arr_next — arr_value label does `call parse_value` — initial entry also passes through the `]` check first... wait my sketch:
+
+```
+parse_array:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae report_error
+    cmp byte ptr [rsi], 0x5D
+    je arr_done
+arr_value:
+    call parse_value
+    call skip_ws
+    ...
+```
+✓.
+
+parse_object:
+```
+parse_object:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae report_error
+    cmp byte ptr [rsi], 0x7D
+    je obj_done
+obj_member:
+    cmp byte ptr [rsi], 0x22
+    jne report_error
+    call parse_string
+    call skip_ws
+    cmp rsi, r13
+    jae report_error
+    cmp byte ptr [rsi], 0x3A
+    jne report_error
+    inc rsi
+    call skip_ws
+    call parse_value
+    call skip_ws
+    cmp rsi, r13
+    jae report_error
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2C
+    je obj_next
+    cmp al, 0x7D
+    je obj_end
+    jmp report_error
+obj_next:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae report_error
+    jmp obj_member
+obj_end:
+    inc rsi
+    ret
+obj_done:
+    inc rsi
+    ret
+```
+✓.
+
+parse_value full:
+```
+parse_value:
+    cmp rsi, r13
+    jae report_error
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x22
+    je parse_string
+    cmp al, 0x7B
+    je parse_object
+    cmp al, 0x5B
+    je parse_array
+    cmp al, 0x74
+    je parse_true
+    cmp al, 0x66
+    je parse_false
+    cmp al, 0x6E
+    je parse_null
+    jmp parse_number
+```
+✓.
+
+Final check of the `_start`+"print_ok" branch: `jae print_ok` where print_ok writes "ok\n", exit 0 ✓.
+
+Time to write the answer. Only the assembly source, no fences..section .rodata
+lit_true:
+    .ascii "true"
+lit_false:
+    .ascii "false"
+lit_null:
+    .ascii "null"
+err_prefix:
+    .ascii "error at "
+nl_byte:
+    .byte 10
+ok_msg:
+    .ascii "ok\n"
+
+.bss
+.align 8
+inbuf:
+    .zero 131072
+numbuf:
+    .zero 16
+numend:                       # decimal digits grow downwards from here
+
+.text
+.globl _start
+
+# r12 = base of input buffer, r13 = one past last input byte, rsi = cursor.
+# Callee-saved within this program: r12, r13, rbp. Everything else is scratch.
+# On any parse error the cursor rsi already points at the offending byte
+# (or equals r13 when the input ends mid-document), so the error offset is
+# always rsi - r12, computed on the spot in report_error.
+
+_start:
+    xor rbp, rbp              # rbp = bytes read so far
+    lea r12, [rip + inbuf]
+read_loop:
+    mov eax, 0                # SYS_read = 0
+    xor edi, edi              # fd 0 (standard input)
+    lea rsi, [rip + inbuf]
+    add rsi, rbp
+    mov rdx, 131072
+    sub rdx, rbp              # room left in the buffer
+    syscall
+    test rax, rax
+    jle read_done             # 0 = end of input
+    add rbp, rax
+    jmp read_loop
+read_done:
+    lea r13, [rip + inbuf]
+    add r13, rbp              # r13 = end pointer
+    lea rsi, [rip + inbuf]
+    call skip_ws
+    cmp rsi, r13
+    jae report_error          # empty / whitespace-only input: error at len
+    call parse_value
+    call skip_ws
+    cmp rsi, r13
+    jae print_ok              # whole input consumed by one value: ok
+    jmp report_error          # trailing junk after the top-level value
+
+# skip whitespace: 0x20, 0x09, 0x0A, 0x0D only; advances rsi
+skip_ws:
+    cmp rsi, r13
+    jae sw_ret
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x20
+    je sw_adv
+    cmp al, 0x09
+    je sw_adv
+    cmp al, 0x0A
+    je sw_adv
+    cmp al, 0x0D
+    je sw_adv
+sw_ret:
+    ret
+sw_adv:
+    inc rsi
+    jmp skip_ws
+
+# dispatch on the first byte of a value; errors jump straight to report_error
+parse_value:
+    cmp rsi, r13
+    jae report_error          # a value was expected but input ended
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x22              # '"'
+    je parse_string
+    cmp al, 0x7B              # '{'
+    je parse_object
+    cmp al, 0x5B              # '['
+    je parse_array
+    cmp al, 0x74              # 't'
+    je parse_true
+    cmp al, 0x66              # 'f'
+    je parse_false
+    cmp al, 0x6E              # 'n'
+    je parse_null
+    jmp parse_number
+
+# string, cursor on the opening quote
+parse_string:
+    inc rsi
+str_loop:
+    cmp rsi, r13
+    jae report_error          # unterminated string at end of input
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x22              # '"'
+    je str_end
+    cmp al, 0x5C              # '\'
+    je str_esc
+    cmp al, 0x20
+    jb report_error           # raw control byte 0x00-0x1F inside string
+    inc rsi
+    jmp str_loop
+str_end:
+    inc rsi
+    ret
+str_esc:
+    inc rsi                   # past backslash
+    cmp rsi, r13
+    jae report_error          # backslash at end of input
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x75              # 'u'
+    je str_uni
+    cmp al, 0x22              # '"'
+    je esc_ok
+    cmp al, 0x5C              # '\'
+    je esc_ok
+    cmp al, 0x2F              # '/'
+    je esc_ok
+    cmp al, 0x62              # 'b'
+    je esc_ok
+    cmp al, 0x66              # 'f'
+    je esc_ok
+    cmp al, 0x6E              # 'n'
+    je esc_ok
+    cmp al, 0x72              # 'r'
+    je esc_ok
+    cmp al, 0x74              # 't'
+    je esc_ok
+    jmp report_error
+esc_ok:
+    inc rsi
+    jmp str_loop
+str_uni:
+    inc rsi                   # now at the first of exactly 4 hex digits
+    mov r10d, 4
+hex_loop:
+    cmp rsi, r13
+    jae report_error
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    jbe hex_ok                # 0-9
+    movzx eax, byte ptr [rsi]
+    or al, 0x20               # lowercase a-f
+    sub al, 0x61
+    cmp al, 5
+    ja report_error
+hex_ok:
+    inc rsi
+    dec r10d
+    jnz hex_loop
+    jmp str_loop
+
+# number at cursor: '-'? int frac? exp?
+parse_number:
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2D              # '-'
+    jne num_int0
+    inc rsi
+    cmp rsi, r13
+    jae report_error          # '-' then end of input
+num_int0:
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x30              # '0' -> int is exactly "0"
+    je num_after_int
+    sub al, 0x30
+    cmp al, 9
+    ja report_error           # first int digit must be 1-9
+    inc rsi
+num_int_loop:
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja num_frac_check
+    inc rsi
+    jmp num_int_loop
+num_after_int:
+    inc rsi                   # consume the leading '0'
+num_frac_check:
+    cmp rsi, r13
+    jae num_done
+    cmp byte ptr [rsi], 0x2E  # '.'
+    jne num_exp_check
+    inc rsi
+    cmp rsi, r13
+    jae report_error          # '.' then end of input (e.g. "1.")
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja report_error           # at least one fraction digit required
+    inc rsi
+num_frac_loop:
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja num_exp_check
+    inc rsi
+    jmp num_frac_loop
+num_exp_check:
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    or al, 0x20
+    cmp al, 0x65              # 'e' or 'E'
+    jne num_done
+    inc rsi
+    cmp rsi, r13
+    jae report_error          # exponent letter then end of input
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2B              # '+'
+    je num_exp_sign
+    cmp al, 0x2D              # '-'
+    jne num_exp_digit
+    inc rsi
+    cmp rsi, r13
+    jae report_error          # sign then end of input
+num_exp_digit:
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja report_error           # at least one exponent digit required
+    inc rsi
+num_exp_loop:
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja num_done
+    inc rsi
+    jmp num_exp_loop
+num_done:
+    ret
+
+# literals: match the keyword byte by byte; first mismatch is the error
+parse_true:
+    lea rcx, [rip + lit_true]
+    mov r10d, 4
+    jmp parse_lit
+parse_false:
+    lea rcx, [rip + lit_false]
+    mov r10d, 5
+    jmp parse_lit
+parse_null:
+    lea rcx, [rip + lit_null]
+    mov r10d, 4
+parse_lit:
+    cmp rsi, r13
+    jae report_error          # keyword cut short by end of input
+    movzx eax, byte ptr [rsi]
+    movzx edx, byte ptr [rcx]
+    cmp al, dl
+    jne report_error
+    inc rsi
+    inc rcx
+    dec r10d
+    jnz parse_lit
+    ret
+
+# object at cursor
+parse_object:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae report_error          # '{' then end of input
+    cmp byte ptr [rsi], 0x7D  # '}'
+    je obj_done
+obj_member:
+    cmp byte ptr [rsi], 0x22  # key must start with '"'
+    jne report_error
+    call parse_string
+    call skip_ws
+    cmp rsi, r13
+    jae report_error
+    cmp byte ptr [rsi], 0x3A  # ':'
+    jne report_error
+    inc rsi
+    call skip_ws
+    call parse_value
+    call skip_ws
+    cmp rsi, r13
+    jae report_error
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2C              # ','
+    je obj_next
+    cmp al, 0x7D              # '}'
+    je obj_end
+    jmp report_error
+obj_next:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae report_error          # ',' then end of input
+    jmp obj_member
+obj_end:
+    inc rsi
+    ret
+obj_done:
+    inc rsi
+    ret
+
+# array at cursor
+parse_array:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae report_error          # '[' then end of input
+    cmp byte ptr [rsi], 0x5D  # ']'
+    je arr_close
+arr_value:
+    call parse_value
+    call skip_ws
+    cmp rsi, r13
+    jae report_error
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2C              # ','
+    je arr_next
+    cmp al, 0x5D              # ']'
+    je arr_end
+    jmp report_error
+arr_next:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae report_error          # ',' then end of input
+    jmp arr_value
+arr_end:
+    inc rsi
+    ret
+arr_close:
+    inc rsi
+    ret
+
+print_ok:
+    mov eax, 1                # SYS_write = 1
+    mov edi, 1
+    lea rsi, [rip + ok_msg]
+    mov rdx, 3
+    syscall
+    mov eax, 60               # SYS_exit = 60, status 0
+    xor edi, edi
+    syscall
+
+report_error:
+    mov rax, rsi
+    sub rax, r12              # error offset in decimal, built backwards
+    lea rsi, [rip + numend]
+    mov rbx, 10
+dig_loop:
+    xor edx, edx
+    div rbx
+    add dl, 0x30
+    dec rsi
+    mov [rsi], dl
+    test rax, rax
+    jnz dig_loop
+    mov rbp, rsi              # save pointer to first digit
+    mov rdx, 9
+    lea rsi, [rip + err_prefix]
+    mov edi, 1
+    mov eax, 1                # write "error at "
+    syscall
+    mov rsi, rbp
+    lea rdx, [rip + numend]
+    sub rdx, rsi              # number of digit bytes
+    mov edi, 1
+    mov eax, 1                # write the digits
+    syscall
+    mov edx, 1
+    lea rsi, [rip + nl_byte]
+    mov edi, 1
+    mov eax, 1                # write the newline
+    syscall
+    mov eax, 60               # SYS_exit = 60, status 1
+    mov edi, 1
+    syscall

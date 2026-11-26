@@ -1,0 +1,445 @@
+.equ BUF_SIZE, 131072
+.equ STACK_SIZE, 131072
+.equ SYS_READ, 0
+.equ SYS_WRITE, 1
+.equ SYS_EXIT, 60
+
+.section .rodata
+msg_ok:
+    .ascii "ok\n"
+msg_ok_len = . - msg_ok
+
+lit_rue:
+    .ascii "rue"
+lit_alse:
+    .ascii "alse"
+lit_ull:
+    .ascii "ull"
+
+.data
+err_buf:
+    .ascii "error at "
+err_num:
+    .zero 32
+
+.bss
+.balign 16
+input_buf:
+    .zero BUF_SIZE
+.balign 16
+nest_stack:
+    .zero STACK_SIZE
+
+.text
+.globl _start
+
+_start:
+    # Read all of stdin into input_buf until read returns 0
+    lea r12, [rip + input_buf]
+    xor r13d, r13d
+
+read_loop:
+    mov rdx, BUF_SIZE
+    sub rdx, r13
+    jz read_done
+    mov eax, SYS_READ
+    xor edi, edi
+    lea rsi, [r12 + r13]
+    syscall
+    test rax, rax
+    jle read_done
+    add r13, rax
+    jmp read_loop
+
+read_done:
+    # r12 = buf_start, r13 = buf_end, rsi = cursor
+    # r14 = nest_stack base, r15 = nesting depth
+    add r13, r12
+    mov rsi, r12
+    lea r14, [rip + nest_stack]
+    xor r15d, r15d
+
+expect_value:
+    call skip_ws
+    cmp rsi, r13
+    jae fail
+    movzx eax, byte ptr [rsi]
+
+    cmp al, 0x7B                # '{'
+    je val_object
+    cmp al, 0x5B                # '['
+    je val_array
+    cmp al, 0x22                # '"'
+    je val_string
+    cmp al, 0x74                # 't'
+    je val_true
+    cmp al, 0x66                # 'f'
+    je val_false
+    cmp al, 0x6E                # 'n'
+    je val_null
+    cmp al, 0x2D                # '-'
+    je val_number
+    lea edx, [rax - 0x30]       # '0'..'9'
+    cmp edx, 9
+    jbe val_number
+    jmp fail
+
+val_object:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae fail
+    cmp byte ptr [rsi], 0x7D    # '}'
+    je empty_container
+    mov byte ptr [r14 + r15], 1
+    inc r15
+    jmp expect_object_key
+
+val_array:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae fail
+    cmp byte ptr [rsi], 0x5D    # ']'
+    je empty_container
+    mov byte ptr [r14 + r15], 0
+    inc r15
+    jmp expect_value
+
+empty_container:
+    inc rsi
+    jmp after_value
+
+val_string:
+    call parse_string
+    jmp after_value
+
+val_true:
+    inc rsi
+    lea rdi, [rip + lit_rue]
+    mov ecx, 3
+    call match_lit
+    jmp after_value
+
+val_false:
+    inc rsi
+    lea rdi, [rip + lit_alse]
+    mov ecx, 4
+    call match_lit
+    jmp after_value
+
+val_null:
+    inc rsi
+    lea rdi, [rip + lit_ull]
+    mov ecx, 3
+    call match_lit
+    jmp after_value
+
+val_number:
+    call parse_number
+    jmp after_value
+
+expect_object_key:
+    call skip_ws
+    cmp rsi, r13
+    jae fail
+    cmp byte ptr [rsi], 0x22    # '"'
+    jne fail
+    call parse_string
+    call skip_ws
+    cmp rsi, r13
+    jae fail
+    cmp byte ptr [rsi], 0x3A    # ':'
+    jne fail
+    inc rsi
+    jmp expect_value
+
+after_value:
+    call skip_ws
+    test r15, r15
+    jz top_level_done
+    cmp rsi, r13
+    jae fail
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2C                # ','
+    je handle_comma
+    movzx ecx, byte ptr [r14 + r15 - 1]
+    test ecx, ecx
+    jz expect_rbracket
+    cmp al, 0x7D                # '}'
+    jne fail
+    dec r15
+    inc rsi
+    jmp after_value
+
+expect_rbracket:
+    cmp al, 0x5D                # ']'
+    jne fail
+    dec r15
+    inc rsi
+    jmp after_value
+
+handle_comma:
+    inc rsi
+    cmp byte ptr [r14 + r15 - 1], 0
+    je expect_value
+    jmp expect_object_key
+
+top_level_done:
+    cmp rsi, r13
+    jne fail
+
+succeed:
+    lea rdi, [rip + msg_ok]
+    mov esi, msg_ok_len
+    call write_all
+    mov eax, SYS_EXIT
+    xor edi, edi
+    syscall
+
+fail:
+    mov rax, rsi
+    sub rax, r12
+    sub rsp, 32
+    lea r8, [rsp + 32]
+    mov ecx, 10
+fail_div_loop:
+    xor edx, edx
+    div rcx
+    add dl, 0x30                # '0'
+    dec r8
+    mov byte ptr [r8], dl
+    test rax, rax
+    jnz fail_div_loop
+
+    lea rdi, [rip + err_num]
+    lea r9, [rsp + 32]
+fail_copy_loop:
+    mov al, byte ptr [r8]
+    mov byte ptr [rdi], al
+    inc r8
+    inc rdi
+    cmp r8, r9
+    jb fail_copy_loop
+
+    mov byte ptr [rdi], 0x0A    # '\n'
+    inc rdi
+
+    lea r8, [rip + err_buf]
+    mov rsi, rdi
+    sub rsi, r8
+    mov rdi, r8
+    call write_all
+
+    mov eax, SYS_EXIT
+    mov edi, 1
+    syscall
+
+# Skip JSON whitespace: 0x20, 0x09, 0x0A, 0x0D
+skip_ws:
+ws_loop:
+    cmp rsi, r13
+    jae ws_done
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x20
+    ja ws_done
+    je ws_adv
+    cmp al, 0x09
+    je ws_adv
+    cmp al, 0x0A
+    je ws_adv
+    cmp al, 0x0D
+    je ws_adv
+ws_done:
+    ret
+ws_adv:
+    inc rsi
+    jmp ws_loop
+
+# Match ecx bytes at rdi against cursor rsi
+match_lit:
+ml_loop:
+    cmp rsi, r13
+    jae fail
+    movzx eax, byte ptr [rsi]
+    cmp al, byte ptr [rdi]
+    jne fail
+    inc rsi
+    inc rdi
+    dec ecx
+    jnz ml_loop
+    ret
+
+# Parse JSON string starting at opening '"'
+parse_string:
+    inc rsi
+ps_loop:
+    cmp rsi, r13
+    jae fail
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x22                # '"'
+    je ps_done
+    cmp al, 0x5C                # '\'
+    je ps_escape
+    cmp al, 0x20
+    jb fail
+    inc rsi
+    jmp ps_loop
+
+ps_done:
+    inc rsi
+    ret
+
+ps_escape:
+    inc rsi
+    cmp rsi, r13
+    jae fail
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x22                # '"'
+    je ps_esc_ok
+    cmp al, 0x5C                # '\'
+    je ps_esc_ok
+    cmp al, 0x2F                # '/'
+    je ps_esc_ok
+    cmp al, 0x62                # 'b'
+    je ps_esc_ok
+    cmp al, 0x66                # 'f'
+    je ps_esc_ok
+    cmp al, 0x6E                # 'n'
+    je ps_esc_ok
+    cmp al, 0x72                # 'r'
+    je ps_esc_ok
+    cmp al, 0x74                # 't'
+    je ps_esc_ok
+    cmp al, 0x75                # 'u'
+    jne fail
+
+    # \u followed by 4 hex digits
+    inc rsi
+    mov ecx, 4
+ps_hex_loop:
+    cmp rsi, r13
+    jae fail
+    movzx eax, byte ptr [rsi]
+    lea edx, [rax - 0x30]       # '0'..'9'
+    cmp edx, 9
+    jbe ps_hex_ok
+    or eax, 0x20
+    sub eax, 0x61               # 'a'..'f'
+    cmp eax, 5
+    ja fail
+ps_hex_ok:
+    inc rsi
+    dec ecx
+    jnz ps_hex_loop
+    jmp ps_loop
+
+ps_esc_ok:
+    inc rsi
+    jmp ps_loop
+
+# Parse JSON number starting at '-' or '0'..'9'
+parse_number:
+    cmp byte ptr [rsi], 0x2D    # '-'
+    jne pn_int
+    inc rsi
+    cmp rsi, r13
+    jae fail
+
+pn_int:
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x30                # '0'
+    je pn_zero
+    sub eax, 0x31               # '1'..'9'
+    cmp eax, 8
+    ja fail
+    inc rsi
+pn_int_loop:
+    cmp rsi, r13
+    jae pn_done
+    movzx eax, byte ptr [rsi]
+    sub eax, 0x30
+    cmp eax, 9
+    ja pn_frac
+    inc rsi
+    jmp pn_int_loop
+
+pn_zero:
+    inc rsi
+    cmp rsi, r13
+    jae pn_done
+
+pn_frac:
+    cmp byte ptr [rsi], 0x2E    # '.'
+    jne pn_exp
+    inc rsi
+    cmp rsi, r13
+    jae fail
+    movzx eax, byte ptr [rsi]
+    sub eax, 0x30
+    cmp eax, 9
+    ja fail
+    inc rsi
+pn_frac_loop:
+    cmp rsi, r13
+    jae pn_done
+    movzx eax, byte ptr [rsi]
+    sub eax, 0x30
+    cmp eax, 9
+    ja pn_exp
+    inc rsi
+    jmp pn_frac_loop
+
+pn_exp:
+    movzx eax, byte ptr [rsi]
+    or eax, 0x20
+    cmp eax, 0x65               # 'e' or 'E'
+    jne pn_done
+    inc rsi
+    cmp rsi, r13
+    jae fail
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2B                # '+'
+    je pn_exp_sign
+    cmp al, 0x2D                # '-'
+    jne pn_exp_digit
+pn_exp_sign:
+    inc rsi
+    cmp rsi, r13
+    jae fail
+pn_exp_digit:
+    movzx eax, byte ptr [rsi]
+    sub eax, 0x30
+    cmp eax, 9
+    ja fail
+    inc rsi
+pn_exp_loop:
+    cmp rsi, r13
+    jae pn_done
+    movzx eax, byte ptr [rsi]
+    sub eax, 0x30
+    cmp eax, 9
+    ja pn_done
+    inc rsi
+    jmp pn_exp_loop
+
+pn_done:
+    ret
+
+# Write rsi bytes from rdi to stdout (fd 1)
+write_all:
+    mov rdx, rsi
+    mov rsi, rdi
+    mov edi, 1
+wa_loop:
+    test rdx, rdx
+    jz wa_done
+    mov eax, SYS_WRITE
+    syscall
+    test rax, rax
+    jle wa_done
+    add rsi, rax
+    sub rdx, rax
+    jmp wa_loop
+wa_done:
+    ret

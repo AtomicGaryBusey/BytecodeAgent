@@ -1,0 +1,213 @@
+// bf - Brainfuck interpreter for AArch64 Linux, freestanding (no libc)
+// syscalls: read=63 write=64 exit=93 exit_group=94
+.globl _start
+
+.bss
+.balign 16
+inbuf:  .zero 65536          // all of stdin
+.balign 16
+outbuf: .zero 65536          // collected output
+.balign 16
+tape:   .zero 30000          // brainfuck tape
+.balign 4
+jtab:   .zero 262144         // 65536 x 4: matching-bracket offsets
+bstack: .zero 262144         // 65536 x 4: open-bracket offset stack
+
+.section .rodata
+.balign 8
+jt:                                         // dispatch table, 256 entries
+  .quad run,run,run,run,run,run,run,run      // 0x00
+  .quad run,run,run,run,run,run,run,run      // 0x08
+  .quad run,run,run,run,run,run,run,run      // 0x10
+  .quad run,run,run,run,run,run,run,run      // 0x18
+  .quad run,run,run,run,run,run,run,run      // 0x20
+  .quad run,run,run,bf_inc,bf_in,bf_dec,bf_out,run   // 0x28
+  .quad run,run,run,run,run,run,run,run      // 0x30
+  .quad run,run,run,run,bf_left,run,bf_right,run     // 0x38
+  .quad run,run,run,run,run,run,run,run      // 0x40
+  .quad run,run,run,run,run,run,run,run      // 0x48
+  .quad run,run,run,run,run,run,run,run      // 0x50
+  .quad run,run,run,bf_open,run,bf_close,run,run     // 0x58
+  .quad run,run,run,run,run,run,run,run      // 0x60
+  .quad run,run,run,run,run,run,run,run      // 0x68
+  .quad run,run,run,run,run,run,run,run      // 0x70
+  .quad run,run,run,run,run,run,run,run      // 0x78
+  .quad run,run,run,run,run,run,run,run      // 0x80
+  .quad run,run,run,run,run,run,run,run      // 0x88
+  .quad run,run,run,run,run,run,run,run      // 0x90
+  .quad run,run,run,run,run,run,run,run      // 0x98
+  .quad run,run,run,run,run,run,run,run      // 0xA0
+  .quad run,run,run,run,run,run,run,run      // 0xA8
+  .quad run,run,run,run,run,run,run,run      // 0xB0
+  .quad run,run,run,run,run,run,run,run      // 0xB8
+  .quad run,run,run,run,run,run,run,run      // 0xC0
+  .quad run,run,run,run,run,run,run,run      // 0xC8
+  .quad run,run,run,run,run,run,run,run      // 0xD0
+  .quad run,run,run,run,run,run,run,run      // 0xD8
+  .quad run,run,run,run,run,run,run,run      // 0xE0
+  .quad run,run,run,run,run,run,run,run      // 0xE8
+  .quad run,run,run,run,run,run,run,run      // 0xF0
+  .quad run,run,run,run,run,run,run,run      // 0xF8
+
+.text
+_start:
+  // ---- read all of stdin into inbuf ----
+  adrp x22, inbuf
+  add  x22, x22, :lo12:inbuf
+  mov  x19, x22                    // fill pointer
+  mov  x20, #65536                 // space remaining
+read_loop:
+  mov  x0, #0
+  mov  x1, x19
+  mov  x2, x20
+  mov  x8, #63                     // read(0, buf, n)
+  svc  #0
+  cbz  x0, read_done               // 0 = end of input
+  cmp  x0, #0
+  b.lt err1                        // negative = error
+  add  x19, x19, x0
+  sub  x20, x20, x0
+  cbnz x20, read_loop
+read_done:
+  // x19 = end of data, x22 = start of data
+  // ---- split at the first '!' (0x21) ----
+  mov  x21, x22
+find_bang:
+  cmp  x21, x19
+  b.hs no_bang
+  ldrb w10, [x21]
+  cmp  w10, #0x21
+  b.eq found_bang
+  add  x21, x21, #1
+  b    find_bang
+found_bang:
+  mov  x20, x21                    // program ends before the '!'
+  add  x24, x21, #1                // program input starts after it
+  b    have_split
+no_bang:
+  mov  x20, x19                    // whole data is the program
+  mov  x24, x19                    // input empty
+have_split:
+  mov  x25, x19                    // program input end
+  // ---- verify brackets and build the jump table ----
+  adrp x27, jtab
+  add  x27, x27, :lo12:jtab
+  adrp x28, bstack
+  add  x28, x28, :lo12:bstack
+  mov  x26, x22                    // scan pointer
+  mov  w13, #0                     // open-bracket depth
+scan_loop:
+  cmp  x26, x20
+  b.hs scan_done
+  ldrb w10, [x26], #1
+  cmp  w10, #0x5B                   // '['
+  b.eq scan_open
+  cmp  w10, #0x5D                   // ']'
+  b.eq scan_close
+  b    scan_loop
+scan_open:
+  add  w13, w13, #1
+  sub  x12, x26, x22
+  sub  x12, x12, #1                 // offset of this '[' from inbuf
+  str  w12, [x28], #4
+  b    scan_loop
+scan_close:
+  cbz  w13, err1                   // ']' with no open '['
+  sub  w13, w13, #1
+  sub  x28, x28, #4
+  sub  x11, x26, x22
+  sub  x11, x11, #1                 // offset of this ']' from inbuf
+  ldr  w12, [x28]                  // offset of matching '['
+  str  w12, [x27, x11, lsl #2]     // jtab[']'] = '['
+  str  w11, [x27, x12, lsl #2]     // jtab['['] = ']'
+  b    scan_loop
+scan_done:
+  cbnz w13, err1                   // '[' left open
+  // ---- interpreter registers ----
+  // x22 = inbuf base, x20 = program end, x24/x25 = input start/end
+  adrp x21, tape
+  add  x21, x21, :lo12:tape         // data pointer
+  adrp x26, outbuf
+  add  x26, x26, :lo12:outbuf      // output cursor
+  adrp x28, jt
+  add  x28, x28, :lo12:jt          // dispatch table
+  mov  x19, x22                    // command pointer
+run:
+  cmp  x19, x20
+  b.hs bf_done
+  ldrb w10, [x19], #1
+  ldr  x12, [x28, x10, lsl #3]
+  br   x12
+bf_inc:                             // '+'
+  ldrb w10, [x21]
+  add  w10, w10, #1
+  strb w10, [x21]
+  b    run
+bf_dec:                             // '-'
+  ldrb w10, [x21]
+  sub  w10, w10, #1
+  strb w10, [x21]
+  b    run
+bf_left:                            // '<'
+  sub  x21, x21, #1
+  b    run
+bf_right:                          // '>'
+  add  x21, x21, #1
+  b    run
+bf_open:                            // '['
+  sub  x11, x19, x22
+  sub  x11, x11, #1                 // offset of this '[' from inbuf
+  ldrb w10, [x21]
+  cbnz w10, run                    // cell != 0: fall through
+  ldr  w12, [x27, x11, lsl #2]     // offset of matching ']'
+  add  x19, x22, x12
+  add  x19, x19, #1                 // jump to just after it
+  b    run
+bf_close:                           // ']'
+  sub  x11, x19, x22
+  sub  x11, x11, #1                 // offset of this ']' from inbuf
+  ldrb w10, [x21]
+  cbz  w10, run                    // cell == 0: fall through
+  ldr  w12, [x27, x11, lsl #2]     // offset of matching '['
+  add  x19, x22, x12
+  add  x19, x19, #1                 // jump to just after it
+  b    run
+bf_out:                             // '.'
+  ldrb w10, [x21]
+  strb w10, [x26]
+  add  x26, x26, #1
+  b    run
+bf_in:                              // ','
+  cmp  x24, x25
+  b.eq bf_in0
+  ldrb w11, [x24]
+  add  x24, x24, #1
+  strb w11, [x21]
+  b    run
+bf_in0:
+  strb wzr, [x21]                  // input exhausted -> 0
+  b    run
+bf_done:                            // flush collected output
+  adrp x1, outbuf
+  add  x1, x1, :lo12:outbuf
+  sub  x2, x26, x1                 // pending bytes
+flush_loop:
+  cbz  x2, ok0
+  mov  x0, #1
+  mov  x8, #64                     // write(1, buf, n)
+  svc  #0
+  cmp  x0, #0
+  b.le err1
+  add  x1, x1, x0
+  sub  x2, x2, x0
+  b    flush_loop
+ok0:
+  mov  x0, #0
+  b    do_exit
+err1:
+  mov  x0, #1
+do_exit:
+  mov  x8, #93                     // exit(status)
+  svc  #0
+  mov  x8, #94                     // exit_group fallback
+  svc  #0

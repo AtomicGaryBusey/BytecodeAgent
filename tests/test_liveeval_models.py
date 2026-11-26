@@ -113,3 +113,23 @@ def test_render_lists_unbenchmarked_but_not_hidden_or_router():
 def test_unknown_vendor_is_refused():
     with pytest.raises(ValueError, match="unknown vendor"):
         M.main(["openai"])
+
+
+def test_collect_agy_copies_the_token_file_into_its_private_home(tmp_path, monkeypatch):
+    """A private HOME without agy's token file reads as signed out (seen 2026-11-21); with a copy it lists."""
+    import os
+    from bca.liveeval.vendor_agy import AGY_TOKEN_FILE, AgySubject
+    bindir = tmp_path / "bin"; bindir.mkdir()
+    fake = bindir / "agy"
+    fake.write_text("#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.5.7; exit 0; }\n"
+                    f"if [ -f \"$HOME/{AGY_TOKEN_FILE}\" ]; then printf 'Fetching available models...\\n"
+                    "gemini-4-neon-high\\tGemini 4 Neon (High)\\n'; else echo 'Please sign in'; fi\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(M, "_version", lambda cls: "1.5.7")
+    home = tmp_path / "home"
+    assert M.collect_agy(home).signed_in == "no"  # no token file: signed out, as before
+    tok = home / AGY_TOKEN_FILE; tok.parent.mkdir(parents=True); tok.write_text('{"token": {}}'); tok.chmod(0o600)
+    r = M.collect_agy(home)
+    assert r.signed_in == "yes" and [m.id for m in r.models] == ["gemini-4-neon-high"]
+    assert tok.read_text() == '{"token": {}}'  # the user's file is only read

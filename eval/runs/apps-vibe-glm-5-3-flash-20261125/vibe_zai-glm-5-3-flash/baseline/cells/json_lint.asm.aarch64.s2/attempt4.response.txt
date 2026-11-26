@@ -1,0 +1,446 @@
+// json_lint — AArch64 bare-metal JSON validator, no libc, no runtime
+    .globl _start
+
+    .equ SYS_READ, 63
+    .equ SYS_WRITE, 64
+    .equ SYS_EXIT, 93
+    .equ INBUF, 65536
+
+// register roles:
+//   x19 = input buffer base, x20 = input length, x21 = current position
+//   x22 = nesting stack top pointer, x23 = nesting stack base
+//   x27 = error offset (error paths only)
+
+    .text
+
+// ---------------------------------------------------------------- entry
+_start:
+    adrp    x19, buf
+    add     x19, x19, :lo12:buf
+    mov     x20, #0                     // len = 0
+// read all of stdin
+1:  mov     x2, #INBUF
+    sub     x2, x2, x20                 // count = INBUF - len
+    mov     x0, #0                      // fd 0
+    add     x1, x19, x20                // buf + len
+    mov     x8, #SYS_READ
+    svc     #0
+    add     x20, x20, x0                // len += ret
+    cbz     x0, 2f                      // 0 = end of input
+    mov     x9, #INBUF
+    cmp     x20, x9
+    b.lt    1b                          // buffer not full: read again
+2:
+    adrp    x23, stk
+    add     x23, x23, :lo12:stk
+    mov     x22, x23                    // empty nesting stack
+    mov     x21, #0                     // pos = 0
+    b       state_value
+
+// ---------------------------------------------------------------- skip ws
+// in: x19,x20,x21. clobbers w9. out: x21 = first non-ws position.
+skip_ws:
+1:  cmp     x21, x20
+    b.hs    2f
+    ldrb    w9, [x19, x21]
+    cmp     w9, #32                     // space
+    b.eq    3f
+    cmp     w9, #9                      // tab
+    b.eq    3f
+    cmp     w9, #10                     // newline
+    b.eq    3f
+    cmp     w9, #13                     // carriage return
+    b.eq    3f
+    b       2f
+3:  add     x21, x21, #1
+    b       1b
+2:  ret
+
+// ---------------------------------------------------------------- parse value
+state_value:
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    err_at_pos                  // empty / whitespace-only input
+    ldrb    w9, [x19, x21]
+    cmp     w9, #34                     // '"'
+    b.eq    v_string
+    cmp     w9, #123                    // '{'
+    b.eq    v_obj
+    cmp     w9, #91                     // '['
+    b.eq    v_arr
+    cmp     w9, #45                     // '-'
+    b.eq    v_num
+    sub     w10, w9, #48
+    cmp     w10, #9                     // '0'..'9'
+    b.ls    v_num
+    cmp     w9, #116                    // 't'
+    b.eq    v_true
+    cmp     w9, #102                    // 'f'
+    b.eq    v_false
+    cmp     w9, #110                    // 'n'
+    b.eq    v_null
+    b       err_at_pos
+
+v_string:
+    add     x21, x21, #1
+    bl      parse_string
+    b       after_value
+
+v_num:
+    bl      parse_num
+    b       after_value
+
+v_true:
+    adrp    x11, lit_true
+    add     x11, x11, :lo12:lit_true
+    mov     x10, x21
+    mov     w12, #4
+    b       lit_check
+v_false:
+    adrp    x11, lit_false
+    add     x11, x11, :lo12:lit_false
+    mov     x10, x21
+    mov     w12, #5
+    b       lit_check
+v_null:
+    adrp    x11, lit_null
+    add     x11, x11, :lo12:lit_null
+    mov     x10, x21
+    mov     w12, #4
+    b       lit_check
+
+v_obj:                                      // '{' consumed
+    add     x21, x21, #1
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    err_at_pos
+    ldrb    w9, [x19, x21]
+    cmp     w9, #125                    // '}'
+    b.eq    obj_empty
+    mov     w13, #111                   // 'o'
+    strb    w13, [x22], #1              // push object frame
+    b       expect_key
+obj_empty:
+    add     x21, x21, #1
+    b       after_value
+
+v_arr:                                      // '[' consumed
+    add     x21, x21, #1
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    err_at_pos
+    ldrb    w9, [x19, x21]
+    cmp     w9, #93                     // ']'
+    b.eq    arr_empty
+    mov     w13, #97                    // 'a'
+    strb    w13, [x22], #1              // push array frame
+    b       state_value
+arr_empty:
+    add     x21, x21, #1
+    b       after_value
+
+// ---------------------------------------------------------------- member key
+// entered after '{' (ws skipped) or after ',' in an object
+expect_key:
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    err_at_pos
+    ldrb    w9, [x19, x21]
+    cmp     w9, #34                     // '"'
+    b.ne    err_at_pos
+    add     x21, x21, #1
+    bl      parse_string
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    err_at_pos
+    ldrb    w9, [x19, x21]
+    cmp     w9, #58                     // ':'
+    b.ne    err_at_pos
+    add     x21, x21, #1
+    b       state_value
+
+// ---------------------------------------------------------------- after value
+// skip trailing ws, then look for ',', closer, or end of input
+after_value:
+    bl      skip_ws
+after_loop:
+    cmp     x22, x23
+    b.eq    after_top_empty
+    ldrb    w13, [x22, #-1]             // top frame: 'a' or 'o'
+    cmp     x21, x20
+    b.hs    err_at_pos                  // incomplete document
+    ldrb    w9, [x19, x21]
+    cmp     w9, #44                     // ','
+    b.eq    after_comma
+    cmp     w9, #93                     // ']'
+    b.eq    after_arr_close
+    cmp     w9, #125                    // '}'
+    b.eq    after_obj_close
+    b       err_at_pos
+after_comma:
+    add     x21, x21, #1
+    cmp     w13, #97                    // array: expect value
+    b.eq    state_value
+    b       expect_key                  // object: expect "key":
+after_arr_close:
+    cmp     w13, #97
+    b.ne    err_at_pos
+    sub     x22, x22, #1                // pop
+    add     x21, x21, #1
+    b       after_value                 // re-skip ws before next token
+after_obj_close:
+    cmp     w13, #111
+    b.ne    err_at_pos
+    sub     x22, x22, #1                // pop
+    add     x21, x21, #1
+    b       after_value                 // re-skip ws before next token
+after_top_empty:                            // value done at top level
+    cmp     x21, x20
+    b.eq    ok_out
+    b       err_at_pos
+
+// ---------------------------------------------------------------- literals
+// x10 = index to check from, x11 = rodata, w12 = count
+lit_check:
+    cbz     w12, lit_done
+    cmp     x10, x20
+    b.hs    lit_err
+    ldrb    w13, [x19, x10]
+    ldrb    w14, [x11]
+    cmp     w13, w14
+    b.ne    lit_err
+    add     x10, x10, #1
+    add     x11, x11, #1
+    sub     w12, w12, #1
+    b       lit_check
+lit_done:
+    mov     x21, x10
+    b       after_value
+lit_err:
+    mov     x27, x10
+    b       error_out
+
+// ---------------------------------------------------------------- string
+// entered with x21 = first char after opening quote; returns on closing quote
+parse_string:
+str_loop:
+    cmp     x21, x20
+    b.hs    err_at_pos
+    ldrb    w9, [x19, x21]
+    cmp     w9, #34                     // '"' = end
+    b.eq    str_end
+    cmp     w9, #32                     // control byte 0x00-0x1F
+    b.lo    err_at_pos
+    cmp     w9, #92                     // backslash
+    b.eq    str_esc
+    add     x21, x21, #1
+    b       str_loop
+str_esc:
+    add     x21, x21, #1
+    cmp     x21, x20
+    b.hs    err_at_pos
+    ldrb    w9, [x19, x21]
+    cmp     w9, #34                     // '\"'
+    b.eq    str_esc_ok
+    cmp     w9, #92                     // '\\'
+    b.eq    str_esc_ok
+    cmp     w9, #47                     // '/'
+    b.eq    str_esc_ok
+    cmp     w9, #98                     // 'b'
+    b.eq    str_esc_ok
+    cmp     w9, #102                    // 'f'
+    b.eq    str_esc_ok
+    cmp     w9, #110                    // 'n'
+    b.eq    str_esc_ok
+    cmp     w9, #114                    // 'r'
+    b.eq    str_esc_ok
+    cmp     w9, #116                    // 't'
+    b.eq    str_esc_ok
+    cmp     w9, #117                    // 'u'
+    b.eq    str_u
+    b       err_at_pos
+str_esc_ok:
+    add     x21, x21, #1
+    b       str_loop
+str_u:
+    add     x21, x21, #1                // now at first hex digit
+    mov     w12, #4
+u_loop:
+    cmp     x21, x20
+    b.hs    err_at_pos
+    ldrb    w9, [x19, x21]
+    sub     w10, w9, #48                // 0-9
+    cmp     w10, #9
+    b.ls    u_ok
+    sub     w10, w9, #97                // a-f
+    cmp     w10, #5
+    b.ls    u_ok
+    sub     w10, w9, #65                // A-F
+    cmp     w10, #5
+    b.hi    err_at_pos
+u_ok:
+    add     x21, x21, #1
+    subs    w12, w12, #1
+    b.ne    u_loop
+    b       str_loop
+str_end:
+    add     x21, x21, #1                // past closing quote
+    ret
+
+// ---------------------------------------------------------------- number
+// entered with x21 at '-' or a digit; x10 is a scratch index
+parse_num:
+    mov     x10, x21
+    ldrb    w9, [x19, x10]
+    cmp     w9, #45                     // '-'
+    b.ne    num_first
+    add     x10, x10, #1
+    cmp     x10, x20
+    b.hs    num_err
+    ldrb    w9, [x19, x10]
+num_first:
+    sub     w11, w9, #48
+    cmp     w11, #9
+    b.hi    num_err                     // '-' not followed by digit
+    add     x10, x10, #1                // consume first digit
+    cbz     w11, num_int                // leading '0': no more int digits
+int_digits:
+    cmp     x10, x20
+    b.hs    num_frac
+    ldrb    w9, [x19, x10]
+    sub     w11, w9, #48
+    cmp     w11, #9
+    b.hi    num_frac
+    add     x10, x10, #1
+    b       int_digits
+num_int:
+    b       num_frac
+num_frac:
+    cmp     x10, x20
+    b.hs    num_exp
+    ldrb    w9, [x19, x10]
+    cmp     w9, #46                     // '.'
+    b.ne    num_exp
+    add     x10, x10, #1
+    cmp     x10, x20
+    b.hs    num_err                     // "1." at end
+    ldrb    w9, [x19, x10]
+    sub     w11, w9, #48
+    cmp     w11, #9
+    b.hi    num_err                     // '.' not followed by digit
+frac_digits:
+    add     x10, x10, #1
+    cmp     x10, x20
+    b.hs    num_exp
+    ldrb    w9, [x19, x10]
+    sub     w11, w9, #48
+    cmp     w11, #9
+    b.ls    frac_digits
+num_exp:
+    cmp     x10, x20
+    b.hs    num_done
+    ldrb    w9, [x19, x10]
+    cmp     w9, #101                    // 'e'
+    b.eq    exp_sign
+    cmp     w9, #69                     // 'E'
+    b.eq    exp_sign
+    b       num_done
+exp_sign:
+    add     x10, x10, #1
+    cmp     x10, x20
+    b.hs    num_err
+    ldrb    w9, [x19, x10]
+    cmp     w9, #43                     // '+'
+    b.eq    exp_plus
+    cmp     w9, #45                     // '-'
+    b.eq    exp_plus
+    b       exp_first
+exp_plus:
+    add     x10, x10, #1
+    cmp     x10, x20
+    b.hs    num_err
+    ldrb    w9, [x19, x10]
+exp_first:
+    sub     w11, w9, #48
+    cmp     w11, #9
+    b.hi    num_err
+exp_digits:
+    add     x10, x10, #1
+    cmp     x10, x20
+    b.hs    num_done
+    ldrb    w9, [x19, x10]
+    sub     w11, w9, #48
+    cmp     w11, #9
+    b.ls    exp_digits
+num_done:
+    mov     x21, x10
+    b       after_value
+num_err:
+    mov     x27, x10
+    b       error_out
+
+// ---------------------------------------------------------------- errors
+err_at_pos:
+    mov     x27, x21
+    b       error_out
+
+ok_out:
+    mov     x0, #1
+    adrp    x1, msg_ok
+    add     x1, x1, :lo12:msg_ok
+    mov     x2, #3
+    mov     x8, #SYS_WRITE
+    svc     #0
+    mov     x0, #0
+    mov     x8, #SYS_EXIT
+    svc     #0
+
+error_out:
+    mov     x0, #1
+    adrp    x1, msg_err
+    add     x1, x1, :lo12:msg_err
+    mov     x2, #9                      // "error at "
+    mov     x8, #SYS_WRITE
+    svc     #0
+    // decimal conversion of x27 into the tail of outbuf, built backwards
+    adrp    x10, outbuf
+    add     x10, x10, :lo12:outbuf
+    add     x10, x10, #16               // one past the digit area
+    mov     x11, x10                    // remember the end
+1:  sub     x10, x10, #1                // reserve the next slot
+    mov     x9, #10
+    udiv    x12, x27, x9
+    msub    x13, x12, x9, x27           // remainder = x27 mod 10
+    add     w13, w13, #48
+    strb    w13, [x10]
+    mov     x27, x12
+    cbnz    x27, 1b
+    sub     x2, x11, x10                // digit count
+    mov     x0, #1
+    mov     x1, x10
+    mov     x8, #SYS_WRITE
+    svc     #0
+    mov     x0, #1
+    adrp    x1, msg_nl
+    add     x1, x1, :lo12:msg_nl
+    mov     x2, #1
+    mov     x8, #SYS_WRITE
+    svc     #0
+    mov     x0, #1
+    mov     x8, #SYS_EXIT
+    svc     #0
+
+// ---------------------------------------------------------------- data
+    .section .rodata
+lit_true:  .ascii "true"
+lit_false: .ascii "false"
+lit_null:  .ascii "null"
+msg_ok:    .ascii "ok\n"
+msg_err:   .ascii "error at "
+msg_nl:    .byte 10
+
+    .bss
+    .balign 8
+buf:    .zero 65537
+stk:    .zero 1024
+outbuf: .zero 16

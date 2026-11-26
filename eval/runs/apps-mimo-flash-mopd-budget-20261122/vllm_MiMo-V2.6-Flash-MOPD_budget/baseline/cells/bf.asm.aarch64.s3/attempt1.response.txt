@@ -1,0 +1,285 @@
+	// bf - Brainfuck interpreter for AArch64 Linux, static, no libc.
+
+	.text
+	.globl _start
+
+	.equ BUF_SIZE, 65536
+	.equ TAPE_SIZE, 30000
+	.equ MAX_DEPTH, 1000
+	.equ OUT_SIZE, 65536
+	.equ JUMP_SIZE, 262144
+	.equ STACK_SIZE, 8000
+
+_start:
+	// ---- read the whole of stdin into progbuf ----
+	adrp x19, progbuf
+	add x19, x19, :lo12:progbuf
+	mov x20, x19
+	mov x21, #BUF_SIZE
+read_loop:
+	cbz x21, read_done
+	mov x0, #0
+	mov x1, x20
+	mov x2, x21
+	mov x8, #63
+	svc #0
+	cbz x0, read_done
+	add x20, x20, x0
+	sub x21, x21, x0
+	b read_loop
+read_done:
+	sub x22, x20, x19			// x22 = total length
+
+	// ---- split at the first '!' ----
+	mov x0, x19
+	add x1, x19, x22
+split_loop:
+	cmp x0, x1
+	b.hs split_none
+	ldrb w2, [x0]
+	cmp w2, #0x21
+	b.eq split_found
+	add x0, x0, #1
+	b split_loop
+split_none:
+	mov x23, x19				// program start
+	mov x24, x22				// program length
+	mov x25, x19				// input start
+	mov x26, x19				// input end (empty)
+	b split_done
+split_found:
+	mov x23, x19				// program start
+	sub x24, x0, x19			// program length
+	add x25, x0, #1				// input start
+	add x26, x19, x22			// input end
+split_done:
+
+	// ---- bracket check, building the jump table ----
+	mov x0, x23
+	add x1, x23, x24
+	mov x9, #0					// depth
+	adrp x10, bstack
+	add x10, x10, :lo12:bstack
+	adrp x11, jump
+	add x11, x11, :lo12:jump
+brk_loop:
+	cmp x0, x1
+	b.hs brk_end
+	ldrb w2, [x0]
+	sub x3, x0, x23				// index
+	cmp w2, #0x5b				// '['
+	b.eq brk_open
+	cmp w2, #0x5d				// ']'
+	b.eq brk_close
+	add x0, x0, #1
+	b brk_loop
+brk_open:
+	cmp x9, #MAX_DEPTH
+	b.hs unbalanced
+	str x3, [x10, x9, lsl #3]
+	add x9, x9, #1
+	add x0, x0, #1
+	b brk_loop
+brk_close:
+	cbz x9, unbalanced
+	sub x9, x9, #1
+	ldr x4, [x10, x9, lsl #3]	// index of matching '['
+	add x5, x3, #1
+	str w5, [x11, x4, lsl #2]	// jump[open] = close+1
+	add x6, x4, #1
+	str w6, [x11, x3, lsl #2]	// jump[close] = open+1
+	add x0, x0, #1
+	b brk_loop
+brk_end:
+	cbnz x9, unbalanced
+
+	// ---- set up the interpreter ----
+	add x27, x23, x24			// program end
+	mov x19, x23				// program start
+	mov x21, x23				// pc
+	mov x20, x11				// jump table base
+	mov x24, x25				// input position
+	adrp x22, tape
+	add x22, x22, :lo12:tape
+	mov x23, x22				// data pointer
+	adrp x28, outbuf
+	add x28, x28, :lo12:outbuf
+	mov x15, #0					// output count
+	adrp x6, distab
+	add x6, x6, :lo12:distab
+	adr x7, dispatch_base
+	b interp
+
+	// ---- handlers ----
+dispatch_base:
+do_comment:
+	add x21, x21, #1
+	b interp
+
+do_gt:
+	add x23, x23, #1
+	add x21, x21, #1
+	b interp
+
+do_lt:
+	sub x23, x23, #1
+	add x21, x21, #1
+	b interp
+
+do_plus:
+	ldrb w3, [x23]
+	add w3, w3, #1
+	strb w3, [x23]
+	add x21, x21, #1
+	b interp
+
+do_minus:
+	ldrb w3, [x23]
+	sub w3, w3, #1
+	strb w3, [x23]
+	add x21, x21, #1
+	b interp
+
+do_dot:
+	ldrb w3, [x23]
+	strb w3, [x28, x15]
+	add x15, x15, #1
+	add x21, x21, #1
+	cmp x15, #OUT_SIZE
+	b.ne interp
+	bl flush_out
+	b interp
+
+do_comma:
+	cmp x24, x26
+	b.hs comma_empty
+	ldrb w3, [x24]
+	add x24, x24, #1
+	b comma_store
+comma_empty:
+	mov w3, #0
+comma_store:
+	strb w3, [x23]
+	add x21, x21, #1
+	b interp
+
+do_open:
+	ldrb w3, [x23]
+	cbnz w3, open_fall
+	sub x4, x21, x19
+	ldr w5, [x20, x4, lsl #2]
+	add x21, x19, x5
+	b interp
+open_fall:
+	add x21, x21, #1
+	b interp
+
+do_close:
+	ldrb w3, [x23]
+	cbz w3, close_fall
+	sub x4, x21, x19
+	ldr w5, [x20, x4, lsl #2]
+	add x21, x19, x5
+	b interp
+close_fall:
+	add x21, x21, #1
+	b interp
+
+	.equ off_comment, do_comment - dispatch_base
+	.equ off_gt, do_gt - dispatch_base
+	.equ off_lt, do_lt - dispatch_base
+	.equ off_plus, do_plus - dispatch_base
+	.equ off_minus, do_minus - dispatch_base
+	.equ off_dot, do_dot - dispatch_base
+	.equ off_comma, do_comma - dispatch_base
+	.equ off_open, do_open - dispatch_base
+	.equ off_close, do_close - dispatch_base
+
+interp:
+	cmp x21, x27
+	b.hs interp_done
+	ldrb w2, [x21]
+	cmp w2, #128
+	b.hs do_comment
+	ldr w5, [x6, x2, lsl #2]
+	add x4, x7, x5
+	br x4
+
+interp_done:
+	bl flush_out
+	mov x0, #0
+	mov x8, #93
+	svc #0
+exit_loop:
+	b exit_loop
+
+flush_out:
+	cbz x15, flush_ret
+	mov x0, #1
+	mov x1, x28
+	mov x2, x15
+	mov x8, #64
+	svc #0
+	mov x15, #0
+flush_ret:
+	ret
+
+unbalanced:
+	mov x0, #1
+	mov x8, #93
+	svc #0
+unbal_loop:
+	b unbal_loop
+
+	.section .rodata
+	.balign 4
+distab:
+	// bytes 0-7
+	.word off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment
+	// bytes 8-15
+	.word off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment
+	// bytes 16-23
+	.word off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment
+	// bytes 24-31
+	.word off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment
+	// bytes 32-39
+	.word off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment
+	// bytes 40-47: 43 '+', 44 ',', 45 '-', 46 '.'
+	.word off_comment, off_comment, off_comment, off_plus, off_comma, off_minus, off_dot, off_comment
+	// bytes 48-55
+	.word off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment
+	// bytes 56-63: 60 '<', 62 '>'
+	.word off_comment, off_comment, off_comment, off_comment, off_lt, off_comment, off_gt, off_comment
+	// bytes 64-71
+	.word off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment
+	// bytes 72-79
+	.word off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment
+	// bytes 80-87
+	.word off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment
+	// bytes 88-95: 91 '[', 93 ']'
+	.word off_comment, off_comment, off_comment, off_open, off_comment, off_close, off_comment, off_comment
+	// bytes 96-103
+	.word off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment
+	// bytes 104-111
+	.word off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment
+	// bytes 112-119
+	.word off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment
+	// bytes 120-127
+	.word off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment, off_comment
+
+	.bss
+	.balign 8
+progbuf:
+	.space BUF_SIZE
+	.balign 8
+jump:
+	.space JUMP_SIZE
+	.balign 8
+bstack:
+	.space STACK_SIZE
+	.balign 8
+tape:
+	.space TAPE_SIZE
+	.balign 8
+outbuf:
+	.space OUT_SIZE

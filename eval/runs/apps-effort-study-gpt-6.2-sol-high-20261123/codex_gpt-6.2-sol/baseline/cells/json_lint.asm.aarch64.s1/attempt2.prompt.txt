@@ -1,0 +1,381 @@
+Write the complete program `json_lint`: a static Linux executable for AArch64 (ARMv8-A, little-endian), written in assembly. There is no C library, no C runtime and no helper code: you write the entry point `_start`, every function, every table and string, and make the system calls yourself.
+
+Entry state (as the Linux kernel sets it up): execution starts at the label `_start`. sp is 16-byte aligned and points at argc = 0, followed by the NULL terminators of an empty argv, an empty envp and an empty auxiliary vector: the program gets no arguments. Every other general-purpose register (x0-x30) is zero; x30 is not a return address, so `_start` must never return with `ret`; the program ends only through the exit system call.
+
+System calls: the `svc #0` instruction, with the system call number in x8 and the arguments in x0, x1, x2; the result comes back in x0. Every other register is preserved. Exactly these four are available:
+- read = 63: read(fd = 0, buf, count) reads up to count bytes of standard input into buf; returns the number of bytes read, 0 at end of input.
+- write = 64: write(fd, buf, count) with fd 1 (standard output) or 2 (standard error); returns count.
+- exit = 93: exit(status) ends the program; the exit status is the low 8 bits of status.
+- exit_group = 94: the same as exit.
+Any other system call number or file descriptor stops the program with an error, and so does a buffer that is not entirely inside the program's memory.
+
+Memory: the program's own sections plus a stack of 1 MiB below the entry sp. There is no heap (no brk, no mmap, no malloc): put working storage in `.bss` (zero-initialised), at most 1 MiB in total, or on the stack. Code is not writable. Any access outside these areas stops the program. Each test run may execute at most 50,000,000 instructions.
+
+Output format: one complete assembly source file in GNU assembler (GNU as) syntax for AArch64. Examples: `ldr x2, [x0, x1, lsl #3]`, `ldrb w3, [x1], #1`, `stp x29, x30, [sp, #-16]!`. Comments start with `//`; do not use `;`.
+Allowed in the file:
+- Sections: `.text` (code), `.section .rodata` (read-only data), `.data` (initialised writable data), `.bss` (zero-initialised space: only `.zero`/`.space` and alignment). Instructions go in `.text` only.
+- Data directives: `.byte`, `.short`/`.2byte`, `.word` (4 bytes on this target), `.long`/`.int`/`.4byte`, `.quad`/`.8byte`, `.ascii`, `.asciz`/`.string`, `.zero`/`.space`, alignment with `.align`/`.balign`/`.p2align`, and `.globl`/`.global` (write `.globl _start`).
+- Labels `name:` in any section, and GNU local labels `1:` referenced as `1f` (next) / `1b` (previous).
+- Constants: `.equ name, value` (or `.set name, value`, or `name = value`), where value is a number or a difference of labels defined earlier in the same section (e.g. `msg_len = . - msg`). Define every constant before its first use.
+- Addressing data: `adrp x0, label` followed by `add x0, x0, :lo12:label` (or a load/store `ldr x1, [x0, :lo12:label]`); `adr x0, label` also works within +-1 MiB. Literal pools are NOT allowed: no `ldr x0, =label` and no `ldr x0, =constant` (build constants with mov/movz/movk).
+Not allowed: macros (`.macro`, `.rept`, `.irp`), conditional assembly (`.if`), `.include`, `.incbin`, `.fill`, `.org`, `.comm`/`.lcomm`, `.inst`, `.cfi_*` directives, section stacks (`.pushsection`) and any other section. No libc and no other library: there is nothing to link against, so every symbol you use must be defined in your file.
+Instruction set: ARMv8.0-A with floating point and Advanced SIMD (NEON). Not supported (rejected): CRC32, LSE atomics, dot product, half-precision, crypto (AES/SHA/PMULL) and SVE.
+Output ONLY the assembly source: no Markdown fences, no prose before or after it.
+
+Specification: Task `json_lint`: check that standard input is exactly one valid JSON document (RFC 8259 grammar) and report
+the byte offset of the first error.
+
+Grammar (byte-level):
+- document = ws value ws, and nothing else. ws = any number of the bytes space 0x20, tab 0x09, newline 0x0A,
+  carriage return 0x0D (only these four).
+- value = object | array | string | number | `true` | `false` | `null` (lowercase only).
+- object = `{` ws `}`, or `{` ws member (ws `,` ws member)* ws `}`, where member = string ws `:` ws value.
+  array = `[` ws `]`, or `[` ws value (ws `,` ws value)* ws `]`. No trailing commas.
+- string = `"` chars `"`. A char is any byte 0x20-0xFF except `"` (0x22) and `\` (0x5C) (bytes >= 0x80 are
+  accepted as they are; no UTF-8 validation), or an escape: `\` followed by one of `"` `\` `/` `b` `f` `n` `r`
+  `t`, or `\u` followed by exactly 4 hex digits (`0-9a-fA-F`; any code unit, surrogates are not checked).
+  Bytes 0x00-0x1F inside a string are errors.
+- number = `-`? int frac? exp?, where int = `0` | a digit `1`-`9` followed by any digits; frac = `.` and one or
+  more digits; exp = `e` or `E`, an optional `+` or `-`, and one or more digits. (So `01`, `+1`, `.5`, `1.`,
+  `1e`, `-` are not valid numbers.)
+
+Output: if the input is valid, print `ok\n` and exit with status 0. Otherwise print `error at N\n` (N in
+decimal, no padding) and exit with status 1, where N is the 0-based offset of the first byte at which the input
+stops being the beginning of some valid document: the first byte that no valid document could have at that
+position given all the bytes before it. If every byte of the input is such a valid beginning but the document is
+incomplete (this includes empty and whitespace-only input), N is the length of the input.
+
+Examples: `[1, 2]` ok; empty input `error at 0`; `[1,]` `error at 3`; `{"a" 1}` `error at 5`; `01` `error at 1`;
+`tru` `error at 3`; `trux` `error at 3`; `[1] x` `error at 4`; `"a<TAB>b"` (a raw tab byte) `error at 2`;
+`-` `error at 1`; `1.e5` `error at 2`.
+
+Limits: the input is at most 65536 bytes; arrays and objects are nested at most 1000 deep. These limits
+describe the inputs you will be given; you do not need to detect or report inputs that exceed them.
+
+Input and output (applies to this whole task):
+- The input is the complete contents of standard input (file descriptor 0). Read it with `read` until `read`
+  returns 0 (end of input). A `read` may return FEWER bytes than requested, at any position (in the middle of a
+  line, a token or a group of bytes), so keep calling it; only a return value of 0 means end of input.
+- Write the output to standard output (file descriptor 1). Only the bytes this task describes may appear on
+  standard output (standard error is ignored). Every output byte must be written before the program exits.
+- Finish with `exit` (or `exit_group`) and the exit status this task gives. The program must not run off the end
+  of its code or crash.
+
+Your previous attempt was:
+<previous>
+.text
+.globl _start
+_start:
+    adrp x19, input_buffer
+    add x19, x19, :lo12:input_buffer
+    mov x20, x19
+    movz x24, #1, lsl #16
+    add x24, x24, #1
+    add x24, x19, x24
+
+read_input:
+    mov x0, #0
+    mov x1, x20
+    sub x2, x24, x20
+    mov x8, #63
+    svc #0
+    cbz x0, parse_start
+    add x20, x20, x0
+    b read_input
+
+parse_start:
+    // x20 points to the zero sentinel, x21 to the next byte.
+    // Each open container contributes its closing byte to the stack.
+    mov x21, x19
+    adrp x22, container_stack
+    add x22, x22, :lo12:container_stack
+    mov x23, x22
+
+parse_value:
+    bl skip_ws
+value_at_byte:
+    cmp w0, #123
+    b.eq open_object
+    cmp w0, #91
+    b.eq open_array
+    cmp w0, #34
+    b.eq string_value
+    cmp w0, #116
+    b.eq literal_true
+    cmp w0, #102
+    b.eq literal_false
+    cmp w0, #110
+    b.eq literal_null
+    b number_value
+
+open_array:
+    mov w1, #93
+    strb w1, [x23], #1
+    add x21, x21, #1
+    bl skip_ws
+    cmp w0, #93
+    b.eq close_container
+    b value_at_byte
+
+open_object:
+    mov w1, #125
+    strb w1, [x23], #1
+    add x21, x21, #1
+    bl skip_ws
+    cmp w0, #125
+    b.eq close_container
+
+object_member:
+    cmp w0, #34
+    b.ne parse_error
+    bl parse_string
+    bl skip_ws
+    cmp w0, #58
+    b.ne parse_error
+    add x21, x21, #1
+    b parse_value
+
+string_value:
+    bl parse_string
+    b value_done
+
+literal_true:
+    adrp x1, true_text
+    add x1, x1, :lo12:true_text
+    b match_literal
+
+literal_false:
+    adrp x1, false_text
+    add x1, x1, :lo12:false_text
+    b match_literal
+
+literal_null:
+    adrp x1, null_text
+    add x1, x1, :lo12:null_text
+
+match_literal:
+    ldrb w2, [x1], #1
+    cbz w2, value_done
+    ldrb w0, [x21]
+    cmp w0, w2
+    b.ne parse_error
+    add x21, x21, #1
+    b match_literal
+
+number_value:
+    cmp w0, #45
+    b.ne number_integer
+    ldrb w0, [x21, #1]!
+
+number_integer:
+    cmp w0, #48
+    b.eq number_zero
+    bl require_digits
+    b number_fraction
+
+number_zero:
+    ldrb w0, [x21, #1]!
+
+number_fraction:
+    cmp w0, #46
+    b.ne number_exponent
+    ldrb w0, [x21, #1]!
+    bl require_digits
+
+number_exponent:
+    orr w1, w0, #32
+    cmp w1, #101
+    b.ne value_done
+    ldrb w0, [x21, #1]!
+    cmp w0, #43
+    b.eq exponent_sign
+    cmp w0, #45
+    b.ne exponent_digits
+
+exponent_sign:
+    ldrb w0, [x21, #1]!
+
+exponent_digits:
+    bl require_digits
+
+value_done:
+    cmp x23, x22
+    b.eq document_tail
+    bl skip_ws
+    ldurb w1, [x23, #-1]
+    cmp w0, w1
+    b.eq close_container
+    cmp w0, #44
+    b.ne parse_error
+    add x21, x21, #1
+    cmp w1, #93
+    b.eq parse_value
+    bl skip_ws
+    b object_member
+
+close_container:
+    sub x23, x23, #1
+    add x21, x21, #1
+    b value_done
+
+document_tail:
+    bl skip_ws
+    cmp x21, x20
+    b.ne parse_error
+    mov x0, #1
+    adrp x1, ok_text
+    add x1, x1, :lo12:ok_text
+    mov x2, #ok_len
+    mov x8, #64
+    svc #0
+    mov x0, #0
+    b exit_program
+
+skip_ws:
+    ldrb w0, [x21]
+    cmp w0, #32
+    b.eq consume_ws
+    cmp w0, #9
+    b.eq consume_ws
+    cmp w0, #10
+    b.eq consume_ws
+    cmp w0, #13
+    b.eq consume_ws
+    ret
+
+consume_ws:
+    add x21, x21, #1
+    b skip_ws
+
+require_digits:
+    sub w1, w0, #48
+    cmp w1, #9
+    b.hi parse_error
+
+next_digit:
+    ldrb w0, [x21, #1]!
+    sub w1, w0, #48
+    cmp w1, #9
+    b.ls next_digit
+    ret
+
+parse_string:
+    add x21, x21, #1
+
+string_byte:
+    ldrb w0, [x21]
+    cmp w0, #32
+    b.lo parse_error
+    cmp w0, #34
+    b.eq string_end
+    cmp w0, #92
+    b.eq string_escape
+
+consume_string_byte:
+    add x21, x21, #1
+    b string_byte
+
+string_end:
+    add x21, x21, #1
+    ret
+
+string_escape:
+    ldrb w0, [x21, #1]!
+    cmp w0, #34
+    b.eq consume_string_byte
+    cmp w0, #92
+    b.eq consume_string_byte
+    cmp w0, #47
+    b.eq consume_string_byte
+    cmp w0, #98
+    b.eq consume_string_byte
+    cmp w0, #102
+    b.eq consume_string_byte
+    cmp w0, #110
+    b.eq consume_string_byte
+    cmp w0, #114
+    b.eq consume_string_byte
+    cmp w0, #116
+    b.eq consume_string_byte
+    cmp w0, #117
+    b.ne parse_error
+    mov w2, #4
+
+string_hex:
+    ldrb w0, [x21, #1]!
+    sub w1, w0, #48
+    cmp w1, #9
+    b.ls string_hex_ok
+    orr w1, w0, #32
+    sub w1, w1, #97
+    cmp w1, #5
+    b.hi parse_error
+
+string_hex_ok:
+    subs w2, w2, #1
+    b.ne string_hex
+    b consume_string_byte
+
+parse_error:
+    mov x0, #1
+    adrp x1, error_text
+    add x1, x1, :lo12:error_text
+    mov x2, #error_len
+    mov x8, #64
+    svc #0
+
+    sub x3, x21, x19
+    adrp x4, decimal_end
+    add x4, x4, :lo12:decimal_end
+    mov x1, x4
+    mov w5, #10
+    strb w5, [x1, #-1]!
+
+decimal_digit:
+    udiv x6, x3, x5
+    msub x7, x6, x5, x3
+    add w7, w7, #48
+    strb w7, [x1, #-1]!
+    mov x3, x6
+    cbnz x3, decimal_digit
+
+    mov x0, #1
+    sub x2, x4, x1
+    mov x8, #64
+    svc #0
+    mov x0, #1
+
+exit_program:
+    mov x8, #93
+    svc #0
+
+.section .rodata
+true_text:
+    .asciz "true"
+false_text:
+    .asciz "false"
+null_text:
+    .asciz "null"
+ok_text:
+    .ascii "ok\n"
+.equ ok_len, . - ok_text
+error_text:
+    .ascii "error at "
+.equ error_len, . - error_text
+
+.bss
+.balign 16
+input_buffer:
+    .zero 65537
+container_stack:
+    .zero 1000
+decimal_buffer:
+    .zero 32
+decimal_end:
+</previous>
+It failed:
+<failure>
+GNU as rejected the program:
+line 296: 'ok_len' was used before this definition; define constants first
+</failure>
+Write a corrected, complete version. Same output format; output only the code.

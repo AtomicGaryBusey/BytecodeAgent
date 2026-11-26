@@ -1,0 +1,226 @@
+.sort_lines.tariff
+
+```asm
+// sort_lines — AArch64 (ARMv8-A, little-endian), freestanding, no libc.
+// Reads all of stdin, splits it into lines, sorts the lines in ascending
+// byte-wise order (unsigned bytes, shorter prefix first), and prints every
+// line followed by one newline to stdout.
+
+.equ SYS_READ,      63
+.equ SYS_WRITE,     64
+.equ SYS_EXIT,      93
+.equ SYS_EXIT_GROUP, 94
+.equ FD_IN,  0
+.equ FD_OUT, 1
+.equ BUFCAP,   32768          // input size limit
+.equ MAXLINES, 2048          // entry capacity (spec guarantees <= 1000)
+.equ ENT_SIZE, 16            // one entry: 8-byte pointer + 8-byte length
+
+.section .bss
+.balign 16
+buf:
+.zero BUFCAP
+lines:
+.zero MAXLINES * ENT_SIZE
+
+.text
+.globl _start
+
+// ---------------------------------------------------------------------------
+// entry point
+// ---------------------------------------------------------------------------
+_start:
+        adrp    x19, buf
+        add     x19, x19, :lo12:buf   // x19 = buffer base
+        adrp    x18, lines
+        add     x18, x18, :lo12:lines // x18 = line table base
+        mov     x20, #0               // x20 = total bytes read
+
+read_loop:
+        mov     x4, #BUFCAP
+        cmp     x20, x4
+        b.hs    read_done
+        mov     x0, #FD_IN
+        add     x1, x19, x20
+        sub     x2, x4, x20
+        mov     x8, #SYS_READ
+        svc     #0
+        cmp     x0, #0
+        b.le    read_done             // 0 (or error) = end of input
+        add     x20, x20, x0
+        b       read_loop
+
+read_done:
+        mov     x21, #0               // x21 = scan position
+        mov     x22, #0               // x22 = number of lines
+        mov     x23, #0               // x23 = current line start
+
+parse_loop:
+        cmp     x21, x20
+        b.hs    parse_tail
+        ldrb    w24, [x19, x21]
+        cmp     w24, #10              // '\n'
+        b.eq    parse_nl
+        add     x21, x21, #1
+        b       parse_loop
+
+parse_nl:
+        add     x0, x19, x23          // line pointer
+        sub     x1, x21, x23          // line length (without the newline)
+        bl      add_line
+        add     x21, x21, #1
+        mov     x23, x21              // next line starts after the newline
+        b       parse_loop
+
+parse_tail:
+        // no newline found: the bytes [line_start, total) are a final line,
+        // but only if there are any bytes at all
+        cmp     x23, x20
+        b.hs    parse_done
+        add     x0, x19, x23
+        sub     x1, x20, x23
+        bl      add_line
+
+parse_done:
+        // insertion sort: x22 entries starting at x18
+        cmp     x22, #2
+        b.lo    print_loop
+        mov     x25, #1               // i = 1
+
+sort_outer:
+        cmp     x25, x22
+        b.hs    sort_done
+        lsl     x4, x25, #4
+        add     x4, x18, x4
+        ldr     x26, [x4]             // key pointer
+        ldr     x27, [x4, #8]         // key length
+        mov     x23, x25              // j = i
+
+sort_inner:
+        cmp     x23, #0
+        b.eq    sort_place
+        sub     x5, x23, #1           // j-1
+        lsl     x6, x5, #4
+        add     x6, x18, x6
+        ldr     x0, [x6]              // aPtr
+        ldr     x1, [x6, #8]          // aLen
+        mov     x2, x26               // bPtr (key)
+        mov     x3, x27               // bLen (key)
+        bl      compare
+        cmp     w0, #0
+        b.le    sort_place            // entry[j-1] <= key -> place
+        // entry[j] = entry[j-1]
+        lsl     x7, x23, #4
+        add     x7, x18, x7
+        sub     x8, x23, #1
+        lsl     x5, x8, #4
+        add     x5, x18, x5
+        ldr     x0, [x5]
+        ldr     x1, [x5, #8]
+        str     x0, [x7]
+        str     x1, [x7, #8]
+        sub     x23, x23, #1
+        b       sort_inner
+
+sort_place:
+        lsl     x7, x23, #4
+        add     x7, x18, x7
+        str     x26, [x7]
+        str     x27, [x7, #8]
+        add     x25, x25, #1
+        b       sort_outer
+
+sort_done:
+        mov     x21, #0               // output index
+
+print_loop:
+        cmp     x21, x22
+        b.hs    exit_ok
+        lsl     x4, x21, #4
+        add     x4, x18, x4
+        ldr     x1, [x4]              // line pointer
+        ldr     x2, [x4, #8]          // line length
+        mov     x0, #FD_OUT
+        mov     x8, #SYS_WRITE
+        svc     #0
+        add     x21, x21, #1
+        b       print_loop
+
+exit_ok:
+        mov     x0, #0
+        mov     x8, #SYS_EXIT
+        svc     #0
+
+// ---------------------------------------------------------------------------
+// add_line: append the line (x0 = pointer, x1 = length) to the table.
+// Clobbers x6. Advances x22 if there is capacity.
+// ---------------------------------------------------------------------------
+add_line:
+        cmp     x22, #MAXLINES
+        b.hs    add_line_ret
+        lsl     x6, x22, #4
+        add     x6, x18, x6
+        str     x0, [x6]
+        str     x1, [x6, #8]
+        add     x22, x22, #1
+add_line_ret:
+        ret
+
+// ---------------------------------------------------------------------------
+// compare: byte-wise order of two lines.
+//   x0 = aPtr, x1 = aLen, x2 = bPtr, x3 = bLen
+//   returns w0 = -1 (a < b), 0 (equal), 1 (a > b)
+//   Unsigned byte comparison; if one line is a prefix of the other, the
+//   shorter one compares less. Clobbers x4-x8 and w0.
+// ---------------------------------------------------------------------------
+compare:
+        mov     x4, #0                // i = 0
+
+cmp_loop:
+        sub     x5, x1, x4            // aLen - i
+        cmp     x5, #8
+        b.lo    cmp_byte
+        sub     x6, x3, x4            // bLen - i
+        cmp     x6, #8
+        b.lo    cmp_byte
+        // both lines have at least 8 bytes left: compare 8 bytes at a time.
+        // rev puts the bytes in big-endian order, so an unsigned compare of
+        // the two registers gives exactly the byte-wise ordering.
+        ldr     x7, [x0, x4]
+        ldr     x8, [x2, x4]
+        rev     x7, x7
+        rev     x8, x8
+        cmp     x7, x8
+        b.lo    cmp_less
+        b.hi    cmp_greater
+        add     x4, x4, #8
+        b       cmp_loop
+
+cmp_byte:
+        cmp     x4, x1
+        b.hs    cmp_aend              // a exhausted
+        cmp     x4, x3
+        b.hs    cmp_greater           // b exhausted first: a > b
+        ldrb    w5, [x0, x4]
+        ldrb    w6, [x2, x4]
+        cmp     w5, w6
+        b.lo    cmp_less
+        b.hi    cmp_greater
+        add     x4, x4, #1
+        b       cmp_byte
+
+cmp_aend:
+        cmp     x4, x3
+        b.hs    cmp_equal             // both exhausted: equal
+        b       cmp_less              // a is a prefix: a < b
+
+cmp_less:
+        mov     w0, #-1
+        ret
+cmp_greater:
+        mov     w0, #1
+        ret
+cmp_equal:
+        mov     w0, #0
+        ret
+```

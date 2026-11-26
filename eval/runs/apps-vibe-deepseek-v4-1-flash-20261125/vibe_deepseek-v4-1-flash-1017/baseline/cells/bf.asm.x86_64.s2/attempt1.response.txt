@@ -1,0 +1,200 @@
+# bf: Brainfuck interpreter, freestanding x86-64 Linux (read/write/exit only)
+
+.globl _start
+
+# ---------------------------------------------------------------------------
+# working storage (all zero-initialised)
+# ---------------------------------------------------------------------------
+.section .bss
+.align 16
+inbuf:
+    .zero 65536                     # whole of standard input
+.align 16
+tape:
+    .zero 30000                     # brainfuck tape
+.align 16
+jtab:
+    .zero 262144                    # 65536 dwords: bracket match table
+.align 16
+bstk:
+    .zero 4096                      # 1024 dwords: bracket nesting stack
+
+# ---------------------------------------------------------------------------
+# bit string: bit b set iff byte b is one of the eight commands
+#   bits  40..47 -> byte 0x28..0x2f : 0x2b 0x2c 0x2d 0x2e  -> 0x78
+#   bits  56..63 -> byte 0x38..0x3f : 0x3c 0x3e             -> 0x50
+#   bits  88..95 -> byte 0x58..0x5f : 0x5b 0x5d             -> 0x28
+# ---------------------------------------------------------------------------
+.section .rodata
+.align 8
+cmd_mask:
+    .zero 5
+    .byte 0x78
+    .zero 1
+    .byte 0x50
+    .zero 3
+    .byte 0x28
+    .zero 20
+
+# ---------------------------------------------------------------------------
+.text
+_start:
+    lea r15, [rip + inbuf]          # r15 = input buffer base
+    xor r12, r12                    # r12 = total number of bytes read
+
+# --- slurp all of standard input -------------------------------------------
+read_loop:
+    mov rdx, 65536
+    sub rdx, r12                    # free space in buffer
+    jz read_done                    # buffer full: stop reading
+    xor eax, eax                    # SYS_read
+    xor edi, edi                    # fd 0
+    mov rsi, r15
+    add rsi, r12
+    syscall
+    test rax, rax
+    jle read_done                   # 0 => end of input
+    add r12, rax
+    jmp read_loop
+
+read_done:
+    # find the first '!' (33)
+    xor rcx, rcx
+findbang:
+    cmp rcx, r12
+    jae nobang
+    cmp byte ptr [r15 + rcx], 33
+    je yesbang
+    inc rcx
+    jmp findbang
+
+nobang:
+    mov r13, r12                    # program length = everything
+    mov r14, r12                    # input start = end (empty input)
+    jmp bangdone
+
+yesbang:
+    mov r13, rcx                    # program length = bytes before '!'
+    lea r14, [rcx + 1]              # program input starts after '!'
+
+bangdone:
+    lea r9, [rip + jtab]            # r9  = bracket table
+    lea r8, [rip + bstk]            # r8  = bracket stack
+    xor ebx, ebx                    # rbx = index into program
+    xor ebp, ebp                    # rbp = bracket stack depth
+
+# --- bracket check + jump table construction --------------------------------
+chk:
+    cmp rbx, r13
+    jae chk_end
+    movzx eax, byte ptr [r15 + rbx]
+    cmp al, 91                      # '['
+    je chk_open
+    cmp al, 93                      # ']'
+    je chk_close
+    inc rbx
+    jmp chk
+
+chk_open:
+    mov dword ptr [r8 + rbp*4], ebx
+    inc rbp
+    inc rbx
+    jmp chk
+
+chk_close:
+    test rbp, rbp
+    jz bad                          # unmatched ']'
+    dec rbp
+    mov ecx, dword ptr [r8 + rbp*4]
+    mov dword ptr [r9 + rcx*4], ebx # '[' -> matching ']'
+    mov dword ptr [r9 + rbx*4], ecx # ']' -> matching '['
+    inc rbx
+    jmp chk
+
+chk_end:
+    test rbp, rbp
+    jnz bad                         # unmatched '['
+
+# --- execute ----------------------------------------------------------------
+    lea rbp, [rip + tape]           # rbp = data pointer
+    xor ebx, ebx                    # rbx = instruction pointer
+    lea r10, [rip + cmd_mask]
+
+run:
+    cmp rbx, r13
+    jae done
+    movzx eax, byte ptr [r15 + rbx]
+    bt qword ptr [r10], rax         # is this byte a command?
+    jnc advance
+    cmp al, 43                      # '+'
+    je op_inc
+    cmp al, 45                      # '-'
+    je op_dec
+    cmp al, 46                      # '.'
+    je op_out
+    cmp al, 44                      # ','
+    je op_in
+    cmp al, 62                      # '>'
+    je op_right
+    cmp al, 60                      # '<'
+    je op_left
+    cmp al, 91                      # '['
+    je op_lbr
+    # ']' : jump back past the matching '[' if the cell is not zero
+    cmp byte ptr [rbp], 0
+    je advance
+    mov ebx, dword ptr [r9 + rbx*4]
+advance:
+    inc rbx
+    jmp run
+
+op_inc:
+    inc byte ptr [rbp]
+    jmp advance
+
+op_dec:
+    dec byte ptr [rbp]
+    jmp advance
+
+op_right:
+    inc rbp
+    jmp advance
+
+op_left:
+    dec rbp
+    jmp advance
+
+op_out:
+    mov rax, 1                      # SYS_write
+    mov rdi, 1                      # fd 1
+    mov rsi, rbp
+    mov rdx, 1
+    syscall
+    jmp advance
+
+op_in:
+    xor ecx, ecx
+    cmp r14, r12                    # input exhausted?
+    jae in_store
+    mov cl, byte ptr [r15 + r14]
+    inc r14
+in_store:
+    mov byte ptr [rbp], cl
+    jmp advance
+
+op_lbr:
+    cmp byte ptr [rbp], 0
+    jne advance
+    mov ebx, dword ptr [r9 + rbx*4] # jump to matching ']'
+    jmp advance
+
+# --- terminate --------------------------------------------------------------
+done:
+    mov rax, 60                     # SYS_exit
+    xor edi, edi                    # status 0
+    syscall
+
+bad:
+    mov rax, 60                     # SYS_exit
+    mov rdi, 1                      # status 1
+    syscall

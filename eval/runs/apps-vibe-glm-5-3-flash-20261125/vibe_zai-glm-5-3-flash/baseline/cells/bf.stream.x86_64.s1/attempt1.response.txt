@@ -1,0 +1,220 @@
+```asm
+# bf - freestanding Brainfuck interpreter for x86-64 Linux, no libc.
+# stdin = program ('!' delimiter) + program input. Exit 1 on unbalanced
+# brackets (no output), otherwise 0 after running the program.
+
+.equ SYS_READ,     0
+.equ SYS_WRITE,    1
+.equ SYS_EXIT,     60
+.equ INBUF_SIZE,   65792          # > 65536, whole standard input fits
+.equ BR_TABLE,     131072         # 65536 * 2 bytes, matching-bracket table
+.equ BR_STACK,     131072         # 65536 * 2 bytes, "[" position stack
+.equ JT_SIZE,      2048           # 256 * 8 bytes, dispatch table
+.equ TAPE_SIZE,    30000
+
+.text
+.p2align 4
+.globl _start
+_start:
+        # ---- read all of standard input into input_buf ----
+        lea     r15, [rip + input_buf]      # r15 = buffer base
+        mov     rsi, r15                    # rsi = append position
+read_more:
+        xor     edi, edi                    # fd 0
+        mov     edx, 8192
+        xor     eax, eax                    # SYS_READ
+        syscall
+        cmp     rax, 1
+        jl      input_done                  # 0 or negative -> end of input
+        add     rsi, rax
+        jmp     read_more
+input_done:
+        mov     r14, rsi                    # r14 = one past last byte
+
+        # ---- find the first '!' (0x21) ----
+        mov     rsi, r15
+find_bang:
+        cmp     rsi, r14
+        jae     no_bang
+        cmp     byte ptr [rsi], 0x21
+        je      have_bang
+        inc     rsi
+        jmp     find_bang
+have_bang:
+        mov     r12, rsi                    # program end = position of '!'
+        lea     r13, [rsi + 1]              # program input starts after '!'
+        jmp     brackets
+no_bang:
+        mov     r12, r14                    # whole input is the program
+        mov     r13, r14                    # program input is empty
+
+        # ---- check bracket balance, build matching-bracket table ----
+brackets:
+        mov     rbx, r15                    # rbx = program start
+        mov     rsi, rbx                    # scan from program start
+        lea     r10, [rip + brstack]        # r10 = bracket stack top
+scan:
+        cmp     rsi, r12
+        jae     scan_done
+        movzx   eax, byte ptr [rsi]
+        cmp     al, 91                      # '['
+        je      push_open
+        cmp     al, 93                      # ']'
+        je      pop_open
+        inc     rsi
+        jmp     scan
+push_open:
+        mov     rax, rsi
+        sub     rax, rbx                    # index of this '['
+        mov     word ptr [r10], ax
+        add     r10, 2
+        lea     rdx, [rip + brstack_end]
+        cmp     r10, rdx
+        ja      bad_brackets                # stack overflow -> unbalanced
+        inc     rsi
+        jmp     scan
+pop_open:
+        lea     rdx, [rip + brstack]
+        cmp     r10, rdx
+        je      bad_brackets                # ']' with empty stack
+        sub     r10, 2
+        movzx   eax, word ptr [r10]         # index of matching '['
+        mov     rdx, rsi
+        sub     rdx, rbx                    # index of this ']'
+        lea     rcx, [rip + brtable]
+        mov     word ptr [rcx + rdx*2], ax  # ']' entry -> '[' index
+        mov     word ptr [rcx + rax*2], dx  # '[' entry -> ']' index
+        inc     rsi
+        jmp     scan
+scan_done:
+        lea     rdx, [rip + brstack]
+        cmp     r10, rdx
+        jne     bad_brackets                # unmatched '[' left open
+
+        # ---- build 256-entry dispatch table, default = comment ----
+        lea     r9,  [rip + jumptab]
+        mov     r10, r9
+        lea     rax, [rip + c_other]
+        mov     ecx, 256
+fill_tab:
+        mov     qword ptr [r10], rax
+        add     r10, 8
+        dec     ecx
+        jnz     fill_tab
+        lea     rax, [rip + op_gt]
+        mov     qword ptr [r9 + 62*8], rax
+        lea     rax, [rip + op_lt]
+        mov     qword ptr [r9 + 60*8], rax
+        lea     rax, [rip + op_plus]
+        mov     qword ptr [r9 + 43*8], rax
+        lea     rax, [rip + op_in]
+        mov     qword ptr [r9 + 44*8], rax
+        lea     rax, [rip + op_minus]
+        mov     qword ptr [r9 + 45*8], rax
+        lea     rax, [rip + op_out]
+        mov     qword ptr [r9 + 46*8], rax
+        lea     rax, [rip + op_lbr]
+        mov     qword ptr [r9 + 91*8], rax
+        lea     rax, [rip + op_rbr]
+        mov     qword ptr [r9 + 93*8], rax
+
+        # ---- run the program ----
+        # rbx = program start   r12 = program end
+        # r13 = input pointer   r14 = input end
+        # r15 = bracket table   r10 = dispatch table
+        # rbp = current cell    r8  = program counter
+        lea     rbp, [rip + tape]
+        lea     r15, [rip + brtable]
+        mov     r8, rbx
+main_loop:
+        cmp     r8, r12
+        jae     run_done
+        movzx   eax, byte ptr [r8]
+        inc     r8
+        jmp     qword ptr [r10 + rax*8]
+
+c_other:                                    # every non-command byte
+        jmp     main_loop
+
+op_gt:
+        inc     rbp
+        jmp     main_loop
+
+op_lt:
+        dec     rbp
+        jmp     main_loop
+
+op_plus:
+        inc     byte ptr [rbp]
+        jmp     main_loop
+
+op_minus:
+        dec     byte ptr [rbp]
+        jmp     main_loop
+
+op_out:
+        mov     edi, 1                      # fd 1
+        mov     rsi, rbp                    # current cell
+        mov     edx, 1
+        mov     eax, SYS_WRITE
+        syscall
+        jmp     main_loop
+
+op_in:
+        cmp     r13, r14
+        jae     in_empty
+        movzx   eax, byte ptr [r13]
+        inc     r13
+        mov     [rbp], al
+        jmp     main_loop
+in_empty:
+        mov     byte ptr [rbp], 0
+        jmp     main_loop
+
+op_lbr:
+        cmp     byte ptr [rbp], 0
+        jne     main_loop
+        lea     rax, [r8 - 1]
+        sub     rax, rbx                    # index of this '['
+        movzx   eax, word ptr [r15 + rax*2] # matching ']' index
+        add     rax, rbx
+        mov     r8, rax                     # lands on ']' (cell is 0: falls through)
+        jmp     main_loop
+
+op_rbr:
+        cmp     byte ptr [rbp], 0
+        je      main_loop
+        lea     rax, [r8 - 1]
+        sub     rax, rbx                    # index of this ']'
+        movzx   eax, word ptr [r15 + rax*2] # matching '[' index
+        add     rax, rbx
+        mov     r8, rax                     # lands on '[' (cell != 0: falls through)
+        jmp     main_loop
+
+run_done:
+        xor     edi, edi
+        mov     eax, SYS_EXIT
+        syscall
+
+bad_brackets:
+        mov     edi, 1
+        mov     eax, SYS_EXIT
+        syscall
+
+.bss
+.balign 64
+input_buf:
+.zero INBUF_SIZE
+.balign 64
+jumptab:
+.zero JT_SIZE
+.balign 64
+brtable:
+.zero BR_TABLE
+brstack:
+.zero BR_STACK
+brstack_end:
+.balign 64
+tape:
+.zero TAPE_SIZE
+```

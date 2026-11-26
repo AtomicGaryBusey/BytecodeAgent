@@ -1,0 +1,181 @@
+mov rax, [lines + r8*REC] was rejected because the scale factor must be 1, 2, 4 or 8 (REC = 16 is not a legal scale); I now index two separate 8-byte arrays.
+
+```assembly
+# sort_lines - standalone x86-64, no libc
+# syscalls: read=0, write=1, exit=60, exit_group=231
+# reads all of stdin, sorts lines byte-wise ascending (shorter prefix first),
+# prints each line followed by one newline, exit status 0.
+
+.globl _start
+
+.equ NL, 10
+.equ INBUF_SIZE, 32768
+.equ MAX_LINES, 33000
+
+.section .rodata
+newline_byte:
+    .byte NL
+
+.text
+_start:
+    lea r13, [rip + inbuf]          # r13 = input buffer base
+    xor r12, r12                    # r12 = total bytes read
+
+read_loop:
+    mov rdx, INBUF_SIZE
+    sub rdx, r12                    # room left in buffer
+    jz read_done
+    lea rsi, [r13 + r12]
+    xor edi, edi                    # fd 0
+    xor eax, eax                    # read = 0
+    syscall
+    test rax, rax
+    jle read_done                   # 0 (or error) = end of input
+    add r12, rax
+    jmp read_loop
+
+read_done:
+    xor r14, r14                    # r14 = current offset into input
+    xor r15, r15                    # r15 = line count
+
+parse_loop:
+    cmp r14, r12
+    jae parse_done                  # whole input consumed
+    mov rdi, r13
+    add rdi, r14                    # rdi = line start
+    mov rcx, r12
+    sub rcx, r14                    # bytes remaining
+    mov al, NL
+    repne scasb                     # find 0x0A
+    lea rsi, [r13 + r14]            # rsi = line start
+    mov rdx, rdi
+    sub rdx, rsi                    # bytes scanned (includes newline if found)
+    jne parse_final                 # no newline left: final unterminated line
+    dec rdx                         # line length excludes the newline
+    mov r14, rdi
+    sub r14, r13                    # advance past the newline
+    jmp parse_store
+
+parse_final:
+    # rdi == r13 + r12 here; final line is everything remaining
+    mov r14, rdi
+    sub r14, r13                    # consume the rest of the input
+
+parse_store:
+    mov rax, r15
+    shl rax, 3
+    mov [lineptr + rax], rsi
+    mov [linelen + rax], rdx
+    inc r15
+    jmp parse_loop
+
+parse_done:
+    # insertion sort on (lineptr, linelen) records
+    mov r8, 1                       # i = 1
+sort_outer:
+    cmp r8, r15
+    jae sort_end
+    mov rax, r8
+    shl rax, 3
+    mov r9, [lineptr + rax]         # key pointer
+    mov r10, [linelen + rax]        # key length
+    mov r11, r8                     # j = i
+sort_inner:
+    test r11, r11
+    jz sort_place
+    mov rax, r11
+    dec rax
+    shl rax, 3
+    mov rdi, [lineptr + rax]        # arr[j-1] pointer
+    mov rsi, [linelen + rax]        # arr[j-1] length
+    mov rdx, r9                     # key pointer
+    mov rcx, r10                    # key length
+    call compare
+    test rax, rax
+    jz sort_place                   # arr[j-1] <= key -> place key at j
+    mov rax, r11
+    shl rax, 3
+    mov rcx, [lineptr + rax - 8]
+    mov rdx, [linelen + rax - 8]
+    mov [lineptr + rax], rcx        # arr[j] = arr[j-1]
+    mov [linelen + rax], rdx
+    dec r11
+    jmp sort_inner
+sort_place:
+    mov rax, r11
+    shl rax, 3
+    mov [lineptr + rax], r9
+    mov [linelen + rax], r10
+    inc r8
+    jmp sort_outer
+
+sort_end:
+    xor r8, r8                      # output loop index
+out_loop:
+    cmp r8, r15
+    jae exit_ok
+    mov rax, r8
+    shl rax, 3
+    mov rsi, [lineptr + rax]
+    mov rdx, [linelen + rax]
+    mov eax, 1                      # write = 1
+    mov edi, 1                      # stdout
+    syscall                         # write line body (rdx may be 0)
+    mov eax, 1                      # write = 1
+    mov edi, 1
+    lea rsi, [rip + newline_byte]
+    mov rdx, 1
+    syscall                         # write one newline
+    inc r8
+    jmp out_loop
+
+exit_ok:
+    mov eax, 231                    # exit_group
+    xor edi, edi
+    syscall
+    mov eax, 60                     # exit, if exit_group ever returned
+    xor edi, edi
+    syscall
+
+# compare two lines: a = (rdi = ptr, rsi = len), b = (rdx = ptr, rcx = len)
+# byte-wise unsigned compare; if one is a prefix of the other, the shorter
+# is smaller. Returns rax = 1 if a > b, rax = 0 otherwise.
+compare:
+    push rsi                        # save a_len
+    push rcx                        # save b_len
+    mov rax, rsi
+    cmp rax, rcx
+    jbe cmp_have
+    mov rax, rcx                    # rax = min(a_len, b_len)
+cmp_have:
+    mov rsi, rdi                    # rsi = a_ptr
+    mov rdi, rdx                    # rdi = b_ptr
+    mov rcx, rax
+    xor eax, eax
+    repe cmpsb                      # compare min-len prefix bytes
+    jne cmp_diff
+    mov rax, [rsp + 8]              # prefix equal: compare lengths
+    cmp rax, [rsp]
+    ja cmp_gt                       # longer a after equal prefix -> a > b
+    xor eax, eax
+    jmp cmp_ret
+cmp_diff:
+    jb cmp_lt                       # a's differing byte < b's byte
+cmp_gt:
+    mov eax, 1
+    jmp cmp_ret
+cmp_lt:
+    xor eax, eax
+cmp_ret:
+    add rsp, 16
+    ret
+
+.bss
+.align 8
+inbuf:
+    .zero INBUF_SIZE
+lineptr:
+    .zero 8 * MAX_LINES
+linelen:
+    .zero 8 * MAX_LINES
+```

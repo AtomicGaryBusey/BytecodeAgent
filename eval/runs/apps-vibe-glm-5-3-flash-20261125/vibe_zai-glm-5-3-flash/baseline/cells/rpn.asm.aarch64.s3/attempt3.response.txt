@@ -1,0 +1,421 @@
+Looking at the failure: with empty input (0 bytes), the program printed "error\n" but should print nothing.
+
+Trace the bug: `inbuf` is in `.bss`, but `.bss` isn't actually zeroed in a freestanding program — the loader doesn't load .bss contents, the kernel is supposed to provide zero pages, but here... wait, actually the failure says the program printed "error\n" for empty input.
+
+Let's trace: empty input. read_loop: x20 = x26 (inbuf), x27 = inbuf+65536. First iteration: `cmp x20, x27; b.eq read_done` — not equal, so we do a read. read returns 0 at EOF presumably (or... actually with empty stdin, read should return 0 immediately). `cbz x0, read_done`. Then read_done: x21 = x20 = x26. x20 = x26.
+
+line_loop: x23=0, x22=x25. token_loop: cmp x20, x21; b.eq line_end. Should be equal! So line_end. x23=0, stack diff = 0, cmp x3, #8; b.ne emit_err. 
+
+There's the bug! An empty line (zero values on the stack) is an error per the spec: "after the last token, the stack does not hold exactly one value (this includes a line with no tokens, e.g. an empty line)". So `error\n` for the empty line is correct per spec... but the test says empty input should produce NO output.
+
+Wait — spec: "Empty input has no lines (prints nothing)". So with 0 bytes of input, there are no lines at all. But the program with x20 == x21 at line_loop immediately goes to line_end, which treats it as an empty line.
+
+Fix: at line_loop start, check if x20 == x21 first — if we're at end of input, exit the loop entirely (go to done), rather than evaluating an empty line. But careful: "the empty remainder after a final newline is not a line". So after processing a newline, if we're at end of input, we're done — that's already handled by next_line: `cmp x20, x21; b.eq done`.
+
+So the only issue is the very first entry into line_loop: we must check for end-of-input before treating it as a line. The fix: move the first check out. In line_loop, at the top: if x20 == x21, go to done (not line_end). Actually, can we just change line_loop's check from `b.eq line_end` to `b.eq done`? Let's check: line_loop is only entered from two places: the start (after read_done) and from nl_done/next_line fallthrough.
+
+Wait — next_line: `cmp x20, x21; b.eq done; b line_loop`. So next_line already checks. Then line_loop is entered with x20 < x21 from next_line. The only problematic entry is the initial entry after read_done, where x20 could equal x21 (empty input).
+
+So changing line_loop's top check from `b.eq line_end` to `b.eq done` fixes it: for non-empty input, the initial entry has x20 < x21; after each line, we enter via next_line which already checked, or via nl_done/skip_rest→line_end which are followed by next_line... wait, let me recheck the flow.
+
+Actually line_end → emit_err or print_num → next_line. next_line checks x20 == x21 → done, else line_loop. So line_loop is entered from next_line only with x20 < x21, and initially from read_done possibly with x20 == x21 (empty input). Also from nl_done: `add x20, x20, #1; b line_loop` — here x20 could equal x21 after the increment (the newline was the last byte — "the empty remainder after a final newline is not a line"). Hmm! That case: input "5\n" — nl_done increments x20 to x21, then b line_loop with x20 == x21. With the current code, that would emit an error for the empty remainder. But the spec says that's not a line. So the current code has that bug too — but the tests apparently passed for everything except empty... wait, test `empty` is "test run 1 of 46", so other tests may have caught it but the failure was reported for empty. Hmm, actually if other tests had input ending with newline, the current code would print an extra "error\n" at the end. The failure only shows for empty because empty is run 1. So changing line_loop's top check to `b.eq done` fixes both cases: empty input, and input ending with a newline (no phantom trailing error line).
+
+Let me verify nl_done flow with change: "3\n" → line_loop, token '3' parsed, pushed. nl at nl_done: x20++, b line_loop → x20==x21 → done. Output "3\n". Correct.
+
+With empty line inside input: "1 +\n\n2\n" → first line outputs "2\n"; then nl_done: x20 points at second \n, x20++, b line_loop, x20 < x21. line_loop: not equal, proceed to token_loop: byte is \n → nl_done again, x20++, b line_loop → evals empty line → error. Correct per spec.
+
+Also skip_rest when line ends exactly at end of input (no trailing newline): "5 1 +" (no \n): on error path skip_rest: x20==x21 → line_end → emit. Fine. But wait — skip_rest goes to line_end even when x20==x21 due to end of input; that's correct, the line ends.
+
+Also check: what about x20==x21 reached via tok_scan → tok_done? tok_done with x20==x21 means the token ends at end of input — still process the token. Fine.
+
+One more check — the `done` label with flush. Yes.
+
+So the only change: in line_loop, `b.eq line_end` → `b.eq done`.
+
+Double-check that all other previously passing behavior is unchanged. Tests 2..46 passed with this code? "the runs before it passed" — runs 1..? Actually "test run 1 of 46; the runs before it passed" — run 1 failed, runs before it (none) passed. So other tests may not have passed yet; we only know run 1's failure. But logically check other potential bugs anyway:
+
+- read: returns negative on error? Spec says any other syscall/fd stops the program... our read uses fd 0, fine.
+- Output buffer flush thresholds: err uses E_THR = 8184, appending 6 bytes max → 8190 ≤ 8192 fine. num: N_THR=8168, max append: '-' + 19 digits + nl = 21 bytes → 8189 ≤ 8192 fine. But also emit_err path: after print... fine.
+- numbuf printing: for x0 = 0: b.ge, no '-', 82: udiv 0/10 = 0, rem 0 → '0' stored, x0 = 0, cbnz exits. digits "0". Correct.
+- INT64_MIN: neg works. udiv of 2^63 positive fine.
+- eval stack cap 8064 bytes = 1008 slots; line at most 1000 bytes → at most 500 tokens... a line of 1000 bytes could hold at most 1000 single-char literals? Tokens separated... minimum token size 1 char, plus separators: "1 1 1 ..." 1000 bytes → 500 tokens max (each "1 " = 2 bytes). 500 slots needed, have 1008. Fine. Actually even "-9..." literals are longer. Fine.
+
+- Stack overflow guard in lit_parse: `movz x3, #STACK_CAP; add x3, x25, x3; cmp x22, x3; b.hs on_error`. x22 < base+8064 required before push. Fine.
+
+- do_op: `sub x3, x22, x25; cmp x3, #16; b.lt on_error`. Hmm — `cmp x3, #16` with x3 as 64-bit; b.lt fine.
+
+- op_push: `sub x22, x22, #8; str x0, [x22, #-8]` — wait, that stores at x22-16 after subtracting 8? sub x22, x22, #8 then str x0, [x22, #-8] → store at original x22-16. That's wrong! It should store at original x22-8. Let me check: pop semantics: stack grows up; x22 points past top. Push: store at [x22], x22 += 8. The lit_parse push does `str x9, [x22], #8` — correct. But op_push does `sub x22, x22, #8; str x0, [x22, #-8]` — that's push-down semantics, storing below the base of the stack! That's a bug: after operators, values get stored below eval_stack, and subsequent `ldr x1, [x22, #-8]` reads... hmm, then do_op pops from [x22, #-8] and [x22, #-16]. Inconsistent semantics.
+
+Wait, this would break everything — e.g. "3 4 +": push 3 at x25, x22 = x25+8. push 4 at x25+8, x22 = x25+16. do_op: x3 = 16, not < 16, ok. ldr x1, [x22, #-8] = 4 (b), ldr x0, [x22, #-16] = 3 (a). add → 7. op_push: x22 -= 8 → x25+8; str [x22, #-8] = [x25] = 7. Now x22 = x25+8 but the value is at x25. Stack pointer inconsistent! Next token: do_op needs x3 = x22-x25 = 8 < 16 → error. But "3 4 +" should give 7!
+
+But the example test "5 1 2 + 4 * + 3 -" → 14 apparently... we don't know it passed. The reported failing test is only `empty`. Hmm, "the runs before it passed" — run 1 is the first. So maybe subsequent runs would also fail. Regardless, op_push semantics are wrong: it mixes. After do_op, x22 should decrease by 8 (popping two, pushing one: net -8) and the value stored at new x22... with grow-up semantics: pop two → x22 -= 16; push → store [x22], x22 += 8. Net: x22 -= 8, value at [new x22].
+
+Current code: x22 -= 8, store at [x22, #-8] — value at new_x22 - 8, and x22 points past it. Wrong. But subsequent reads ldr [x22, #-8] — reads the value... but stack depth x22-x25 is off by 8. E.g. "3 4 +": after op, value at x25, x22 = x25+8, depth 8. do_op on next op: ldr x1 = [x25] = 7, ldr x0 = [x25-8] — below stack — reads stale/garbage. And depth check passes. So "3 4 +" → 7 printed... let's check line_end: x3 = x22-x25 = 8 → ok, ldr x0, [x25] = 7 → prints "7". For single-op lines it coincidentally works! But "3 4 + 5 *": after "+", value 7 at x25, x22=x25+8. Then 5 pushed at [x22]=x25+8, x22=x25+16. do_op: x3=16 ok. b = [x25+8] = 5, a = [x25] = 7. 35. op_push: x22=x25+8, store [x25] = 35. line_end: depth 8, ldr [x25] = 35. Correct! Because after op_push with store at [x22,#-8]... wait I computed x22 = x25+8 after sub, store at [x25]. Hmm.
+
+Let me redo op_push carefully: op_push: `sub x22, x22, #8` then `str x0, [x22, #-8]`. If x22 = x25+16 before: after sub, x22 = x25+8; store at x22-8 = x25. So value at x25, x22 = x25+8. So the invariant "x22 points past top, top at x22-8" is violated: the value is at x22-8 = x25 and x22 = x25+8 — actually top at x22-8 = x25... x22 = x25+8 means top should be at x25. Yes it is! So invariant holds: value at x22-8, x22 points past it. 
+
+Wait, I made an arithmetic error. x22 = x25+8 after sub; [x22, #-8] = [x25] = new x22 - 8. So top = x22-8. Invariant holds! So op_push: pop two (conceptually), push one at new top, x22 = old_x22 - 8... but store at old_x22 - 16. New x22 = old - 8, top at old - 16 = new - 8. Consistent! OK, my earlier confusion: I said "str [x22,#-8] = [x25] After sub x22=x25+8" → x25+8-8 = x25. And x22 = x25+8, top = x22-8 = x25. Consistent. Good, op_push is correct with grow-up semantics.
+
+OK so op_push is fine. Let me re-verify "3 4 +": push 3: x22 = x25+8, [x25]=3. push 4: x22 = x25+16, [x25+8]=4. do_op: depth 16 ok, b=[x25+8]=4, a=[x25]=3 → 7. op_push: x22 = x25+8, [x25] = 7. line_end: depth 8, print 7. 
+
+Now back to the only known failure: empty input. Fix: line_loop's `b.eq line_end` → `b.eq done`.
+
+Check other tests for phantom trailing error: input ending with "\n" — nl_done → line_loop → now goes done. Previously it would evaluate an empty phantom line → error. That likely failed other runs too but let's just fix.
+
+Also `b line_loop` from nl_done and the sep paths — with the change, line_loop handles x20==x21 → done. Good, that also correctly handles "empty remainder after final newline".
+
+Any other latent issues? skip_rest → line_end when input ends without newline after an error: spec: "if the input does not end with a newline, the bytes after the last newline form one more, final line" — that line errored, output error. Correct.
+
+line_end reached via tok_scan end-of-input with a token being processed: fine.
+
+Check `sep` and `nl_done` handle x20 correctly. Fine.
+
+Check flush preserves x0-x2, x8 — stp/ldp in right order: push x0,x1; push x2,x8; pop x2,x8; pop x0,x1. Correct. bl flush clobbers x30 — fine, saved.
+
+Check emit_err buffer threshold: cbz x19... flush checks x19 != 0. Fine.
+
+Check print_num when output buffer near full: threshold 8168, max append 21 → 8189 < 8192. Fine. err: 8184+6=8190. Fine.
+
+Check reading loop: reads into inbuf up to 65536. Input at most 65536 bytes; if exactly 65536 bytes, the loop fills it and then x20==x27 → read_done without a final read returning 0. Fine. If input larger... spec says at most 65536, fine.
+
+One more: token length 18 max; max literal "-9223372036854775808" is 20 chars: '-' + 19 digits. But spec: a literal is `-` followed by 1 to 18 digits. "-9223372036854775808" has 19 digits → invalid per spec! Hmm, but output of -9223372036854775808 must print correctly — that arises from overflow, e.g. `-9223372036854775807 - 1`. Input literals: max 18 digits. Parse: `cmp x5, #18; b.gt on_error` — 18 digits allowed, 19 rejected. Correct: 18 digits max value 999999999999999999 < 2^63. neg fine.
+
+Check that 19-digit check happens before digit scan: yes.
+
+Output for error: exactly "error\n" — 6 bytes: e,r,r,o,r,\n. Correct.
+
+Also `or_done` label — fine.
+
+Double check `line_end` after skip_rest when the error occurred mid-line and x20 points at a newline: skip_rest consumes until it reads \n (consuming it) then b line_end. Good — the \n is consumed, next_line proceeds.
+
+But wait — a subtle case in skip_rest: error found at tok_done? No — errors are found at: single char not operator (on_error, x20 at token end), lit_parse errors (x20 at token end), op errors (x20 at token end), stack overflow (token end). In all cases x20 points at the token's end (separator or newline or input end). skip_rest consumes until \n inclusive or input end. Good.
+
+However — the stack overflow check in lit_parse: happens before push but after parse — good, but note x22 might already contain pushed values; on_error just abandons the stack; fine since next line resets.
+
+Now also check `done` label placement: done: bl flush; exit. Since flush resets nothing problematic. But wait — with the change, line_loop → done directly skips the x23 reset etc. Fine.
+
+One more consideration: `next_line` does `cmp x20, x21; b.eq done; b line_loop` — with line_loop also checking, redundant but harmless.
+
+Also check the initial `mov x19, #0` etc. Fine.
+
+Also `movz x27, #1, lsl #16` = 65536. Fine. `add x27, x26, x27` fine.
+
+Also check parse of tokens like "1a" — 2 chars → lit_parse: no '-', digit scan: '1' ok, 'a' - 48 = 49 > 9 → on_error. Correct. "+5" → 2 chars → lit_parse: '+' not minus; digits: '+'-48 = underflow → large → error. Correct. "--3" → lit_parse: first '-' → x7 = x4+1, neg=1; digits: '-'-48... '-' = 45, 45-48 = -3 as unsigned byte → w6 = 0xFD? sub w6, w6, #48: 45-48 = -3 → w6 = 0xFFFFFFFD → cmp #9, b.hi → error. Correct.
+
+Token with 0x0D etc: goes to lit_parse digit scan → error. Correct.
+
+Empty line between newlines: handled → error. Correct per spec.
+
+Now, apply the single fix.// rpn: evaluate one RPN expression per input line (freestanding AArch64 Linux)
+.globl _start
+.text
+
+.equ SYS_READ,  63
+.equ SYS_WRITE, 64
+.equ SYS_EXIT,  93
+
+.equ CSPACE, 32
+.equ CTAB,   9
+.equ CNL,    10
+.equ CPLUS,  43
+.equ CMINUS, 45
+.equ CMUL,   42
+.equ CDIV,   47
+.equ CMOD,   37
+.equ CDIG0,  48
+
+.equ INBUF_SZ,  65536
+.equ OUTBUF_SZ, 8192
+.equ STACK_CAP, 8064        // 1008 slots * 8 bytes
+.equ E_THR,     8184        // OUTBUF_SZ - 8
+.equ N_THR,     8168        // OUTBUF_SZ - 24
+
+// register plan:
+// x19 out_len  x20 in ptr  x21 in end  x22 eval stack ptr
+// x23 error flag  x24 outbuf  x25 stack base  x26 inbuf
+
+_start:
+    adrp    x24, outbuf
+    add     x24, x24, :lo12:outbuf
+    adrp    x25, eval_stack
+    add     x25, x25, :lo12:eval_stack
+    adrp    x26, inbuf
+    add     x26, x26, :lo12:inbuf
+    mov     x19, #0
+
+    // read all of stdin into inbuf
+    movz    x27, #1, lsl #16   // 65536
+    add     x27, x26, x27      // inbuf end
+    mov     x20, x26
+read_loop:
+    cmp     x20, x27
+    b.eq    read_done
+    mov     x0, #0             // fd 0
+    mov     x1, x20
+    sub     x2, x27, x20
+    mov     x8, #SYS_READ
+    svc     #0
+    cbz     x0, read_done
+    add     x20, x20, x0
+    b       read_loop
+read_done:
+    mov     x21, x20           // input end
+    mov     x20, x26
+
+line_loop:
+    mov     x23, #0            // error flag
+    mov     x22, x25           // reset eval stack
+    cmp     x20, x21
+    b.eq    done               // end of input: no more lines (empty
+                                       // input has no lines, and the
+                                       // remainder after a final newline
+                                       // is not a line)
+token_loop:
+    cmp     x20, x21
+    b.eq    line_end
+    ldrb    w0, [x20]
+    cmp     w0, #CNL
+    b.eq    nl_done
+    cmp     w0, #CSPACE
+    b.eq    sep
+    cmp     w0, #CTAB
+    b.eq    sep
+    // token starts at x20; scan to its end
+    mov     x4, x20
+tok_scan:
+    cmp     x20, x21
+    b.eq    tok_done
+    ldrb    w0, [x20]
+    cmp     w0, #CNL
+    b.eq    tok_done
+    cmp     w0, #CSPACE
+    b.eq    tok_done
+    cmp     w0, #CTAB
+    b.eq    tok_done
+    add     x20, x20, #1
+    b       tok_scan
+tok_done:
+    sub     x5, x20, x4        // token length
+    cmp     x5, #1
+    b.ne    lit_parse
+    ldrb    w6, [x4]
+    cmp     w6, #CPLUS
+    b.eq    do_op
+    cmp     w6, #CMINUS
+    b.eq    do_op
+    cmp     w6, #CMUL
+    b.eq    do_op
+    cmp     w6, #CDIV
+    b.eq    do_op
+    cmp     w6, #CMOD
+    b.eq    do_op
+    b       on_error           // single char, not an operator
+
+// ---- integer literal parse: token [x4, x20) ----
+lit_parse:
+    mov     x7, x4             // digit pointer
+    mov     x8, #0             // negative flag
+    ldrb    w6, [x4]
+    cmp     w6, #CMINUS
+    b.ne    3f
+    add     x7, x7, #1
+    mov     x8, #1
+3:  sub     x5, x20, x7        // digit count
+    cbz     x5, on_error       // no digits (lone '-' handled earlier)
+    cmp     x5, #18
+    b.gt    on_error
+    mov     x9, #0             // value
+    mov     x10, #10
+4:  cmp     x7, x20
+    b.hs    5f
+    ldrb    w6, [x7], #1
+    sub     w6, w6, #CDIG0
+    cmp     w6, #9
+    b.hi    on_error
+    mul     x9, x9, x10
+    add     x9, x9, x6
+    b       4b
+5:  cbz     x8, 6f
+    neg     x9, x9
+6:  movz    x3, #STACK_CAP
+    add     x3, x25, x3
+    cmp     x22, x3
+    b.hs    on_error           // stack overflow guard
+    str     x9, [x22], #8
+    b       token_loop
+
+// ---- operators: w6 holds the operator char ----
+do_op:
+    sub     x3, x22, x25
+    cmp     x3, #16
+    b.lt    on_error           // fewer than two values
+    ldr     x1, [x22, #-8]     // b
+    ldr     x0, [x22, #-16]    // a
+    cmp     w6, #CPLUS
+    b.eq    op_add
+    cmp     w6, #CMINUS
+    b.eq    op_sub
+    cmp     w6, #CMUL
+    b.eq    op_mul
+    cmp     w6, #CDIV
+    b.eq    op_div
+    b       op_mod
+op_add:
+    add     x0, x0, x1
+    b       op_push
+op_sub:
+    sub     x0, x0, x1
+    b       op_push
+op_mul:
+    mul     x0, x0, x1
+    b       op_push
+op_div:
+    cbz     x1, on_error
+    movz    x3, #0x8000, lsl #48
+    cmp     x0, x3
+    b.ne    1f
+    cmn     x1, #1             // b == -1 ?
+    b.eq    on_error
+1:  sdiv    x0, x0, x1
+    b       op_push
+op_mod:
+    cbz     x1, on_error
+    movz    x3, #0x8000, lsl #48
+    cmp     x0, x3
+    b.ne    2f
+    cmn     x1, #1
+    b.eq    on_error
+2:  sdiv    x3, x0, x1
+    mul     x3, x3, x1
+    sub     x0, x0, x3
+    b       op_push
+op_push:
+    sub     x22, x22, #8
+    str     x0, [x22, #-8]
+    b       token_loop
+
+// ---- error on this line: ignore the rest ----
+on_error:
+    mov     x23, #1
+skip_rest:
+    cmp     x20, x21
+    b.eq    line_end
+    ldrb    w0, [x20], #1
+    cmp     w0, #CNL
+    b.ne    skip_rest
+    b       line_end
+
+nl_done:
+    add     x20, x20, #1
+    b       line_loop
+sep:
+    add     x20, x20, #1
+    b       token_loop
+
+// ---- end of line: emit result or error ----
+line_end:
+    cbnz    x23, emit_err
+    sub     x3, x22, x25
+    cmp     x3, #8
+    b.ne    emit_err           // stack must hold exactly one value
+    ldr     x0, [x25]
+    b       print_num
+
+emit_err:
+    movz    x3, #E_THR
+    cmp     x19, x3
+    b.lt    7f
+    bl      flush
+7:  adrp    x1, err_str
+    add     x1, x1, :lo12:err_str
+    mov     x5, #6
+71: ldrb    w2, [x1], #1
+    strb    w2, [x24, x19]
+    add     x19, x19, #1
+    sub     x5, x5, #1
+    cbnz    x5, 71b
+    b       next_line
+
+// ---- print x0 as signed decimal + newline ----
+print_num:
+    movz    x3, #N_THR
+    cmp     x19, x3
+    b.lt    80f
+    bl      flush
+80: adrp    x1, numbuf
+    add     x1, x1, :lo12:numbuf
+    add     x1, x1, #32        // one past end
+    cmp     x0, #0
+    b.ge    81f
+    mov     w2, #45            // '-'
+    strb    w2, [x24, x19]
+    add     x19, x19, #1
+    neg     x0, x0             // magnitude (works for INT64_MIN)
+81: mov     x10, #10
+82: udiv    x2, x0, x10
+    mul     x3, x2, x10
+    sub     x3, x0, x3         // remainder
+    add     w3, w3, #48
+    sub     x1, x1, #1
+    strb    w3, [x1]
+    mov     x0, x2
+    cbnz    x0, 82b
+    adrp    x3, numbuf
+    add     x3, x3, :lo12:numbuf
+    add     x3, x3, #32
+83: cmp     x1, x3
+    b.hs    84f
+    ldrb    w2, [x1], #1
+    strb    w2, [x24, x19]
+    add     x19, x19, #1
+    b       83b
+84: mov     w2, #CNL
+    strb    w2, [x24, x19]
+    add     x19, x19, #1
+    b       next_line
+
+next_line:
+    cmp     x20, x21
+    b.eq    done
+    b       line_loop
+
+done:
+    bl      flush
+    mov     x0, #0
+    mov     x8, #SYS_EXIT
+    svc     #0
+
+// ---- flush output buffer (preserves x0, x1, x2, x8) ----
+flush:
+    stp     x29, x30, [sp, #-16]!
+    stp     x0, x1, [sp, #-16]!
+    stp     x2, x8, [sp, #-16]!
+    cbz     x19, 90f
+    mov     x0, #1
+    mov     x1, x24
+    mov     x2, x19
+    mov     x8, #SYS_WRITE
+    svc     #0
+    mov     x19, #0
+90: ldp     x2, x8, [sp], #16
+    ldp     x0, x1, [sp], #16
+    ldp     x29, x30, [sp], #16
+    ret
+
+.section .rodata
+err_str:
+    .ascii "error\n"
+
+.section .bss
+.balign 16
+inbuf:
+    .zero INBUF_SZ
+.balign 16
+outbuf:
+    .zero OUTBUF_SZ
+.balign 8
+numbuf:
+    .zero 32
+.balign 8
+eval_stack:
+    .zero STACK_CAP

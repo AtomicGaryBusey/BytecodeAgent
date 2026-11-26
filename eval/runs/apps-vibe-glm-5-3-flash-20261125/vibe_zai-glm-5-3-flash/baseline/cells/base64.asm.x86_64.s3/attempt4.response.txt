@@ -1,0 +1,265 @@
+Analyzing the failure: "Man" produces "TWFu" (4 chars), and the loop hits `cmp r15d, 76 / jne .enc_loop` — since r15d is 4, not 76, no newline is written because the fall-through path is the newline case (when jne not taken). The logic is inverted/broken.
+
+Let me restructure the main loop cleanly:
+
+```
+.group:
+    # if >=3 bytes remain, encode 3 -> 4 chars, append to line counter
+    ...
+    add r15d, 4
+    cmp r15d, 76
+    jne .group        # line not full, continue
+    # line full: must write newline BEFORE next group, unless input is exhausted
+    cmp rsi_next, r8  # wait — need to know if more input remains
+```
+
+The trick: when line reaches 76 chars, we need a newline before encoding the next group, but only if there's more input. And at the very end (tail), after final characters, a newline always.
+
+Cleaner approach: track line counter; after encoding a group and reaching 76, if more input remains (rsi < r8), write newline and reset counter before continuing. At tail end, write newline always.
+
+But wait: full-group boundary — the last group may be full (rsi reaches r8 exactly after 3-byte groups). Then the tail code handles newline. So:
+
+Main loop:
+```
+.enc_loop:
+    lea rax, [rsi+3]
+    cmp rax, r8
+    ja .tail
+    # encode 3 bytes -> 4 chars, add r14, rsi += 3
+    add r15d, 4
+    cmp r15d, 76
+    jne .enc_loop
+    # line full
+    cmp rsi, r8
+    jae .done     # input exhausted: final newline handled by tail... but wait, tail would print another newline
+```
+
+Hmm, `.done` writes final newline always. If input length is a multiple of 3 and of 19 groups (57 bytes), encoded is 76 chars, and we should print exactly one newline after that. If we jae .done in the full-line case, .done writes one newline — but wait, per spec: "Never print an empty line: if the encoded text length is a multiple of 76, the output ends right after that line's newline." So 57 bytes: one line of 76 + newline. That works if .done writes the final newline.
+
+But what if line is full AND more input remains (58 bytes): write newline, reset, continue. And if input ends mid-line, .done writes final newline. And if input ends exactly at 76 (57 bytes), only one newline.
+
+So restructure:
+
+```
+.enc_loop:
+    lea rax, [rsi + 3]
+    cmp rax, r8
+    ja .tail
+    # encode 4 chars
+    add r15d, 4
+    add rsi, 3
+    cmp r15d, 76
+    jne .enc_loop
+    # line full
+    cmp rsi, r8
+    jae .done            # exactly done: .done emits final newline
+    mov byte ptr [r14], 10
+    inc r14
+    xor r15d, r15d
+    jmp .enc_loop
+
+.tail:
+    cmp rsi, r8
+    jae .done
+    # encode 1 or 2 bytes
+    ...
+    # then fall through to .done which writes final newline
+.done:
+    mov byte ptr [r14], 10
+    inc r14
+    # write
+```
+
+Wait but .done writes a newline even when output is empty — guarded by empty-input check at start. Also, the write loop must handle partial writes.
+
+Also check tail code (2 bytes / 1 byte) from previous attempt — verify correctness.
+
+Two bytes case: v = b0<<8 | b1 (16 bits). Chars: t0 = v>>10 & 63, t1 = v>>4 & 63, t2 = (v & 15)<<2. Previous code used edi = eax>>10 — but eax holds b0<<8|b1, so eax>>10 gives b0>>2, then &63 gives top 6 bits of v (v is 16 bits, >>10 keeps 6 bits). Then `and edx, 63` — previous code had `shr edx, 10` without mask; correct since v < 2^16, v>>10 < 64. OK. t1 = eax>>4 & 63 — correct. t2: eax & 15, shl 2 — correct. Assemble little-endian dword: t0 | t1<<8 | t2<<16 | 0x3D<<24. Correct for memory layout.
+
+One byte: t0 = b>>2, t1 = (b&3)<<4, then "==" at positions 2,3: or edx, 0x3D3D0000. Correct.
+
+Now, in my restructure, in the 3-byte loop I had `cmp r15d, 76` checking — the group is exactly 4 chars so r15d increments by 4 and hits 76 exactly (76 = 4*19). Good, `jne .enc_loop`.
+
+But wait — one subtle bug: in the full loop I check `cmp rax, r8; ja .tail` where rax = rsi+3. If rsi+3 > r8, tail. If rsi+3 == r8, encode and rsi becomes r8. Good.
+
+The .done write: partial writes handled — but note the whole output at most ceil(49152/3)*4 = 65,536 chars + newlines = 65536 + 858 ≈ 66,395. OUT_CAP 70000 OK.
+
+Also write loop: previous had `add rsi, rax; sub rdx, rax; jnz .wloop` — but the write syscall not always writes all; loop handles it. But `rax` could be negative on error; ignore, per problem errors don't happen.
+
+Also fix: read loop condition `test eax, eax; jle` — reading errors treat as EOF; fine. But better `jle 2f`: -1 error → treated as end. OK.
+
+One more issue: read loop `lea rsi, [rip + inbuf]` each iteration, add r12 — fine.
+
+But wait — the .done path: if input had a full final line (rsi reaches r8 exactly at line full), we jump to .done which writes ONE newline. And the ".wloop" writes whole buffer. Good.
+
+But there is a subtle problem: what if the input ends with full groups but the last line is not full (e.g., 3 bytes: "TWFu", 4 chars, r15d=4, then loop: rsi==r8, rsi+3 > r8 → tail; tail: rsi == r8 → jae .done → final newline). Output = "TWFu\n". Correct!
+
+Now let me also double check the .enc_loop newline handling: what if line full and rsi < r8: newline written, continue. Correct.
+
+Rewrite the whole program:
+- .enc_loop encodes 4 chars from 3 bytes, incrementing pointers.
+- When r15d reaches 76: if more input (rsi < r8), write newline, reset r15d, loop; else jump .done.
+- .tail handles 1-2 byte remainder.
+- .done writes final newline always (guarded: only reached when output nonempty).
+
+Wait — could .done be reached with r15d == 0 and empty output? Empty input jumps .exit0 early. So .done always has at least 4 chars. Good.
+
+Write the program..globl _start
+
+.equ SYS_read, 0
+.equ SYS_write, 1
+.equ SYS_exit_group, 231
+.equ IN_CAP, 49152
+.equ OUT_CAP, 70000
+
+.section .rodata
+alphabet:
+.ascii "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+.section .bss
+.align 8
+inbuf:
+.zero IN_CAP
+outbuf:
+.zero OUT_CAP
+
+.section .text
+_start:
+    # read all of stdin into inbuf
+    xor r12d, r12d                      # total bytes read
+1:  lea rsi, [rip + inbuf]
+    add rsi, r12
+    xor edi, edi                        # fd 0
+    mov edx, IN_CAP
+    sub rdx, r12                        # remaining capacity
+    xor eax, eax                        # SYS_read
+    syscall
+    test eax, eax
+    jle 2f                              # 0 (end of input, or error) -> done reading
+    add r12, rax
+    # if buffer full, stop reading (input is at most IN_CAP)
+    cmp r12, IN_CAP
+    jae 2f
+    jmp 1b
+2:
+    test r12, r12
+    jz .exit0                           # empty input: print nothing
+
+    lea r10, [rip + alphabet]
+    lea rsi, [rip + inbuf]
+    lea r8, [rsi + r12]                 # input end
+    lea r14, [rip + outbuf]             # output pointer
+    xor r15d, r15d                      # characters on current line
+
+.enc_loop:
+    lea rax, [rsi + 3]
+    cmp rax, r8
+    ja .tail                            # fewer than 3 bytes remain
+
+    # full group of 3 bytes -> 4 characters
+    movzx eax, byte ptr [rsi]           # b0
+    movzx ecx, byte ptr [rsi + 1]       # b1
+    movzx edx, byte ptr [rsi + 2]       # b2
+    shl eax, 8
+    or eax, ecx
+    shl eax, 8
+    or eax, edx                         # v = b0<<16 | b1<<8 | b2
+    mov r9d, eax
+    shr r9d, 18
+    movzx r9d, byte ptr [r10 + r9]      # t0
+    mov r11d, eax
+    shr r11d, 12
+    and r11d, 63
+    movzx r11d, byte ptr [r10 + r11]    # t1
+    shl r11d, 8
+    or r9d, r11d
+    mov r11d, eax
+    shr r11d, 6
+    and r11d, 63
+    movzx r11d, byte ptr [r10 + r11]    # t2
+    shl r11d, 16
+    or r9d, r11d
+    and eax, 63
+    movzx eax, byte ptr [r10 + rax]     # t3
+    shl eax, 24
+    or eax, r9d
+    mov dword ptr [r14], eax
+    add r14, 4
+    add rsi, 3
+    add r15d, 4
+    cmp r15d, 76
+    jne .enc_loop                       # line not full yet: keep encoding
+
+    # line has exactly 76 characters
+    cmp rsi, r8
+    jae .done                           # input exhausted: the final newline ends this line
+    mov byte ptr [r14], 10              # more input: end this line with a newline
+    inc r14
+    xor r15d, r15d
+    jmp .enc_loop
+
+.tail:
+    cmp rsi, r8
+    jae .done                           # no bytes left: input was a multiple of 3
+    movzx eax, byte ptr [rsi]           # b0
+    inc rsi
+    cmp rsi, r8
+    je .one
+
+    # two bytes -> 3 characters + '='
+    movzx ecx, byte ptr [rsi]           # b1
+    shl eax, 8
+    or eax, ecx                         # v = b0<<8 | b1
+    mov edx, eax
+    shr edx, 10
+    movzx edx, byte ptr [r10 + rdx]     # t0
+    mov r9d, eax
+    shr r9d, 4
+    and r9d, 63
+    movzx r9d, byte ptr [r10 + r9]      # t1
+    shl r9d, 8
+    or edx, r9d
+    and eax, 15
+    shl eax, 2
+    movzx eax, byte ptr [r10 + rax]     # t2
+    shl eax, 16
+    or edx, eax
+    or edx, 0x3D000000                  # '=' in last position
+    mov dword ptr [r14], edx
+    jmp .tail_done
+
+.one:
+    # one byte -> 2 characters + '=='
+    mov edx, eax
+    shr edx, 2
+    movzx edx, byte ptr [r10 + rdx]     # t0
+    and eax, 3
+    shl eax, 4
+    movzx eax, byte ptr [r10 + rax]     # t1
+    shl eax, 8
+    or edx, eax
+    or edx, 0x3D3D0000                  # "==" in the last two positions
+    mov dword ptr [r14], edx
+
+.tail_done:
+    add r14, 4
+
+.done:
+    mov byte ptr [r14], 10              # final newline
+    inc r14
+
+    lea rsi, [rip + outbuf]
+    mov rdx, r14
+    sub rdx, rsi                        # total output length
+    mov edi, 1                          # fd 1
+.wloop:
+    mov eax, SYS_write
+    syscall
+    add rsi, rax
+    sub rdx, rax
+    jnz .wloop
+
+.exit0:
+    xor edi, edi
+    mov eax, SYS_exit_group
+    syscall

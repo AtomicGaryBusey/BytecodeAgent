@@ -1,0 +1,499 @@
+.text
+.globl _start
+
+// ---- register convention ----
+// x20 = input buffer base
+// x21 = current position (global)
+// x22 = input length
+// x19, x9, x10, ... scratch
+// callees preserve x20, x22; x21 is shared and advances
+
+// ---- system call wrappers ----
+sys_read:
+        mov     x8, #63
+        svc     #0
+        ret
+
+sys_write:
+        mov     x8, #64
+        svc     #0
+        ret
+
+sys_exit:
+        mov     x8, #93
+        svc     #0
+
+// ---- _start: read all of stdin, then parse ----
+_start:
+        adrp    x20, buf
+        add     x20, x20, :lo12:buf
+        mov     x21, #0
+read_loop:
+        movz    x23, #1
+        lsl     x23, x23, #16          // x23 = 65536
+        sub     x2, x23, x21           // space left in buf
+        cmp     x2, #0
+        b.gt    r_have
+        // buffer full: read into small scratch area (input promised <= 65536)
+        adrp    x1, scratch
+        add     x1, x1, :lo12:scratch
+        mov     x2, #16
+        b       r_read
+r_have:
+        add     x1, x20, x21
+r_read:
+        mov     x0, #0                 // fd 0
+        bl      sys_read
+        cmp     x0, #0
+        b.eq    input_done
+        add     x21, x21, x0
+        b       read_loop
+
+input_done:
+        mov     x22, x21               // len
+        mov     x21, #0
+        bl      skip_ws
+        bl      parse_value
+        bl      skip_ws
+        cmp     x21, x22
+        b.ne    error_path
+        b       ok_path
+
+// ---- skip whitespace ----
+skip_ws:
+        cmp     x21, x22
+        b.hs    sw_done
+        ldrb    w9, [x20, x21]
+        cmp     w9, #0x20
+        b.eq    sw_adv
+        cmp     w9, #0x09
+        b.eq    sw_adv
+        cmp     w9, #0x0a
+        b.eq    sw_adv
+        cmp     w9, #0x0d
+        b.eq    sw_adv
+        b       sw_done
+sw_adv:
+        add     x21, x21, #1
+        b       skip_ws
+sw_done:
+        ret
+
+// ---- parse one value at x21 ----
+parse_value:
+        stp     x29, x30, [sp, #-16]!
+        cmp     x21, x22
+        b.hs    pv_err
+        ldrb    w9, [x20, x21]
+        cmp     w9, #0x7b              // '{'
+        b.eq    pv_obj
+        cmp     w9, #0x5b              // '['
+        b.eq    pv_arr
+        cmp     w9, #0x22              // '"'
+        b.eq    pv_str
+        cmp     w9, #0x74              // 't'
+        b.eq    pv_true
+        cmp     w9, #0x66              // 'f'
+        b.eq    pv_false
+        cmp     w9, #0x6e              // 'n'
+        b.eq    pv_null
+        cmp     w9, #0x2d              // '-'
+        b.eq    pv_num
+        sub     w10, w9, #0x30
+        cmp     w10, #9
+        b.ls    pv_num
+pv_err:
+        ldp     x29, x30, [sp], #16
+        b       error_path
+pv_obj:
+        bl      parse_object
+        ldp     x29, x30, [sp], #16
+        ret
+pv_arr:
+        bl      parse_array
+        ldp     x29, x30, [sp], #16
+        ret
+pv_str:
+        bl      parse_string
+        ldp     x29, x30, [sp], #16
+        ret
+pv_true:
+        bl      parse_true
+        ldp     x29, x30, [sp], #16
+        ret
+pv_false:
+        bl      parse_false
+        ldp     x29, x30, [sp], #16
+        ret
+pv_null:
+        bl      parse_null
+        ldp     x29, x30, [sp], #16
+        ret
+pv_num:
+        bl      parse_number
+        ldp     x29, x30, [sp], #16
+        ret
+
+// ---- object: '{' ws ('}' | member (ws ',' ws member)* ws '}') ----
+parse_object:
+        stp     x29, x30, [sp, #-16]!
+        bl      skip_ws
+        add     x21, x21, #1           // consume '{'
+        bl      skip_ws
+        cmp     x21, x22
+        b.hs    error_path
+        ldrb    w9, [x20, x21]
+        cmp     w9, #0x7d              // '}'
+        b.eq    o_close
+        cmp     w9, #0x22              // member starts with '"'
+        b.ne    error_path
+o_first:
+        bl      parse_string
+        bl      skip_ws
+        cmp     x21, x22
+        b.hs    error_path
+        ldrb    w9, [x20, x21]
+        cmp     w9, #0x3a              // ':'
+        b.ne    error_path
+        add     x21, x21, #1
+        bl      skip_ws
+        bl      parse_value
+        bl      skip_ws
+        cmp     x21, x22
+        b.hs    error_path
+        ldrb    w9, [x20, x21]
+        cmp     w9, #0x2c              // ','
+        b.eq    o_next
+        cmp     w9, #0x7d              // '}'
+        b.eq    o_close
+        b       error_path
+o_next:
+        add     x21, x21, #1
+        bl      skip_ws
+        cmp     x21, x22
+        b.hs    error_path
+        ldrb    w9, [x20, x21]
+        cmp     w9, #0x22
+        b.ne    error_path
+        b       o_first
+o_close:
+        add     x21, x21, #1
+        ldp     x29, x30, [sp], #16
+        ret
+
+// ---- array: '[' ws (']' | value (ws ',' ws value)* ws ']') ----
+parse_array:
+        stp     x29, x30, [sp, #-16]!
+        bl      skip_ws
+        add     x21, x21, #1           // consume '['
+        bl      skip_ws
+        cmp     x21, x22
+        b.hs    error_path
+        ldrb    w9, [x20, x21]
+        cmp     w9, #0x5d              // ']'
+        b.eq    a_close
+a_loop:
+        bl      parse_value
+        bl      skip_ws
+        cmp     x21, x22
+        b.hs    error_path
+        ldrb    w9, [x20, x21]
+        cmp     w9, #0x2c              // ','
+        b.eq    a_next
+        cmp     w9, #0x5d              // ']'
+        b.eq    a_close
+        b       error_path
+a_next:
+        add     x21, x21, #1
+        bl      skip_ws
+        b       a_loop
+a_close:
+        add     x21, x21, #1
+        ldp     x29, x30, [sp], #16
+        ret
+
+// ---- string ----
+parse_string:
+        add     x21, x21, #1           // consume '"'
+ps_loop:
+        cmp     x21, x22
+        b.hs    error_path
+        ldrb    w9, [x20, x21]
+        cmp     w9, #0x22              // closing '"'
+        b.eq    ps_done
+        cmp     w9, #0x5c              // '\'
+        b.eq    ps_esc
+        cmp     w9, #0x20
+        b.lo    error_path             // control bytes are errors
+        add     x21, x21, #1
+        b       ps_loop
+ps_done:
+        add     x21, x21, #1
+        ret
+ps_esc:
+        add     x21, x21, #1           // consume '\'
+        cmp     x21, x22
+        b.hs    error_path
+        ldrb    w9, [x20, x21]
+        cmp     w9, #0x22
+        b.eq    ps_eok
+        cmp     w9, #0x5c
+        b.eq    ps_eok
+        cmp     w9, #0x2f              // '/'
+        b.eq    ps_eok
+        cmp     w9, #0x62              // 'b'
+        b.eq    ps_eok
+        cmp     w9, #0x66              // 'f'
+        b.eq    ps_eok
+        cmp     w9, #0x6e              // 'n'
+        b.eq    ps_eok
+        cmp     w9, #0x72              // 'r'
+        b.eq    ps_eok
+        cmp     w9, #0x74              // 't'
+        b.eq    ps_eok
+        cmp     w9, #0x75              // 'u'
+        b.eq    ps_u
+        b       error_path
+ps_eok:
+        add     x21, x21, #1
+        b       ps_loop
+ps_u:
+        add     x21, x21, #1           // consume 'u'
+        mov     x19, #4
+ps_hex:
+        cmp     x21, x22
+        b.hs    error_path
+        ldrb    w9, [x20, x21]
+        sub     w10, w9, #0x30         // '0'-'9'
+        cmp     w10, #9
+        b.ls    ps_hok
+        sub     w10, w9, #0x41         // 'A'-'F'
+        cmp     w10, #5
+        b.ls    ps_hok
+        sub     w10, w9, #0x61         // 'a'-'f'
+        cmp     w10, #5
+        b.ls    ps_hok
+        b       error_path
+ps_hok:
+        add     x21, x21, #1
+        subs    x19, x19, #1
+        b.ne    ps_hex
+        b       ps_loop
+
+// ---- keyword literals ----
+kw_match:
+        cmp     x21, x22
+        b.hs    error_path
+        ldrb    w9, [x20, x21]
+        cmp     w9, w10
+        b.ne    error_path
+        add     x21, x21, #1
+        ret
+
+parse_true:
+        stp     x29, x30, [sp, #-16]!
+        mov     x10, #0x74
+        bl      kw_match
+        mov     x10, #0x72
+        bl      kw_match
+        mov     x10, #0x75
+        bl      kw_match
+        mov     x10, #0x65
+        bl      kw_match
+        ldp     x29, x30, [sp], #16
+        ret
+
+parse_false:
+        stp     x29, x30, [sp, #-16]!
+        mov     x10, #0x66
+        bl      kw_match
+        mov     x10, #0x61
+        bl      kw_match
+        mov     x10, #0x6c
+        bl      kw_match
+        mov     x10, #0x73
+        bl      kw_match
+        mov     x10, #0x65
+        bl      kw_match
+        ldp     x29, x30, [sp], #16
+        ret
+
+parse_null:
+        stp     x29, x30, [sp, #-16]!
+        mov     x10, #0x6e
+        bl      kw_match
+        mov     x10, #0x75
+        bl      kw_match
+        mov     x10, #0x6c
+        bl      kw_match
+        mov     x10, #0x6c
+        bl      kw_match
+        ldp     x29, x30, [sp], #16
+        ret
+
+// ---- number: '-'? int frac? exp? ----
+// int = '0' | digit19 digits*
+parse_number:
+        ldrb    w9, [x20, x21]
+        cmp     w9, #0x2d              // '-'
+        b.ne    n_int
+        add     x21, x21, #1
+        cmp     x21, x22
+        b.hs    error_path
+n_int:
+        cmp     x21, x22
+        b.hs    error_path
+        ldrb    w9, [x20, x21]
+        sub     w10, w9, #0x30
+        cmp     w10, #9
+        b.hi    error_path
+        add     x21, x21, #1
+        cbz     w10, n_frac            // leading zero: no more int digits
+n_digits:
+        cmp     x21, x22
+        b.hs    n_frac
+        ldrb    w9, [x20, x21]
+        sub     w10, w9, #0x30
+        cmp     w10, #9
+        b.hs    n_frac
+        add     x21, x21, #1
+        b       n_digits
+n_frac:
+        cmp     x21, x22
+        b.hs    n_exp
+        ldrb    w9, [x20, x21]
+        cmp     w9, #0x2e              // '.'
+        b.ne    n_exp
+        add     x21, x21, #1
+        cmp     x21, x22
+        b.hs    error_path
+        ldrb    w9, [x20, x21]
+        sub     w10, w9, #0x30
+        cmp     w10, #9
+        b.hi    error_path
+        add     x21, x21, #1
+n_fdig:
+        cmp     x21, x22
+        b.hs    n_exp
+        ldrb    w9, [x20, x21]
+        sub     w10, w9, #0x30
+        cmp     w10, #9
+        b.hs    n_exp
+        add     x21, x21, #1
+        b       n_fdig
+n_exp:
+        cmp     x21, x22
+        b.hs    n_done
+        ldrb    w9, [x20, x21]
+        cmp     w9, #0x65              // 'e'
+        b.eq    n_e
+        cmp     w9, #0x45              // 'E'
+        b.eq    n_e
+n_done:
+        ret
+n_e:
+        add     x21, x21, #1
+        cmp     x21, x22
+        b.hs    error_path
+        ldrb    w9, [x20, x21]
+        cmp     w9, #0x2b              // '+'
+        b.eq    n_sign
+        cmp     w9, #0x2d              // '-'
+        b.eq    n_sign
+        b       n_edig
+n_sign:
+        add     x21, x21, #1
+n_edig:
+        cmp     x21, x22
+        b.hs    error_path
+        ldrb    w9, [x20, x21]
+        sub     w10, w9, #0x30
+        cmp     w10, #9
+        b.hi    error_path
+        add     x21, x21, #1
+n_edigs:
+        cmp     x21, x22
+        b.hs    n_done
+        ldrb    w9, [x20, x21]
+        sub     w10, w9, #0x30
+        cmp     w10, #9
+        b.hs    n_done
+        add     x21, x21, #1
+        b       n_edigs
+
+// ---- success ----
+ok_path:
+        mov     x0, #1
+        adrp    x1, msg_ok
+        add     x1, x1, :lo12:msg_ok
+        mov     x2, #3
+        bl      sys_write
+        mov     x0, #0
+        bl      sys_exit
+
+// ---- failure: print "error at N\n", exit 1 ----
+error_path:
+        mov     x19, x21               // value to print
+        adrp    x7, digs
+        add     x7, x7, :lo12:digs
+        add     x7, x7, #20
+        mov     x9, #10
+ep_loop:
+        udiv    x10, x19, x9
+        msub    x11, x10, x9, x19
+        add     w11, w11, #0x30
+        sub     x7, x7, #1
+        strb    w11, [x7]
+        mov     x19, x10
+        cbnz    x19, ep_loop
+        // copy "error at "
+        adrp    x5, msg_err_p
+        add     x5, x5, :lo12:msg_err_p
+        adrp    x6, outbuf
+        add     x6, x6, :lo12:outbuf
+        mov     x4, #9
+ep_c1:
+        ldrb    w9, [x5], #1
+        strb    w9, [x6], #1
+        sub     x4, x4, #1
+        cbnz    x4, ep_c1
+        // copy digits (x7 = first digit, x5 = digs + 20)
+        adrp    x5, digs
+        add     x5, x5, :lo12:digs
+        add     x5, x5, #20
+ep_c2:
+        cmp     x5, x7
+        b.hs    ep_c2d
+        ldrb    w9, [x5], #1
+        strb    w9, [x6], #1
+        b       ep_c2
+ep_c2d:
+        mov     w9, #0x0a
+        strb    w9, [x6], #1
+        // write it
+        adrp    x1, outbuf
+        add     x1, x1, :lo12:outbuf
+        sub     x2, x6, x1
+        mov     x0, #1
+        bl      sys_write
+        mov     x0, #1
+        bl      sys_exit
+
+// ---- read-only data ----
+.section .rodata
+msg_err_p:
+        .ascii  "error at "
+msg_ok:
+        .ascii  "ok\n"
+
+// ---- working storage ----
+.section .bss
+.balign 8
+buf:
+        .zero   65536
+scratch:
+        .zero   16
+outbuf:
+        .zero   64
+digs:
+        .zero   20

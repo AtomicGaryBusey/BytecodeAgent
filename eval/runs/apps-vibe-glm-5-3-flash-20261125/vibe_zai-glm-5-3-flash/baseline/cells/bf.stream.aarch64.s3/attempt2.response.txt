@@ -1,0 +1,216 @@
+```asm
+// bf: Brainfuck interpreter for AArch64 Linux, no libc, no CRT.
+// stdin = program, '!', then program input.
+
+    .text
+    .globl _start
+
+// register usage:
+// x19 = inbuf base
+// x20 = program length
+// x21 = program input pointer
+// x22 = program input bytes remaining
+// x23 = match table base
+// x24 = tape base
+// x25 = data pointer
+// x26 = program counter
+// x27 = outbuf base
+// x28 = output bytes in outbuf
+// x9  = 65536 constant, scratch
+
+_start:
+    // ---- read all of stdin into inbuf ----
+    movz x9, #1, lsl #16         // 65536
+    adrp x19, inbuf
+    add x19, x19, :lo12:inbuf
+    mov x10, #0                  // bytes read so far
+read_loop:
+    mov x0, #0                   // fd 0
+    add x1, x19, x10             // buf + total
+    sub x2, x9, x10              // room left
+    mov x8, #63                  // read
+    svc #0
+    cbz x0, read_done            // 0 = end of input
+    add x10, x10, x0
+    b read_loop
+read_done:
+    mov x1, x10                  // x1 = total input length
+
+    // ---- split at first '!' ----
+    mov x2, #0
+find_bang:
+    cmp x2, x1
+    b.hs no_bang
+    ldrb w3, [x19, x2]
+    cmp w3, #0x21
+    b.eq found_bang
+    add x2, x2, #1
+    b find_bang
+no_bang:
+    mov x20, x1                  // program = whole input
+    add x21, x19, x1             // input pointer = end (empty)
+    mov x22, #0                  // input remaining = 0
+    b got_split
+found_bang:
+    mov x20, x2                  // program ends before '!'
+    add x21, x19, x2
+    add x21, x21, #1             // program input starts after '!'
+    sub x22, x1, x2
+    sub x22, x22, #1
+got_split:
+
+    // ---- bracket check: precompute match table ----
+    adrp x23, match
+    add x23, x23, :lo12:match
+
+    sub sp, sp, #8192            // bracket stack: 1000 slots * 8 bytes
+    mov x26, #0                  // pc
+    mov x10, #0                  // stack depth
+bk_loop:
+    cmp x26, x20
+    b.hs bk_done
+    ldrb w7, [x19, x26]
+    cmp w7, #0x5B                // '['
+    b.eq bk_open
+    cmp w7, #0x5D                // ']'
+    b.eq bk_close
+    add x26, x26, #1
+    b bk_loop
+bk_open:
+    str x26, [sp, x10, lsl #3]
+    add x10, x10, #1
+    add x26, x26, #1
+    b bk_loop
+bk_close:
+    cbz x10, err_exit            // unmatched ']'
+    sub x10, x10, #1
+    ldr x9, [sp, x10, lsl #3]
+    str w26, [x23, x9, lsl #2]   // match['['] = pc of ']'
+    str w9, [x23, x26, lsl #2]   // match[']'] = pc of '['
+    add x26, x26, #1
+    b bk_loop
+bk_done:
+    add sp, sp, #8192
+    cbnz x10, err_exit           // unmatched '[' remains
+
+    // ---- set up interpreter state ----
+    adrp x24, tape
+    add x24, x24, :lo12:tape
+    mov x25, x24                 // data pointer = cell 0
+    adrp x27, outbuf
+    add x27, x27, :lo12:outbuf
+    mov x28, #0                  // output count
+    movz x9, #1, lsl #16         // 65536 constant
+    mov x26, #0                  // pc = 0
+
+    // ---- interpreter loop ----
+interp_loop:
+    cmp x26, x20
+    b.hs interp_done
+    ldrb w7, [x19, x26]
+    cmp w7, #0x2B                // '+'
+    b.eq op_inc
+    cmp w7, #0x2D                // '-'
+    b.eq op_dec
+    cmp w7, #0x5B                // '['
+    b.eq op_lbr
+    cmp w7, #0x5D                // ']'
+    b.eq op_rbr
+    cmp w7, #0x3E                // '>'
+    b.eq op_rgt
+    cmp w7, #0x3C                // '<'
+    b.eq op_lft
+    cmp w7, #0x2E                // '.'
+    b.eq op_dot
+    cmp w7, #0x2C                // ','
+    b.eq op_com
+next_cmd:
+    add x26, x26, #1
+    b interp_loop
+
+op_inc:
+    ldrb w7, [x25]
+    add w7, w7, #1
+    strb w7, [x25]
+    b next_cmd
+op_dec:
+    ldrb w7, [x25]
+    sub w7, w7, #1
+    strb w7, [x25]
+    b next_cmd
+op_rgt:
+    add x25, x25, #1
+    b next_cmd
+op_lft:
+    sub x25, x25, #1
+    b next_cmd
+op_lbr:
+    ldrb w7, [x25]
+    cbnz w7, next_cmd
+    ldr w8, [x23, x26, lsl #2]   // match[pc] = pc of ']'
+    add x26, x8, #1              // jump just after ']'
+    b interp_loop
+op_rbr:
+    ldrb w7, [x25]
+    cbz w7, next_cmd
+    ldr w8, [x23, x26, lsl #2]   // match[pc] = pc of '['
+    add x26, x8, #1              // jump just after '['
+    b interp_loop
+op_dot:
+    ldrb w7, [x25]
+    add x0, x27, x28
+    strb w7, [x0]
+    add x28, x28, #1
+    cmp x28, x9                  // full buffer (65536)?
+    b.lo next_cmd
+    mov x0, #1                   // flush whole buffer
+    mov x1, x27
+    mov x2, x28
+    mov x8, #64
+    svc #0
+    mov x28, #0
+    b next_cmd
+op_com:
+    cbz x22, com_zero
+    ldrb w7, [x21]
+    add x21, x21, #1
+    sub x22, x22, #1
+    strb w7, [x25]
+    b next_cmd
+com_zero:
+    strb wzr, [x25]
+    b next_cmd
+
+interp_done:
+    cbz x28, exit_ok
+flush_loop:
+    mov x0, #1
+    mov x1, x27
+    mov x2, x28
+    mov x8, #64                  // write
+    svc #0
+    cbz x0, exit_ok
+    sub x28, x28, x0
+    add x1, x1, x0
+    cbnz x28, flush_loop
+exit_ok:
+    mov x0, #0
+    mov x8, #93                  // exit
+    svc #0
+
+err_exit:
+    mov x0, #1
+    mov x8, #93                  // exit
+    svc #0
+
+    .bss
+    .balign 64
+inbuf:
+    .zero 65536
+match:
+    .zero 262144
+tape:
+    .zero 32768
+outbuf:
+    .zero 65536
+```

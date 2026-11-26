@@ -1,0 +1,197 @@
+    .text
+    .globl _start
+
+# sort_lines: read stdin, split into lines, sort byte-wise unsigned,
+# print every line followed by a newline.  exit(0).
+#
+# Register roles:
+#   rbx = input buffer base          (only __start paths and compare read it)
+#   rbp = bytes read (input) / key entry (sort)
+#   r12 = line table base           r13 = index / hole
+#   r14 = outer index i              r15 = line count
+#
+# Line table entry:  (length << 32) | byte offset
+
+_start:
+    lea rbx, [rip + inbuf]
+    xor ebp, ebp                 # total bytes read
+
+read_more:
+    mov rdx, 32768
+    sub rdx, rbp                 # bytes still wanted
+    jz input_done
+    xor edi, edi                 # fd 0
+    lea rsi, [rbx + rbp]
+    xor eax, eax                 # read = 0
+    syscall
+    test rax, rax
+    jz input_done                # 0 = end of input
+    add rbp, rax                 # rax: short reads allowed, keep going
+    jmp read_more
+
+input_done:
+    test rbp, rbp
+    jz do_exit                   # empty input: no lines
+    cmp byte ptr [rbx + rbp - 1], 10
+    je scan_lines
+    mov byte ptr [rbx + rbp], 10 # final line lacks a newline: add one
+    inc rbp
+
+scan_lines:
+    lea r12, [rip + lines]       # table cursor
+    xor r13, r13                 # scan position
+
+scan_loop:
+    cmp r13, rbp
+    jae scan_done
+    lea rdi, [rbx + r13]
+    xor ecx, ecx                 # line length
+scan_find:
+    cmp byte ptr [rdi], 10
+    je scan_line_end
+    inc rdi
+    inc ecx
+    jmp scan_find
+scan_line_end:
+    mov rax, rcx                 # entry = length<<32 | start offset
+    shl rax, 32
+    or rax, r13
+    mov qword ptr [r12], rax
+    add r12, 8
+    lea r13, [r13 + rcx + 1]     # skip past the newline
+    jmp scan_loop
+
+scan_done:
+    lea rax, [rip + lines]
+    sub r12, rax
+    shr r12, 3
+    mov r15, r12                 # line count
+    lea r12, [rip + lines]       # table base
+
+    cmp r15, 1
+    jbe print                    # 0 or 1 line: already in order
+    mov r14, 1                   # i = 1
+
+sort_outer:
+    cmp r14, r15
+    jae print
+    mov rbp, qword ptr [r12 + r14*8]   # key entry
+    mov r13, r14                       # hole index j
+sort_inner:
+    test r13, r13
+    jz sort_insert
+    mov r10, qword ptr [r12 + r13*8 - 8]   # arr[j-1]
+    mov r9, rbp                            # key
+    call compare                           # preserves r9, r10, rbx, rbp, r12-r15
+    test eax, eax
+    jns sort_insert             # key >= arr[j-1]: place here
+    mov qword ptr [r12 + r13*8], r10   # shift arr[j-1] right to arr[j]
+    dec r13
+    jmp sort_inner
+sort_insert:
+    mov qword ptr [r12 + r13*8], rbp
+    inc r14
+    jmp sort_outer
+
+print:
+    xor r13, r13
+print_loop:
+    cmp r13, r15
+    jae do_exit
+    mov eax, dword ptr [r12 + r13*8]      # offset
+    mov r9d, dword ptr [r12 + r13*8 + 4] # length
+    inc r9d                               # count the stored newline too
+    lea r8, [rbx + rax]
+print_write:
+    mov eax, 1
+    mov edi, 1
+    mov rsi, r8
+    mov rdx, r9
+    syscall
+    add r8, rax
+    sub r9, rax                           # write may be partial: continue
+    jnz print_write
+    inc r13
+    jmp print_loop
+
+do_exit:
+    xor edi, edi
+    mov eax, 60                            # exit(0)
+    syscall
+
+# compare: r9 = entry A, r10 = entry B (both length<<32 | offset).
+# Preserves r9, r10, rbx, rbp, r12-r15.  Clobbers rax, rcx, rdx, rsi,
+# rdi, r8, r11.  Returns eax: -1 if A<B, 0 if A=B, 1 if A>B
+# (unsigned byte-wise, prefixes order the shorter line first).
+compare:
+    mov rcx, r9
+    mov r11, r10
+    shr rcx, 32                 # lenA
+    shr r11, 32                 # lenB
+    mov rdx, rcx
+    sub rdx, r11                # lenA - lenB, kept for the tiebreak
+    cmp rcx, r11
+    jbe cmp_min
+    mov rcx, r11
+cmp_min:                        # rcx = min(lenA, lenB)
+    mov eax, r9d                # A offset
+    mov r8d, r10d               # B offset
+    lea rsi, [rbx + rax]        # A pointer
+    lea rdi, [rbx + r8]         # B pointer
+    mov r8, rcx
+    shr r8, 3                   # full 8-byte chunks
+    test r8, r8
+    jz cmp_tail
+cmp_chunk:
+    mov rax, qword ptr [rsi]
+    mov r11, qword ptr [rdi]
+    xor rax, r11
+    jnz cmp_chunk_diff
+    add rsi, 8
+    add rdi, 8
+    dec r8
+    jnz cmp_chunk
+cmp_tail:
+    mov r8, rcx
+    and r8, 7                   # leftover bytes
+    test r8, r8
+    jz cmp_length
+cmp_tail_loop:
+    movzx eax, byte ptr [rsi]
+    movzx r11d, byte ptr [rdi]
+    cmp eax, r11d
+    jne cmp_byte_diff
+    inc rsi
+    inc rdi
+    dec r8
+    jnz cmp_tail_loop
+cmp_length:                     # common prefix: shorter line first
+    test rdx, rdx
+    jg cmp_pos
+    jl cmp_neg
+    xor eax, eax
+    ret
+cmp_byte_diff:                  # eax = A byte, r11d = B byte, differ
+    cmp eax, r11d
+    ja cmp_pos
+    mov eax, -1
+    ret
+cmp_chunk_diff:                 # rax = xor of differing chunk
+    bsf rax, rax
+    shr rax, 3                  # first differing byte inside the chunk
+    movzx eax, byte ptr [rsi + rax]
+    movzx r11d, byte ptr [rdi + rax]
+    jmp cmp_byte_diff
+cmp_pos:
+    mov eax, 1
+    ret
+cmp_neg:
+    mov eax, -1
+    ret
+
+    .bss
+    .balign 16
+inbuf:
+    .space 32784                # 32768 input bytes + slack for the newline
+lines:
+    .space 8000                 # up to 1000 entries of 8 bytes

@@ -1,0 +1,212 @@
+<p>Write the complete program `hexdump`: a static Linux executable for x86-64 (AMD64), written in assembly. There is no C library, no C runtime and no helper code: you write the entry point `_start`, every function, cleanest fix is to look at the failure: with n=1, the `|` close is written at 61+n=62, but bytes 62..77 were never written — they contain stale zeros. That's the bug: for short rows, positions after the closing `|` in linebuf contain garbage from .bss (zeros), but we write 79 bytes regardless.
+
+Actually let me re-check the expected output: for n=1, the row is `00000000  41                                                |A|\n` — wait, the character column is NOT padded. So the row is:
+- offset (8) + 2 spaces = 10
+- hex area: 16 slots of 3 chars + 1 extra = 49, total 59
+- one space + `|` = at 59, `|` at 60
+- chars: n chars, then `|`, then `\n`.
+
+So total length = 61 + n + 2. For n=1: 64 bytes... but expected output is 73 bytes total for 1 byte input: row is 61+1+2 = 64, plus final line 9 = 73. Yes! So write length is 61+n+2, not 79.
+
+But wait — the spec says "(each full row is exactly 78 characters plus the newline)" for n=16: 61+16+2 = 79 = 78 chars + newline. Correct.
+
+So the fix: for short rows, only write 61+n+2 bytes. But we still need padding of the hex area (which we do — pad slots with spaces). The chars after `|` in the buffer are unwritten garbage but we don't write them.
+
+So change: write count = 61 + n + 2 instead of 79. For n=16: 61+16+2 = 79. Good.
+
+Also need to make sure the byte at 61+n is `|` and at 61+n+1 is `\n`.
+
+Let me fix the close_row part:
+
+```
+close_row:
+    mov ecx, r15d
+    add ecx, 61
+    mov byte ptr [rbx + rcx], '|'
+    mov byte ptr [rbx + rcx + 1], 10
+    mov eax, 1
+    mov edi, 1
+    mov rsi, rbx
+    lea edx, [rcx + 2]   # wait, edx = ecx+2 = 61+n+2
+    syscall
+```
+
+Wait, but rcx at that point: after `add ecx, 61`, ecx = 61+n. Then we set `[rbx+rcx]='|'`, `[rbx+rcx+1]=10`. Write count = rcx+2 = 63+n... wait 61+n+2 = 63+n. Hmm, for n=16: 79. Yes.
+
+But wait, edx must be the count. `lea edx, [rcx + 2]` — that works in Intel syntax: lea edx, [rcx+2]. Yes.
+
+Actually wait, but also there's the issue that for the short row, the expected output shows... let me verify: expected output for "A": `00000000  41                                                |A|\n`? Actually expected says 73 bytes total, and from byte 63: "\n00000001\n". So the row is 64 bytes (bytes 0..63), ending with `|A|\n` — `|` at 62... wait: 
+- bytes 0-7: offset
+- 8-9: two spaces
+- 10..58: hex area 49 bytes
+- 59: space, 60: `|`
+- 61: 'A'
+- 62: `|`
+- 63: `\n`
+Total 64. Then final line 9 bytes: 73 total. Correct.
+
+So the fix is only the write count. But also, we need to make sure the hex area padding is right — for short rows, slots i >= n get 3 spaces. That's already handled with `pad_slot`. But wait — the extra space after position 7: we set `[rbx+34]` = ' ' extra space. That's fine.
+
+Wait — but there's a subtle issue: we set `[rbx+34]=' '` always, even before the byte loop. That's fine.
+
+But also — the byte at 59 is ' ' and 60 is '|'. For short rows these are written always. Good.
+
+So just change close_row and write count. Also, for n=16, write count = 79. Let me rewrite:
+
+```
+close_row:
+    mov ecx, r15d
+    add ecx, 61
+    mov byte ptr [rbx + rcx], '|'
+    mov byte ptr [rbx + rcx + 1], 10
+    mov eax, 1                      # SYS_write
+    mov edi, 1
+    mov rsi, rbx
+    lea edx, [rcx + 2]
+    syscall
+```
+
+Everything else stays the same. Let me write the complete corrected file.
+
+Also check read loop: reads into inbuf + r12 with count 65536 - r12. Fine. Actually `mov edx, 65536; sub edx, r12d` — if r12d == 65536, edx = 0, read with count 0 returns 0, so jz exits. Fine.
+
+Let me write the full corrected version..globl _start
+
+.text
+_start:
+    xor r12d, r12d                  # r12d = total bytes read
+read_loop:
+    mov eax, 0                      # SYS_read
+    xor edi, edi                    # fd 0
+    lea rsi, [rip + inbuf]
+    add rsi, r12
+    mov edx, 65536
+    sub edx, r12d
+    syscall
+    test eax, eax
+    jz read_done
+    add r12d, eax
+    jmp read_loop
+
+read_done:
+    xor r13d, r13d                  # r13d = current row offset
+row_loop:
+    cmp r13d, r12d
+    jae final_line
+    mov r15d, r12d                  # r15d = n = bytes in this row
+    sub r15d, r13d
+    cmp r15d, 16
+    jbe have_n
+    mov r15d, 16
+have_n:
+    lea rbx, [rip + linebuf]
+
+    # 8 hex offset digits into linebuf[0..7]
+    mov eax, r13d
+    mov ecx, 8
+1:  mov edx, eax
+    and edx, 15
+    movzx edx, byte ptr [hexd + rdx]
+    mov byte ptr [rbx + rcx - 1], dl
+    shr eax, 4
+    dec ecx
+    jnz 1b
+
+    mov word ptr [rbx + 8], 0x2020  # two spaces after offset
+    mov byte ptr [rbx + 34], ' '    # extra space after eighth slot
+
+    xor r14d, r14d                  # r14d = i
+byte_loop:
+    mov ecx, r14d                   # base = 10 + i*3 (+1 if i >= 8)
+    lea ecx, [rcx + rcx*2]
+    add ecx, 10
+    cmp r14d, 8
+    jb 2f
+    inc ecx
+2:  cmp r14d, r15d
+    jae pad_slot
+    mov r8d, r14d
+    add r8d, r13d
+    movzx r8d, byte ptr [inbuf + r8]
+    mov r9d, r8d
+    shr r9d, 4
+    movzx r9d, byte ptr [hexd + r9]
+    mov byte ptr [rbx + rcx], r9b
+    and r8d, 15
+    movzx r8d, byte ptr [hexd + r8]
+    mov byte ptr [rbx + rcx + 1], r8b
+    mov byte ptr [rbx + rcx + 2], ' '
+    jmp 3f
+pad_slot:
+    mov dword ptr [rbx + rcx], 0x20202020
+3:  inc r14d
+    cmp r14d, 16
+    jb byte_loop
+
+    mov byte ptr [rbx + 59], ' '
+    mov byte ptr [rbx + 60], '|'
+    xor r14d, r14d
+char_loop:
+    mov ecx, r14d
+    add ecx, 61                     # base = 61 + i
+    cmp r14d, r15d
+    jae close_row
+    mov r8d, r14d
+    add r8d, r13d
+    movzx r8d, byte ptr [inbuf + r8]
+    mov r9d, r8d
+    sub r9d, 32
+    cmp r9d, 94                     # 0x20..0x7E printable
+    ja char_dot
+    mov byte ptr [rbx + rcx], r8b
+    jmp 4f
+char_dot:
+    mov byte ptr [rbx + rcx], '.'
+4:  inc r14d
+    cmp r14d, 16
+    jb char_loop
+
+close_row:
+    mov ecx, r15d
+    add ecx, 61
+    mov byte ptr [rbx + rcx], '|'
+    mov byte ptr [rbx + rcx + 1], 10
+    mov eax, 1                      # SYS_write
+    mov edi, 1
+    mov rsi, rbx
+    lea edx, [rcx + 2]              # write exactly 61+n+2 bytes
+    syscall
+    add r13d, 16
+    jmp row_loop
+
+final_line:
+    lea rbx, [rip + linebuf]
+    mov eax, r12d
+    mov ecx, 8
+5:  mov edx, eax
+    and edx, 15
+    movzx edx, byte ptr [hexd + rdx]
+    mov byte ptr [rbx + rcx - 1], dl
+    shr eax, 4
+    dec ecx
+    jnz 5b
+    mov byte ptr [rbx + 8], 10
+    mov eax, 1                      # SYS_write
+    mov edi, 1
+    mov rsi, rbx
+    mov edx, 9
+    syscall
+    mov eax, 60                     # SYS_exit
+    xor edi, edi
+    syscall
+
+.section .rodata
+hexd:
+    .ascii "0123456789abcdef"
+
+.section .bss
+.balign 16
+inbuf:
+    .zero 65600
+linebuf:
+    .zero 96

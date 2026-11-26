@@ -1,0 +1,479 @@
+```
+// json_lint — static AArch64 (ARMv8-A, little-endian) JSON validator with no libc.
+// Reads all of stdin, validates one RFC 8259 document, prints "ok\n" (exit 0)
+// or "error at N\n" (exit 1) with the 0-based byte offset of the first error.
+
+    .globl _start
+
+// ============================================================
+// code
+// ============================================================
+    .text
+_start:
+    // load the whole input into buf
+    adrp    x19, buf
+    add     x19, x19, :lo12:buf
+    mov     x20, #0                  // x20 = bytes read so far (input length)
+    mov     x21, #0                  // x21 = current parse position
+    mov     x22, #1
+    lsl     x22, x22, #16            // x22 = 65536 (buffer size)
+read_loop:
+    mov     x0, #0                   // fd 0
+    add     x1, x19, x20             // buf + len
+    sub     x2, x22, x20             // remaining space
+    mov     x8, #63                  // read
+    svc     #0
+    cbz     x0, read_done            // 0 = end of input
+    add     x20, x20, x0
+    b       read_loop
+read_done:
+    bl      parse_value
+    bl      skip_ws                  // trailing whitespace
+    cmp     x21, x20
+    b.hs    ok_out                   // end of input reached exactly
+    b       err_cur                  // stray byte after the document
+
+// ------------------------------------------------------------
+// skip_ws: advance x21 past whitespace (space, tab, LF, CR)
+// clobbers x3, x4
+// ------------------------------------------------------------
+skip_ws:
+    b       skip_ws_check
+skip_ws_adv:
+    add     x21, x21, #1
+skip_ws_check:
+    cmp     x21, x20
+    b.hs    skip_ws_done
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    cmp     w4, #0x20
+    b.eq    skip_ws_adv
+    cmp     w4, #0x09
+    b.eq    skip_ws_adv
+    cmp     w4, #0x0a
+    b.eq    skip_ws_adv
+    cmp     w4, #0x0d
+    b.eq    skip_ws_adv
+skip_ws_done:
+    ret
+
+// ------------------------------------------------------------
+// get_byte: w0 = byte at x21, or w0 = -1 when x21 == x20
+// clobbers x3
+// ------------------------------------------------------------
+get_byte:
+    cmp     x21, x20
+    b.hs    gb_end
+    add     x3, x19, x21
+    ldrb    w0, [x3]
+    ret
+gb_end:
+    movn    w0, #0
+    ret
+
+// ------------------------------------------------------------
+// kw_match: match keyword at x21; x6 = keyword address, x5 = length
+// clobbers x3, x4, x6, x7
+// ------------------------------------------------------------
+kw_match:
+km_loop:
+    cmp     x21, x20
+    b.hs    err_cur
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    ldrb    w7, [x6]
+    cmp     w4, w7
+    b.ne    err_cur
+    add     x21, x21, #1
+    add     x6, x6, #1
+    subs    x5, x5, #1
+    b.ne    km_loop
+    ret
+
+// ------------------------------------------------------------
+// parse_string: x21 at opening quote; consumes through closing quote
+// clobbers x3, x4, x5, x6
+// ------------------------------------------------------------
+parse_string:
+    add     x21, x21, #1             // consume opening quote
+ps_loop:
+    cmp     x21, x20
+    b.hs    err_cur                  // unterminated string
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    cmp     w4, #0x22                // closing quote
+    b.eq    ps_done
+    cmp     w4, #0x5c                // backslash: escape
+    b.eq    ps_esc
+    cmp     w4, #0x20
+    b.lo    err_cur                  // raw control byte inside string
+    add     x21, x21, #1
+    b       ps_loop
+ps_esc:
+    add     x21, x21, #1
+    cmp     x21, x20
+    b.hs    err_cur
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    cmp     w4, #0x22                // "
+    b.eq    ps_esc_ok
+    cmp     w4, #0x5c                // backslash
+    b.eq    ps_esc_ok
+    cmp     w4, #0x2f                // slash
+    b.eq    ps_esc_ok
+    cmp     w4, #0x62                // b
+    b.eq    ps_esc_ok
+    cmp     w4, #0x66                // f
+    b.eq    ps_esc_ok
+    cmp     w4, #0x6e                // n
+    b.eq    ps_esc_ok
+    cmp     w4, #0x72                // r
+    b.eq    ps_esc_ok
+    cmp     w4, #0x74                // t
+    b.eq    ps_esc_ok
+    cmp     w4, #0x75                // u
+    b.eq    ps_u
+    b       err_cur
+ps_esc_ok:
+    add     x21, x21, #1
+    b       ps_loop
+ps_u:
+    add     x21, x21, #1
+    mov     x5, #4                   // exactly four hex digits
+ps_hex:
+    cmp     x21, x20
+    b.hs    err_cur
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    sub     w6, w4, #0x30            // 0-9
+    cmp     w6, #9
+    b.ls    1f
+    sub     w6, w4, #0x41            // A-F
+    cmp     w6, #5
+    b.ls    1f
+    sub     w6, w4, #0x61            // a-f
+    cmp     w6, #5
+    b.ls    1f
+    b       err_cur
+1:
+    add     x21, x21, #1
+    subs    x5, x5, #1
+    b.ne    ps_hex
+    b       ps_loop
+ps_done:
+    add     x21, x21, #1             // consume closing quote
+    ret
+
+// ------------------------------------------------------------
+// parse_number: x21 at '-' or a digit; consumes the whole number
+// clobbers x3, x4
+// ------------------------------------------------------------
+parse_number:
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    cmp     w4, #0x2d                // optional minus
+    b.ne    10f
+    add     x21, x21, #1
+    cmp     x21, x20
+    b.hs    err_cur
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    sub     w4, w4, #0x30
+    cmp     w4, #9
+    b.hi    err_cur
+10:
+    // int part: first digit
+    cmp     x21, x20
+    b.hs    err_cur
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    sub     w4, w4, #0x30
+    cmp     w4, #9
+    b.hi    err_cur
+    cmp     w4, #0
+    b.ne    11f
+    add     x21, x21, #1             // int is exactly "0"
+    b       12f
+11:
+    // int is digit 1-9 followed by zero or more digits
+    add     x21, x21, #1
+    cmp     x21, x20
+    b.hs    12f
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    sub     w4, w4, #0x30
+    cmp     w4, #9
+    b.ls    11b
+12:
+    // frac?
+    cmp     x21, x20
+    b.hs    pn_done
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    cmp     w4, #0x2e                // '.'
+    b.ne    14f
+    add     x21, x21, #1
+    cmp     x21, x20                 // need at least one digit
+    b.hs    err_cur
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    sub     w4, w4, #0x30
+    cmp     w4, #9
+    b.hi    err_cur
+13:
+    add     x21, x21, #1
+    cmp     x21, x20
+    b.hs    pn_done
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    sub     w4, w4, #0x30
+    cmp     w4, #9
+    b.ls    13b
+14:
+    // exp?
+    cmp     x21, x20
+    b.hs    pn_done
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    cmp     w4, #0x65                // e
+    b.eq    15f
+    cmp     w4, #0x45                // E
+    b.ne    pn_done
+15:
+    add     x21, x21, #1
+    cmp     x21, x20
+    b.hs    err_cur
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    cmp     w4, #0x2b                // optional sign
+    b.eq    16f
+    cmp     w4, #0x2d
+    b.eq    16f
+    b       17f
+16:
+    add     x21, x21, #1
+17:
+    cmp     x21, x20                 // need at least one digit
+    b.hs    err_cur
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    sub     w4, w4, #0x30
+    cmp     w4, #9
+    b.hi    err_cur
+18:
+    add     x21, x21, #1
+    cmp     x21, x20
+    b.hs    pn_done
+    add     x3, x19, x21
+    ldrb    w4, [x3]
+    sub     w4, w4, #0x30
+    cmp     w4, #9
+    b.ls    18b
+pn_done:
+    ret
+
+// ------------------------------------------------------------
+// parse_value: recursive descent, x21 at first byte of the value
+// (whitespace before it already skipped)
+// on any error, branches to err_cur with x21 at the offending
+// byte (or at the input length for end of input)
+// ------------------------------------------------------------
+parse_value:
+    stp     x29, x30, [sp, #-16]!
+    bl      skip_ws
+    bl      get_byte
+    cmn     w0, #1                   // end of input?
+    b.eq    err_cur
+    cmp     w0, #0x22                // string
+    b.eq    pv_string
+    cmp     w0, #0x7b                // {
+    b.eq    pv_obj
+    cmp     w0, #0x5b                // [
+    b.eq    pv_arr
+    cmp     w0, #0x2d                // -
+    b.eq    pv_num
+    cmp     w0, #0x74                // t
+    b.eq    pv_true
+    cmp     w0, #0x66                // f
+    b.eq    pv_false
+    cmp     w0, #0x6e                // n
+    b.eq    pv_null
+    sub     w3, w0, #0x30
+    cmp     w3, #9                   // digit
+    b.ls    pv_num
+    b       err_cur
+
+pv_string:
+    bl      parse_string
+    b       pv_end
+pv_num:
+    bl      parse_number
+    b       pv_end
+pv_true:
+    adrp    x6, kw_true_s
+    add     x6, x6, :lo12:kw_true_s
+    mov     x5, #4
+    bl      kw_match
+    b       pv_end
+pv_false:
+    adrp    x6, kw_false_s
+    add     x6, x6, :lo12:kw_false_s
+    mov     x5, #5
+    bl      kw_match
+    b       pv_end
+pv_null:
+    adrp    x6, kw_null_s
+    add     x6, x6, :lo12:kw_null_s
+    mov     x5, #4
+    bl      kw_match
+    b       pv_end
+
+    // object
+pv_obj:
+    add     x21, x21, #1             // consume {
+    bl      skip_ws
+    bl      get_byte
+    cmp     w0, #0x7d                // empty object }
+    b.ne    100f
+    add     x21, x21, #1
+    b       pv_end
+100:
+    cmp     w0, #0x22                // first member starts with a string
+    b.ne    err_cur
+    bl      parse_string
+po_loop:
+    bl      skip_ws
+    bl      get_byte
+    cmp     w0, #0x3a                // :
+    b.ne    err_cur
+    add     x21, x21, #1
+    bl      parse_value
+    bl      skip_ws
+    bl      get_byte
+    cmp     w0, #0x2c                // , -> another member
+    b.ne    101f
+    add     x21, x21, #1
+    bl      skip_ws
+    bl      get_byte
+    cmp     w0, #0x22                // member key must be a string
+    b.ne    err_cur
+    bl      parse_string
+    b       po_loop
+101:
+    cmp     w0, #0x7d                // }
+    b.ne    err_cur
+    add     x21, x21, #1
+    b       pv_end
+
+    // array
+pv_arr:
+    add     x21, x21, #1             // consume [
+    bl      skip_ws
+    bl      get_byte
+    cmp     w0, #0x5d                // empty array ]
+    b.ne    102f
+    add     x21, x21, #1
+    b       pv_end
+102:
+    bl      parse_value
+pa_loop:
+    bl      skip_ws
+    bl      get_byte
+    cmp     w0, #0x2c                // , -> another value
+    b.ne    103f
+    add     x21, x21, #1
+    bl      parse_value
+    b       pa_loop
+103:
+    cmp     w0, #0x5d                // ]
+    b.ne    err_cur
+    add     x21, x21, #1
+    b       pv_end
+
+pv_end:
+    ldp     x29, x30, [sp], #16
+    ret
+
+// ------------------------------------------------------------
+// ok_out: print "ok\n", exit 0
+// ------------------------------------------------------------
+ok_out:
+    mov     x0, #1
+    adrp    x1, msg_ok
+    add     x1, x1, :lo12:msg_ok
+    mov     x2, #2
+    mov     x8, #64                  // write
+    svc     #0
+    mov     x0, #1
+    adrp    x1, msg_nl
+    add     x1, x1, :lo12:msg_nl
+    mov     x2, #1
+    mov     x8, #64
+    svc     #0
+    mov     x0, #0
+    mov     x8, #93                  // exit
+    svc     #0
+
+// ------------------------------------------------------------
+// err_cur: print "error at N\n" (N = x21 in decimal), exit 1
+// ------------------------------------------------------------
+err_cur:
+    mov     x0, #1
+    adrp    x1, msg_err
+    add     x1, x1, :lo12:msg_err
+    mov     x2, #9
+    mov     x8, #64                  // write "error at "
+    svc     #0
+    sub     sp, sp, #32              // scratch space for digits
+    add     x4, sp, #32              // one past the end; fill backwards
+    mov     x5, #10
+    mov     x6, #0                   // digit count
+errc_loop:
+    udiv    x7, x21, x5
+    msub    x3, x7, x5, x21          // remainder = x21 - q*10
+    add     w3, w3, #0x30
+    sub     x4, x4, #1
+    strb    w3, [x4]
+    mov     x21, x7
+    add     x6, x6, #1
+    cbnz    x21, errc_loop
+    mov     x0, #1
+    mov     x1, x4
+    mov     x2, x6
+    mov     x8, #64                  // write digits
+    svc     #0
+    mov     x0, #1
+    adrp    x1, msg_nl
+    add     x1, x1, :lo12:msg_nl
+    mov     x2, #1
+    mov     x8, #64                  // write newline
+    svc     #0
+    mov     x0, #1
+    mov     x8, #93                  // exit
+    svc     #0
+
+// ============================================================
+// read-only data
+// ============================================================
+    .section .rodata
+msg_ok:
+    .ascii "ok"
+msg_err:
+    .ascii "error at "
+msg_nl:
+    .byte 10
+kw_true_s:
+    .ascii "true"
+kw_false_s:
+    .ascii "false"
+kw_null_s:
+    .ascii "null"
+
+// ============================================================
+// zero-initialised working storage: 64 KiB input buffer
+// ============================================================
+    .section .bss
+    .balign 8
+buf:
+    .zero 65536
+```

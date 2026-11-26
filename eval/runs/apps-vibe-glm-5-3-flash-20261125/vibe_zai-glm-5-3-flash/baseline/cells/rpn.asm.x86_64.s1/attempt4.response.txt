@@ -1,0 +1,322 @@
+```
+.globl _start
+
+.equ SYS_read, 0
+.equ SYS_write, 1
+.equ SYS_exit, 60
+.equ SYS_exit_group, 231
+
+INBUF_SIZE = 131072
+
+.section .rodata
+msg_err:
+.ascii "error\n"
+msg_err_len = . - msg_err
+
+.section .bss
+.align 8
+inbuf:
+.zero 131072
+outbuf:
+.zero 48
+stack0:
+.zero 8192
+
+.section .text
+# rbx  : current byte position within current line
+# r13  : one past end of input
+# r14  : one past end of current line
+# r15  : start of next line
+# rbp  : value stack top (stack lives at stack0, 8 bytes per entry)
+# r10  : value stack base (stack0)
+_start:
+    xor r12, r12
+read_loop:
+    mov eax, SYS_read
+    xor edi, edi
+    lea rsi, [rip + inbuf]
+    add rsi, r12
+    mov rdx, INBUF_SIZE
+    sub rdx, r12
+    syscall
+    test rax, rax
+    jle read_done
+    add r12, rax
+    jmp read_loop
+
+read_done:
+    lea r13, [rip + inbuf]
+    add r13, r12
+    lea rbx, [rip + inbuf]
+
+line_loop:
+    cmp rbx, r13
+    jae done_all
+    mov rcx, rbx
+find_nl:
+    cmp rcx, r13
+    jae found_nl_end
+    cmp byte ptr [rcx], 10
+    je found_nl
+    inc rcx
+    jmp find_nl
+found_nl_end:
+    mov r14, r13
+    mov r15, r13
+    jmp line_start
+found_nl:
+    mov r14, rcx
+    lea r15, [rcx + 1]
+
+line_start:
+    lea rbp, [rip + stack0]
+    lea r10, [rip + stack0]
+
+tok_loop:
+    cmp rbx, r14
+    jae tok_end
+    movzx eax, byte ptr [rbx]
+    cmp al, 32
+    je tok_next
+    cmp al, 9
+    je tok_next
+    jmp tok_parse
+
+tok_next:
+    inc rbx
+    jmp tok_loop
+
+tok_parse:
+    cmp al, '+'
+    je tok_plus
+    cmp al, '*'
+    je tok_mul
+    cmp al, '/'
+    je tok_div
+    cmp al, '%'
+    je tok_mod
+    cmp al, '-'
+    je tok_minus
+    cmp al, '0'
+    jb tok_invalid
+    cmp al, '9'
+    ja tok_invalid
+    xor edi, edi
+    jmp parse_literal
+
+tok_minus:
+    lea rcx, [rbx + 1]
+    cmp rcx, r14
+    jae op_minus
+    movzx eax, byte ptr [rcx]
+    cmp al, 32
+    je op_minus
+    cmp al, 9
+    je op_minus
+    cmp al, '0'
+    jb tok_invalid
+    cmp al, '9'
+    ja tok_invalid
+    mov edi, 1
+    mov rbx, rcx
+    jmp parse_literal
+
+op_minus:
+    inc rbx
+    call check_end_of_tok
+    cmp eax, 0
+    je tok_invalid
+    call pop_two
+    sub r8, r9
+    jmp push_result
+
+tok_plus:
+    inc rbx
+    call check_end_of_tok
+    cmp eax, 0
+    je tok_invalid
+    call pop_two
+    add r8, r9
+    jmp push_result
+
+tok_mul:
+    inc rbx
+    call check_end_of_tok
+    cmp eax, 0
+    je tok_invalid
+    call pop_two
+    imul r8, r9
+    jmp push_result
+
+tok_div:
+    inc rbx
+    call check_end_of_tok
+    cmp eax, 0
+    je tok_invalid
+    call pop_two
+    cmp r9, 0
+    je line_error
+    mov rax, 0x8000000000000000
+    cmp r8, rax
+    jne td_do
+    cmp r9, -1
+    je line_error
+td_do:
+    mov rax, r8
+    cqo
+    idiv r9
+    mov r8, rax
+    jmp push_result
+
+tok_mod:
+    inc rbx
+    call check_end_of_tok
+    cmp eax, 0
+    je tok_invalid
+    call pop_two
+    cmp r9, 0
+    je line_error
+    mov rax, 0x8000000000000000
+    cmp r8, rax
+    jne tm_do
+    cmp r9, -1
+    je line_error
+tm_do:
+    mov rax, r8
+    cqo
+    idiv r9
+    mov r8, rdx
+    jmp push_result
+
+# any invalid token: report error for this line, jump past it
+tok_invalid:
+    jmp line_error
+
+parse_literal:
+    xor r8, r8
+    xor rcx, rcx
+pl_loop:
+    cmp rbx, r14
+    jae pl_end
+    movzx eax, byte ptr [rbx]
+    cmp al, '0'
+    jb pl_end
+    cmp al, '9'
+    ja pl_end
+    inc rcx
+    cmp rcx, 18
+    ja tok_invalid
+    imul r8, r8, 10
+    sub eax, 48
+    add r8, rax
+    inc rbx
+    jmp pl_loop
+pl_end:
+    cmp rcx, 0
+    je tok_invalid
+    call check_end_of_tok
+    cmp eax, 0
+    je tok_invalid
+    test edi, edi
+    jz pl_push
+    neg r8
+pl_push:
+    mov [rbp], r8
+    add rbp, 8
+    jmp tok_next
+
+push_result:
+    mov [rbp], r8
+    add rbp, 8
+    jmp tok_next
+
+tok_end:
+    mov rax, rbp
+    sub rax, r10
+    cmp rax, 8
+    jne line_error
+    mov r8, [r10]
+
+print_num:
+    lea rsi, [rip + outbuf]
+    add rsi, 40
+    mov rcx, rsi
+    mov rax, r8
+    test rax, rax
+    jns pn_conv
+    neg rax
+pn_conv:
+    mov r11, 10
+pn_loop:
+    xor edx, edx
+    div r11
+    add dl, '0'
+    sub rcx, 1
+    mov [rcx], dl
+    cmp rax, 0
+    jne pn_loop
+    mov rdx, rsi
+    sub rdx, rcx
+    test r8, r8
+    jns pn_nl
+    sub rcx, 1
+    mov byte ptr [rcx], '-'
+    add rdx, 1
+pn_nl:
+    # write the trailing newline in the same write: it goes just past
+    # the last digit, which is the byte at rsi (rcx + rdx == rsi)
+    mov byte ptr [rsi], 10
+    add rdx, 1
+pn_write:
+    mov rsi, rcx
+    mov eax, SYS_write
+    mov edi, 1
+    syscall
+    jmp next_line
+
+line_error:
+    lea rsi, [rip + msg_err]
+    mov edx, msg_err_len
+    mov eax, SYS_write
+    mov edi, 1
+    syscall
+
+next_line:
+    mov rbx, r15
+    jmp line_loop
+
+done_all:
+    mov eax, SYS_exit_group
+    xor edi, edi
+    syscall
+
+# check_end_of_tok: rbx points at the byte after a token (or at r14)
+# returns eax = 1 if the token really ends here (end of line, space or tab)
+# returns eax = 0 otherwise (token continues with some other byte)
+check_end_of_tok:
+    cmp rbx, r14
+    jae ceot_yes
+    movzx eax, byte ptr [rbx]
+    cmp al, 32
+    je ceot_yes
+    cmp al, 9
+    je ceot_yes
+    xor eax, eax
+    ret
+ceot_yes:
+    mov eax, 1
+    ret
+
+# pop_two: pops b = [rbp-8], a = [rbp-16]; requires two values on the stack
+# r8 = a, r9 = b; jumps to line_error when there are fewer than two values
+pop_two:
+    cmp rbp, r10
+    jbe line_error
+    sub rbp, 8
+    mov r9, [rbp]
+    cmp rbp, r10
+    jbe line_error
+    sub rbp, 8
+    mov r8, [rbp]
+    ret
+```

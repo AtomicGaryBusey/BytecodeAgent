@@ -1,0 +1,304 @@
+Write the complete program `sort_lines`: a static Linux executable for AArch64 (ARMv8-A, little-endian), written in assembly. There is no C library, no C runtime and no helper code: you write the entry point `_start`, every function, every table and string, and make the system calls yourself.
+
+Entry state (as the Linux kernel sets it up): execution starts at the label `_start`. sp is 16-byte aligned and points at argc = 0, followed by the NULL terminators of an empty argv, an empty envp and an empty auxiliary vector: the program gets no arguments. Every other general-purpose register (x0-x30) is zero; x30 is not a return address, so `_start` must never return with `ret`; the program ends only through the exit system call.
+
+System calls: the `svc #0` instruction, with the system call number in x8 and the arguments in x0, x1, x2; the result comes back in x0. Every other register is preserved. Exactly these four are available:
+- read = 63: read(fd = 0, buf, count) reads up to count bytes of standard input into buf; returns the number of bytes read, 0 at end of input.
+- write = 64: write(fd, buf, count) with fd 1 (standard output) or 2 (standard error); returns count.
+- exit = 93: exit(status) ends the program; the exit status is the low 8 bits of status.
+- exit_group = 94: the same as exit.
+Any other system call number or file descriptor stops the program with an error, and so does a buffer that is not entirely inside the program's memory.
+
+Memory: the program's own sections plus a stack of 1 MiB below the entry sp. There is no heap (no brk, no mmap, no malloc): put working storage in `.bss` (zero-initialised), at most 1 MiB in total, or on the stack. Code is not writable. Any access outside these areas stops the program. Each test run may execute at most 200,000,000 instructions.
+
+Output format: one complete assembly source file in GNU assembler (GNU as) syntax for AArch64. Examples: `ldr x2, [x0, x1, lsl #3]`, `ldrb w3, [x1], #1`, `stp x29, x30, [sp, #-16]!`. Comments start with `//`; do not use `;`.
+Allowed in the file:
+- Sections: `.text` (code), `.section .rodata` (read-only data), `.data` (initialised writable data), `.bss` (zero-initialised space: only `.zero`/`.space` and alignment). Instructions go in `.text` only.
+- Data directives: `.byte`, `.short`/`.2byte`, `.word` (4 bytes on this target), `.long`/`.int`/`.4byte`, `.quad`/`.8byte`, `.ascii`, `.asciz`/`.string`, `.zero`/`.space`, alignment with `.align`/`.balign`/`.p2align`, and `.globl`/`.global` (write `.globl _start`).
+- Labels `name:` in any section, and GNU local labels `1:` referenced as `1f` (next) / `1b` (previous).
+- Constants: `.equ name, value` (or `.set name, value`, or `name = value`), where value is a number or a difference of labels defined earlier in the same section (e.g. `msg_len = . - msg`). Define every constant before its first use.
+- Addressing data: `adrp x0, label` followed by `add x0, x0, :lo12:label` (or a load/store `ldr x1, [x0, :lo12:label]`); `adr x0, label` also works within +-1 MiB. Literal pools are NOT allowed: no `ldr x0, =label` and no `ldr x0, =constant` (build constants with mov/movz/movk).
+Not allowed: macros (`.macro`, `.rept`, `.irp`), conditional assembly (`.if`), `.include`, `.incbin`, `.fill`, `.org`, `.comm`/`.lcomm`, `.inst`, `.cfi_*` directives, section stacks (`.pushsection`) and any other section. No libc and no other library: there is nothing to link against, so every symbol you use must be defined in your file.
+Instruction set: ARMv8.0-A with floating point and Advanced SIMD (NEON). Not supported (rejected): CRC32, LSE atomics, dot product, half-precision, crypto (AES/SHA/PMULL) and SVE.
+Output ONLY the assembly source: no Markdown fences, no prose before or after it.
+
+Specification: Task `sort_lines`: print the lines of standard input sorted in ascending byte-wise order.
+
+- Lines are defined as follows: a line is a (possibly empty) sequence of bytes terminated by a newline 0x0A; if
+  the input does not end with a newline, the bytes after the last newline form one more, final line. Empty input
+  has no lines, and the empty remainder after a final newline is not a line.
+- Order: compare two lines byte by byte as UNSIGNED values 0x00-0xFF (like C `memcmp`); the first differing
+  byte decides. If one line is a prefix of the other, the shorter line comes first (so the empty line sorts
+  before every non-empty line). Equal lines are all printed (duplicates are kept).
+- Print every line followed by one newline 0x0A (the final line gets a newline even if it had none in the
+  input). Empty input prints nothing. A carriage return 0x0D and every other byte value are ordinary bytes.
+
+Example: `pear\napple\nPear\n\napple` prints `\nPear\napple\napple\npear\n`.
+
+Limits: the input is at most 32768 bytes and has at most 1000 lines. Exit status 0.
+
+Input and output (applies to this whole task):
+- The input is the complete contents of standard input (file descriptor 0). Read it with `read` until `read`
+  returns 0 (end of input). A `read` may return FEWER bytes than requested, at any position (in the middle of a
+  line, a token or a group of bytes), so keep calling it; only a return value of 0 means end of input.
+- Write the output to standard output (file descriptor 1). Only the bytes this task describes may appear on
+  standard output (standard error is ignored). Every output byte must be written before the program exits.
+- Finish with `exit` (or `exit_group`) and the exit status this task gives. The program must not run off the end
+  of its code or crash.
+
+Your previous attempt was:
+<previous>
+// sort_lines — print the lines of stdin sorted in ascending byte-wise order.
+// Static AArch64 (ARMv8-A) assembly, no libc, no CRT. Entry: _start.
+//
+// NOTE on loads/stores of 16-byte entry pairs: ldp/stp accept only an
+// immediate offset (or pre/post-index), never a register offset, so the
+// entry address is formed with `add xN, xRbase, xOff` first and the
+// pair is then accessed through [xN].
+
+        .text
+        .globl  _start
+
+_start:
+        // x19 = inbuf base, x20 = read cursor (later end of data), x21 = inbuf end
+        adrp    x19, inbuf
+        add     x19, x19, :lo12:inbuf
+        adrp    x21, inbuf_end
+        add     x21, x21, :lo12:inbuf_end
+        mov     x20, x19
+
+read_loop:
+        sub     x2, x21, x20          // room left in buffer
+        cbz     x2, read_done
+        mov     x0, #0                // fd 0
+        mov     x1, x20
+        mov     x8, #63               // SYS_read
+        svc     #0                    // read(0, x20, room)
+        cbz     x0, read_done         // 0 = end of input
+        add     x20, x20, x0
+        b       read_loop
+
+read_done:
+        // Split into lines. Entries: 16 bytes each (8-byte ptr, 8-byte len).
+        // x22 = start of current line, x23 = entries base, x24 = entry write ptr,
+        // x25 = scan pointer, x20 = end of data, x19 = data base.
+        mov     x22, x19
+        adrp    x23, lines
+        add     x23, x23, :lo12:lines
+        mov     x24, x23
+        mov     x25, x22
+scan:
+        cmp     x25, x20
+        b.hs    tail_line
+        ldrb    w26, [x25]
+        cmp     w26, #10              // '\n'
+        b.eq    found
+        add     x25, x25, #1
+        b       scan
+tail_line:
+        cmp     x22, x20
+        b.hs    split_done            // empty remainder after final newline: no line
+        sub     x26, x20, x22         // final line without trailing newline
+        str     x22, [x24]
+        str     x26, [x24, #8]
+        add     x24, x24, #16
+        b       split_done
+found:
+        sub     x26, x25, x22
+        str     x22, [x24]
+        str     x26, [x24, #8]
+        add     x24, x24, #16
+        add     x25, x25, #1
+        mov     x22, x25
+        b       scan
+
+split_done:
+        sub     x21, x24, x23
+        lsr     x21, x21, #4          // n = number of lines (entries)
+
+        adrp    x20, tmparr
+        add     x20, x20, :lo12:tmparr
+
+        // Bottom-up merge sort. x19 = array, x20 = temp, x21 = n.
+        // x9 = width, x10 = i, x11 = mid, x12 = hi,
+        // x13 = left index, x14 = right index, x15 = write index.
+        mov     x9, #1
+w_loop:
+        cmp     x9, x21
+        b.hs    sort_done
+        mov     x10, #0
+i_loop:
+        add     x11, x10, x9          // mid = i + width
+        cmp     x11, x21
+        b.le    1f
+        mov     x11, x21
+1:      lsl     x12, x9, #1
+        add     x12, x10, x12         // hi = i + 2*width
+        cmp     x12, x21
+        b.le    1f
+        mov     x12, x21
+1:      mov     x13, x10
+        mov     x14, x11
+        mov     x15, x10
+m_loop:
+        cmp     x13, x11
+        b.hs    l_done                // left run exhausted
+        cmp     x14, x12
+        b.hs    r_done                // right run exhausted
+        lsl     x16, x13, #4          // byte offset of left entry
+        add     x16, x19, x16
+        ldp     x0, x1, [x16]         // left ptr, len
+        lsl     x16, x14, #4          // byte offset of right entry
+        add     x16, x19, x16
+        ldp     x2, x3, [x16]         // right ptr, len
+        bl      cmp_lines
+        cmp     x0, #0
+        b.gt    take_right
+take_left:
+        lsl     x16, x13, #4
+        add     x16, x19, x16
+        ldp     x4, x5, [x16]
+        lsl     x17, x15, #4
+        add     x17, x20, x17
+        stp     x4, x5, [x17]
+        add     x13, x13, #1
+        add     x15, x15, #1
+        b       m_loop
+take_right:
+        lsl     x16, x14, #4
+        add     x16, x19, x16
+        ldp     x4, x5, [x16]
+        lsl     x17, x15, #4
+        add     x17, x20, x17
+        stp     x4, x5, [x17]
+        add     x14, x14, #1
+        add     x15, x15, #1
+        b       m_loop
+l_done:                               // copy remaining right-run entries
+        cmp     x14, x12
+        b.hs    copyback
+        lsl     x16, x14, #4
+        add     x16, x19, x16
+        ldp     x4, x5, [x16]
+        lsl     x17, x15, #4
+        add     x17, x20, x17
+        stp     x4, x5, [x17]
+        add     x14, x14, #1
+        add     x15, x15, #1
+        b       l_done
+r_done:                               // copy remaining left-run entries
+        cmp     x13, x11
+        b.hs    copyback
+        lsl     x16, x13, #4
+        add     x16, x19, x16
+        ldp     x4, x5, [x16]
+        lsl     x17, x15, #4
+        add     x17, x20, x17
+        stp     x4, x5, [x17]
+        add     x13, x13, #1
+        add     x15, x15, #1
+        b       r_done
+copyback:                             // T[i..hi) -> E[i..hi)
+        mov     x16, x10
+cb_loop:
+        cmp     x16, x12
+        b.hs    cb_done
+        lsl     x17, x16, #4
+        add     x18, x20, x17
+        ldp     x4, x5, [x18]         // T[x16] pair
+        lsl     x17, x16, #4
+        add     x17, x19, x17
+        stp     x4, x5, [x17]         // E[x16] pair
+        add     x16, x16, #1
+        b       cb_loop
+cb_done:
+        add     x10, x10, x9, lsl #1
+        cmp     x10, x21
+        b.hs    i_done
+        b       i_loop
+i_done:
+        lsl     x9, x9, #1
+        b       w_loop
+
+sort_done:
+        // Print all lines, each followed by a newline.
+        // x19 = array, x21 = n.
+        adrp    x18, nlbyte
+        add     x18, x18, :lo12:nlbyte
+        mov     x22, #0
+out_loop:
+        cmp     x22, x21
+        b.hs    out_done
+        lsl     x16, x22, #4
+        add     x16, x19, x16
+        ldp     x1, x2, [x16]         // line ptr, line len
+        cbz     x2, o_nl
+        mov     x0, #1
+        mov     x8, #64               // SYS_write
+        svc     #0                    // write(1, line, len)
+o_nl:
+        mov     x0, #1
+        mov     x1, x18
+        mov     x2, #1
+        mov     x8, #64               // SYS_write
+        svc     #0                    // write(1, "\n", 1)
+        add     x22, x22, #1
+        b       out_loop
+
+out_done:
+        mov     x0, #0
+        mov     x8, #94               // SYS_exit_group
+        svc     #0
+
+// cmp_lines: compare two lines, unsigned byte-wise; shorter prefix first.
+// x0 = ptr1, x1 = len1, x2 = ptr2, x3 = len2 -> x0 = -1 / 0 / 1.
+cmp_lines:
+cl_loop:
+        cbz     x1, cl_left_end
+        cbz     x3, cl_right_end      // left nonempty, right empty: left greater
+        ldrb    w4, [x0], #1
+        ldrb    w5, [x2], #1
+        sub     x1, x1, #1
+        sub     x3, x3, #1
+        cmp     w4, w5
+        b.lo    cl_less
+        b.hi    cl_greater
+        b       cl_loop
+cl_right_end:
+        mov     x0, #1
+        ret
+cl_left_end:                          // left exhausted
+        cbnz    x3, cl_less           // right longer: left is a prefix, left first
+        mov     x0, #0
+        ret
+cl_less:
+        mov     x0, #-1
+        ret
+cl_greater:
+        mov     x0, #1
+        ret
+
+        .section .rodata
+nlbyte:
+        .byte   10
+
+        .bss
+        .balign 8
+inbuf:
+        .zero   32768
+inbuf_end:
+lines:
+        .zero   16384                 // 1024 entries * 16 bytes
+tmparr:
+        .zero   16384                 // 1024 entries * 16 bytes
+</previous>
+It failed:
+<failure>
+Test `one_byte` failed (stdin delivered whole; test run 2 of 42; the runs before it passed).
+stdin (1 bytes): "x"
+exit status: expected 0, got 0
+stdout differs from byte 0 on (line 1, column 1 of the expected output); expected 2 bytes in total, got 1
+  expected from byte 0: "x\n"
+  actual from byte 0:   "\n"
+</failure>
+Write a corrected, complete version. Same output format; output only the code.

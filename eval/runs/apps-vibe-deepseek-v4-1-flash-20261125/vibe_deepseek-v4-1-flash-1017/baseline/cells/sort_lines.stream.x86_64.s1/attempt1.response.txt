@@ -1,0 +1,262 @@
+# sort_lines: read stdin, split into lines, sort bytewise ascending, print each line + newline
+.globl _start
+
+.text
+
+.equ INBUF_SIZE, 65536
+.equ OUTBUF_SIZE, 65536
+.equ MAX_LINES, 1000
+
+_start:
+    # ---------------- read all of standard input ----------------
+    xor ebx, ebx                        # total bytes read
+    lea r15, [rip + inbuf]
+.read_loop:
+    mov eax, INBUF_SIZE
+    sub rax, rbx
+    jbe .read_done
+    mov rdx, rax
+    xor edi, edi                        # fd 0
+    mov rsi, r15
+    add rsi, rbx
+    xor eax, eax                        # read
+    syscall
+    test rax, rax
+    jle .read_done
+    add rbx, rax
+    jmp .read_loop
+.read_done:
+
+    # ---------------- split the buffer into lines ----------------
+    xor r12d, r12d                      # scan position
+    xor r13d, r13d                      # start of current line
+    xor r14d, r14d                      # number of lines found
+.parse_loop:
+    cmp r12, rbx
+    jae .parse_tail
+    cmp byte ptr [r15 + r12], 10
+    je .parse_line
+    inc r12
+    jmp .parse_loop
+.parse_line:
+    mov rcx, r12
+    sub rcx, r13                        # length of the line
+    cmp r14, MAX_LINES
+    jae .parse_advance
+    mov rax, r14
+    shl rax, 4
+    lea rdi, [rip + recs]
+    lea rdx, [r15 + r13]
+    mov qword ptr [rdi + rax], rdx      # record.ptr
+    mov qword ptr [rdi + rax + 8], rcx  # record.len
+    inc r14
+.parse_advance:
+    lea r13, [r12 + 1]
+    inc r12
+    jmp .parse_loop
+.parse_tail:
+    cmp r13, rbx                        # empty remainder is not a line
+    jae .parse_done
+    cmp r14, MAX_LINES
+    jae .parse_done
+    mov rcx, rbx
+    sub rcx, r13                        # final line without newline
+    mov rax, r14
+    shl rax, 4
+    lea rdi, [rip + recs]
+    lea rdx, [r15 + r13]
+    mov qword ptr [rdi + rax], rdx
+    mov qword ptr [rdi + rax + 8], rcx
+    inc r14
+.parse_done:
+
+    # ---------------- bottom-up merge sort of the records ----------------
+    lea r12, [rip + recs]               # src
+    cmp r14, 2
+    jb .sorted
+    lea r13, [rip + tmp]                # dst
+    mov ebp, 1                          # run width
+.sort_pass:
+    cmp rbp, r14
+    jae .sorted
+    xor ebx, ebx                        # lo
+.sort_run:
+    cmp rbx, r14
+    jae .sort_swap
+    lea rcx, [rbx + rbp]                # mid = min(lo + width, n)
+    cmp rcx, r14
+    jbe 1f
+    mov rcx, r14
+1:
+    lea r8, [rcx + rbp]                 # hi = min(mid + width, n)
+    cmp r8, r14
+    jbe 2f
+    mov r8, r14
+2:
+    mov rdi, r12
+    mov rsi, r13
+    mov rdx, rbx
+    call merge_range
+    lea rbx, [rbx + rbp*2]
+    jmp .sort_run
+.sort_swap:
+    mov rax, r12
+    mov r12, r13
+    mov r13, rax
+    shl rbp, 1
+    jmp .sort_pass
+.sorted:
+
+    # ---------------- build the output image ----------------
+    lea r13, [rip + outbuf]
+    xor ebx, ebx                        # output length
+    xor ebp, ebp                        # line index
+.emit_loop:
+    cmp rbp, r14
+    jae .emit_done
+    mov rax, rbp
+    shl rax, 4
+    mov rsi, qword ptr [r12 + rax]
+    mov rcx, qword ptr [r12 + rax + 8]
+    lea rdi, [r13 + rbx]
+    add rbx, rcx
+    rep movsb
+    mov byte ptr [r13 + rbx], 10
+    inc rbx
+    inc rbp
+    jmp .emit_loop
+.emit_done:
+    lea rsi, [rip + outbuf]
+    mov rdx, rbx
+.write_loop:
+    test rdx, rdx
+    je .exit_ok
+    mov eax, 1                          # write
+    mov edi, 1                          # fd 1
+    syscall
+    test rax, rax
+    jle .exit_ok
+    add rsi, rax
+    sub rdx, rax
+    jmp .write_loop
+.exit_ok:
+    mov eax, 60                         # exit
+    xor edi, edi
+    syscall
+    jmp .exit_ok
+
+# ----------------------------------------------------------------------
+# cmp_lines: compare two lines byte-wise, unsigned.
+#   rdi = a.ptr, rsi = a.len, rdx = b.ptr, rcx = b.len
+#   returns eax < 0, == 0 or > 0 ; only the sign matters
+# ----------------------------------------------------------------------
+cmp_lines:
+    mov r8, rsi
+    cmp r8, rcx
+    cmova r8, rcx                       # r8 = min(a.len, b.len)
+    xor r9d, r9d
+.cl_cmp:
+    cmp r9, r8
+    jae .cl_prefix
+    movzx eax, byte ptr [rdi + r9]
+    movzx r10d, byte ptr [rdx + r9]
+    sub eax, r10d
+    jne .cl_ret
+    inc r9
+    jmp .cl_cmp
+.cl_prefix:
+    cmp rsi, rcx
+    je .cl_zero
+    mov eax, -1                         # a is a prefix of b -> a first
+    jb .cl_ret
+    mov eax, 1
+    ret
+.cl_zero:
+    xor eax, eax
+.cl_ret:
+    ret
+
+# ----------------------------------------------------------------------
+# merge_range: merge src[lo..mid) and src[mid..hi) into dst[lo..hi)
+#   rdi = src base, rsi = dst base, rdx = lo, rcx = mid, r8 = hi
+# records are 16 bytes: [ptr][len]
+# ----------------------------------------------------------------------
+merge_range:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi                        # src
+    mov r13, rsi                        # dst
+    mov r14, rdx                        # i = lo
+    mov r15, rcx                        # j = mid
+    mov rbp, r8                         # hi
+    mov rbx, rdx                        # k = lo
+.mr_loop:
+    cmp r14, r15
+    jae .mr_rest_b
+    cmp r15, rbp
+    jae .mr_rest_a
+    mov rax, r14
+    shl rax, 4
+    mov rdi, qword ptr [r12 + rax]
+    mov rsi, qword ptr [r12 + rax + 8]
+    mov rax, r15
+    shl rax, 4
+    mov rdx, qword ptr [r12 + rax]
+    mov rcx, qword ptr [r12 + rax + 8]
+    call cmp_lines
+    test eax, eax
+    jg .mr_pick_b
+    mov rax, r14
+    inc r14
+    jmp .mr_emit
+.mr_pick_b:
+    mov rax, r15
+    inc r15
+.mr_emit:
+    shl rax, 4
+    mov rdx, qword ptr [r12 + rax]
+    mov rcx, qword ptr [r12 + rax + 8]
+    mov rax, rbx
+    inc rbx
+    shl rax, 4
+    mov qword ptr [r13 + rax], rdx
+    mov qword ptr [r13 + rax + 8], rcx
+    jmp .mr_loop
+.mr_rest_a:
+    cmp r14, r15
+    jae .mr_done
+    mov rax, r14
+    inc r14
+    jmp .mr_emit
+.mr_rest_b:
+    cmp r15, rbp
+    jae .mr_done
+    mov rax, r15
+    inc r15
+    jmp .mr_emit
+.mr_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+.bss
+.align 16
+inbuf:
+    .zero INBUF_SIZE
+.align 16
+recs:
+    .zero MAX_LINES * 16
+.align 16
+tmp:
+    .zero MAX_LINES * 16
+.align 16
+outbuf:
+    .zero OUTBUF_SIZE

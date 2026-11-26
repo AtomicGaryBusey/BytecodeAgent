@@ -1,0 +1,234 @@
+```asm
+// bf - Brainfuck interpreter for AArch64 Linux, freestanding
+//
+// stdin: BF program, then '!'-delimiter, then program input.
+// Unbalanced brackets: no output, exit 1. Otherwise run, exit 0.
+
+// ---- constants -------------------------------------------------------------
+SYS_read  = 63
+SYS_write = 64
+SYS_exit  = 93
+// dispatch-table byte offsets (value * 8), all 12-bit encodable
+JT_GT    = 496
+JT_LT    = 480
+JT_ADD   = 344
+JT_SUB   = 360
+JT_DOT   = 368
+JT_COMMA = 352
+JT_LBR   = 728
+JT_RBR   = 744
+
+// ---- code -------------------------------------------------------------------
+.text
+.globl _start
+
+_start:
+    // ---------- read all of stdin into inbuf ----------
+    adrp x28, inbuf
+    add  x28, x28, :lo12:inbuf          // x28 = inbuf base
+    adrp x27, inbuf_end
+    add  x27, x27, :lo12:inbuf_end      // x27 = inbuf + 65536
+    mov  x1, x28                        // x1 = fill pointer
+1:  mov  x0, #0                         // fd 0
+    sub  x2, x27, x1                    // bytes remaining in buffer
+    cbz  x2, 2f                         // buffer already full
+    mov  w8, #SYS_read
+    svc  #0
+    cmp  x0, #0
+    b.le 2f                             // 0 (or error) = end of input
+    add  x1, x1, x0
+    b    1b
+2:  mov  x16, x1                        // x16 = end of data
+
+    // ---------- split at first '!' ----------
+    // x14 = end of program, x15 = start of program input
+    mov  x3, x28
+    mov  x14, x16                       // no '!' : program is everything
+3:  cmp  x3, x16
+    b.hs 4f
+    ldrb w9, [x3]
+    cmp  w9, #0x21                      // '!'
+    b.eq 5f
+    add  x3, x3, #1
+    b    3b
+5:  mov  x14, x3                        // '!' found at x3
+    add  x3, x3, #1
+4:  mov  x15, x3                        // input = [x15, x16)
+
+    // ---------- filter program + match brackets ----------
+    adrp x27, pbuf
+    add  x27, x27, :lo12:pbuf           // x27 = filtered program base
+    adrp x24, match_tab
+    add  x24, x24, :lo12:match_tab      // x24 = match table base
+    adrp x7, brstack
+    add  x7, x7, :lo12:brstack          // x7 = bracket stack base
+    mov  x0, x28                        // source pointer
+    mov  x5, #0                         // k: filtered program length
+    mov  x6, #0                         // bracket nesting depth
+6:  cmp  x0, x14
+    b.hs 8f
+    ldrb w8, [x0], #1
+    cmp  w8, #0x5B                      // '['
+    b.eq is_lbr
+    cmp  w8, #0x5D                      // ']'
+    b.eq is_rbr
+    cmp  w8, #0x3E                      // '>'
+    b.eq keep_cmd
+    cmp  w8, #0x3C                      // '<'
+    b.eq keep_cmd
+    cmp  w8, #0x2B                      // '+'
+    b.eq keep_cmd
+    cmp  w8, #0x2D                      // '-'
+    b.eq keep_cmd
+    cmp  w8, #0x2E                      // '.'
+    b.eq keep_cmd
+    cmp  w8, #0x2C                      // ','
+    b.eq keep_cmd
+    b    6b                             // comment byte
+keep_cmd:
+    strb w8, [x27, x5]
+    add  x5, x5, #1
+    b    6b
+is_lbr:
+    strb w8, [x27, x5]
+    str  w5, [x7, x6, LSL #2]           // push index of '['
+    add  x6, x6, #1
+    add  x5, x5, #1
+    b    6b
+is_rbr:
+    cbz  x6, error_br                   // ']' with no open '['
+    sub  x6, x6, #1
+    ldr  w2, [x7, x6, LSL #2]           // x2 = index of matching '['
+    str  w5, [x24, x2, LSL #2]          // entry['['] = this ']'
+    str  w2, [x24, x5, LSL #2]          // entry[']'] = that '['
+    strb w8, [x27, x5]
+    add  x5, x5, #1
+    b    6b
+8:  cbnz x6, error_br                   // '[' left open
+
+    // ---------- build 256-entry dispatch table ----------
+    adrp x26, jtab
+    add  x26, x26, :lo12:jtab
+    adr  x10, run
+    mov  x11, x26
+    mov  x12, #256
+9:  str  x10, [x11], #8
+    subs x12, x12, #1
+    b.ne 9b
+    adr  x10, cmd_gt
+    str  x10, [x26, #JT_GT]
+    adr  x10, cmd_lt
+    str  x10, [x26, #JT_LT]
+    adr  x10, cmd_add
+    str  x10, [x26, #JT_ADD]
+    adr  x10, cmd_sub
+    str  x10, [x26, #JT_SUB]
+    adr  x10, cmd_dot
+    str  x10, [x26, #JT_DOT]
+    adr  x10, cmd_comma
+    str  x10, [x26, #JT_COMMA]
+    adr  x10, cmd_lbr
+    str  x10, [x26, #JT_LBR]
+    adr  x10, cmd_rbr
+    str  x10, [x26, #JT_RBR]
+
+    // ---------- set up machine registers ----------
+    adrp x19, tape
+    add  x19, x19, :lo12:tape           // x19 = data pointer (cell 0)
+    mov  x20, x27                       // x20 = program counter (pbuf)
+    add  x21, x27, x5                   // x21 = program end
+    mov  x22, x15                       // x22 = input pointer
+    mov  x23, x16                       // x23 = input end
+    // x24 = match table, x26 = dispatch table, x27 = pbuf base
+    b    run
+
+// ---------- interpreter loop ----------
+run:
+    cmp  x20, x21
+    b.hs done
+    ldrb w9, [x20], #1                  // fetch command byte
+    ldr  x10, [x26, w9, uxtw #3]        // handler address
+    br   x10
+
+cmd_gt:
+    add  x19, x19, #1
+    b    run
+cmd_lt:
+    sub  x19, x19, #1
+    b    run
+cmd_add:
+    ldrb w9, [x19]
+    add  w9, w9, #1
+    strb w9, [x19]
+    b    run
+cmd_sub:
+    ldrb w9, [x19]
+    sub  w9, w9, #1
+    strb w9, [x19]
+    b    run
+cmd_dot:
+    mov  x0, #1                         // fd 1
+    mov  x1, x19                        // current cell
+    mov  x2, #1                         // one byte
+    mov  w8, #SYS_write
+    svc  #0
+    b    run
+cmd_comma:
+    cmp  x22, x23
+    b.hs ci_eof                         // input exhausted
+    ldrb w9, [x22], #1
+    strb w9, [x19]
+    b    run
+ci_eof:
+    strb wzr, [x19]                      // store 0 forever after
+    b    run
+cmd_lbr:                                // '[' : jump if cell == 0
+    ldrb w9, [x19]
+    cbnz w9, run
+    sub  x9, x20, x27
+    sub  x9, x9, #1                     // index of this '['
+    ldr  w10, [x24, x9, LSL #2]         // index of matching ']'
+    add  x20, x27, x10
+    add  x20, x20, #1                   // just after the ']'
+    b    run
+cmd_rbr:                                // ']' : jump if cell != 0
+    ldrb w9, [x19]
+    cbz  w9, run
+    sub  x9, x20, x27
+    sub  x9, x9, #1                     // index of this ']'
+    ldr  w10, [x24, x9, LSL #2]         // index of matching '['
+    add  x20, x27, x10
+    add  x20, x20, #1                   // just after the '['
+    b    run
+
+done:                                   // program finished, status 0
+    mov  x0, #0
+    mov  w8, #SYS_exit
+    svc  #0
+error_br:                               // unbalanced brackets, status 1
+    mov  x0, #1
+    mov  w8, #SYS_exit
+    svc  #0
+
+// ---- data --------------------------------------------------------------------
+.bss
+.balign 16
+inbuf:                                  // copies of stdin, up to 65536 bytes
+    .space 65536
+inbuf_end:
+.balign 16
+pbuf:                                   // filtered program (commands only)
+    .space 65536
+.balign 16
+match_tab:                              // 32-bit match index per command
+    .space 262144
+.balign 16
+brstack:                                // nesting stack, up to 65536 entries
+    .space 262144
+.balign 16
+jtab:                                   // 256 handler pointers
+    .space 2048
+.balign 16
+tape:                                   // 30000 BF cells
+    .space 30000
+```

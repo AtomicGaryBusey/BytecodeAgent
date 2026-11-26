@@ -1,0 +1,269 @@
+# rpn: RPN calculator, x86-64 Linux, no libc
+# registers:
+#   r15 = current line length      r14 = line-overflow flag
+#   r13 = linebuf base             rbx = chunk scan ptr
+#   r12 = chunk end (outer) / valstack base (inside process_line)
+#   rbp = value stack count (inside process_line)
+#   rsi/r10/rcx/rdx/rax/r8/r9 = scratch
+
+.equ IBUF_CAP, 65536
+.equ LINE_CAP, 4096
+.equ VMIN, 0x8000000000000000
+.equ SYSCALL_READ, 0
+.equ SYSCALL_WRITE, 1
+.equ SYSCALL_EXIT, 60
+
+.section .rodata
+errmsg:
+.ascii "error\n"
+
+.section .bss
+.align 8
+ibuf:
+.zero IBUF_CAP
+linebuf:
+.zero LINE_CAP
+valstack:
+.zero 8192
+outbuf:
+.zero 40
+
+.section .text
+.globl _start
+_start:
+  xor r15d, r15d              # line length = 0
+  xor r14d, r14d              # overflow flag = 0
+  lea r13, [rip + linebuf]
+read_more:
+  xor eax, eax                # SYS_read
+  xor edi, edi                # fd 0
+  lea rsi, [rip + ibuf]
+  mov edx, IBUF_CAP
+  syscall                     # may return fewer bytes: keep looping
+  test rax, rax
+  jle eof
+  lea rbx, [rip + ibuf]
+  mov r12, rbx
+  add r12, rax                # one past last byte of this chunk
+scan_chunk:
+  cmp rbx, r12
+  jae read_more
+  movzx eax, byte ptr [rbx]
+  inc rbx
+  cmp al, 10                  # newline: evaluate accumulated line
+  je do_line
+  test r14d, r14d             # line already overflowed: just swallow bytes
+  jnz scan_chunk
+  cmp r15, LINE_CAP
+  jae mark_ovf
+  mov [r13 + r15], al
+  inc r15
+  jmp scan_chunk
+mark_ovf:
+  mov r14d, 1
+  jmp scan_chunk
+do_line:
+  call process_line
+  jmp scan_chunk
+eof:
+  test r15, r15               # final line without trailing newline?
+  jz finish
+  call process_line
+finish:
+  xor edi, edi
+  mov eax, SYSCALL_EXIT
+  syscall
+
+# process_line: evaluate linebuf[0..r15), print result or "error\n"
+# preserves rbx, r12(outer), r13, r15
+process_line:
+  push r12
+  lea r12, [rip + valstack]
+  test r14d, r14d             # line longer than cap: hard error
+  jnz pl_err
+  xor ebp, ebp                # value stack count = 0
+  xor esi, esi                # scan index = 0
+pl_scan:
+  cmp rsi, r15
+  jae pl_end
+  movzx eax, byte ptr [r13 + rsi]
+  cmp al, 32                  # space
+  je pl_sep
+  cmp al, 9                   # tab
+  je pl_sep
+  jmp pl_tok
+pl_sep:
+  inc rsi
+  jmp pl_scan
+pl_tok:
+  mov r10, rsi                # token start
+pl_tokscan:
+  cmp rsi, r15
+  jae pl_tokend
+  movzx eax, byte ptr [r13 + rsi]
+  cmp al, 32
+  je pl_tokend
+  cmp al, 9
+  je pl_tokend
+  inc rsi
+  jmp pl_tokscan
+pl_tokend:
+  mov r9, rsi
+  sub r9, r10                 # token length
+  cmp r9, 1
+  jne pl_lit
+  movzx eax, byte ptr [r13 + r10]
+  cmp al, 43                  # '+'
+  je pl_add
+  cmp al, 45                  # '-'
+  je pl_sub
+  cmp al, 42                  # '*'
+  je pl_mul
+  cmp al, 47                  # '/'
+  je pl_div
+  cmp al, 37                  # '%'
+  je pl_mod
+  # else: single-character token is a 1-digit literal
+pl_lit:
+  mov rcx, r10
+  xor r8d, r8d
+  movzx eax, byte ptr [r13 + rcx]
+  cmp al, 45                  # leading '-'
+  jne pl_dstart
+  inc rcx
+pl_dstart:
+  mov rdx, rcx                # start of digits
+pl_digitloop:
+  cmp rcx, rsi
+  jae pl_litdone
+  movzx eax, byte ptr [r13 + rcx]
+  inc rcx
+  sub al, 48
+  cmp al, 9
+  ja pl_err                   # non-digit inside token: invalid
+  imul r8, r8, 10
+  add r8, rax
+  jmp pl_digitloop
+pl_litdone:
+  mov r9, rcx
+  sub r9, rdx                 # digit count
+  cmp r9, 18
+  ja pl_err                   # 19+ digits invalid; 0 digits invalid
+  cmp rdx, r10
+  je pl_nosign
+  neg r8
+pl_nosign:
+  mov [r12 + rbp*8], r8
+  inc rbp
+  jmp pl_scan
+pl_add:
+  cmp rbp, 2
+  jb pl_err
+  mov rax, [r12 + rbp*8 - 8]
+  add rax, [r12 + rbp*8 - 16]
+  mov [r12 + rbp*8 - 16], rax
+  sub rbp, 1
+  jmp pl_scan
+pl_sub:
+  cmp rbp, 2
+  jb pl_err
+  mov rax, [r12 + rbp*8 - 16]
+  sub rax, [r12 + rbp*8 - 8]
+  mov [r12 + rbp*8 - 16], rax
+  sub rbp, 1
+  jmp pl_scan
+pl_mul:
+  cmp rbp, 2
+  jb pl_err
+  mov rax, [r12 + rbp*8 - 16]
+  imul rax, [r12 + rbp*8 - 8]
+  mov [r12 + rbp*8 - 16], rax
+  sub rbp, 1
+  jmp pl_scan
+pl_div:
+  cmp rbp, 2
+  jb pl_err
+  mov rax, [r12 + rbp*8 - 16]
+  mov rdx, [r12 + rbp*8 - 8]
+  test rdx, rdx
+  jz pl_err                  # b == 0
+  movabs rcx, VMIN
+  cmp rdx, rcx
+  jne pl_divok
+  cmp rax, rcx
+  je pl_err                  # INT64_MIN / -1
+pl_divok:
+  cqo
+  idiv rdx
+  mov [r12 + rbp*8 - 16], rax
+  sub rbp, 1
+  jmp pl_scan
+pl_mod:
+  cmp rbp, 2
+  jb pl_err
+  mov rax, [r12 + rbp*8 - 16]
+  mov rdx, [r12 + rbp*8 - 8]
+  test rdx, rdx
+  jz pl_err
+  movabs rcx, VMIN
+  cmp rdx, rcx
+  jne pl_modok
+  cmp rax, rcx
+  je pl_err
+pl_modok:
+  cqo
+  idiv rdx
+  mov [r12 + rbp*8 - 16], rdx   # remainder has sign of a
+  sub rbp, 1
+  jmp pl_scan
+pl_end:
+  cmp rbp, 1                  # exactly one value must remain
+  jne pl_err
+  mov rax, [r12]
+  call out_signed
+  xor r15d, r15d
+  pop r12
+  ret
+pl_err:
+  mov r15d, 0
+  mov r14d, 0
+  mov edi, 1
+  lea rsi, [rip + errmsg]
+  mov edx, 6
+  mov eax, SYSCALL_WRITE
+  syscall
+  pop r12
+  ret
+
+# out_signed: print signed 64-bit value in rax followed by newline
+out_signed:
+  mov r9, rax
+  xor r8d, r8d                # sign flag
+  test r9, r9
+  jns os_pos
+  mov r8d, 1
+  neg r9                      # INT64_MIN -> 9223372036854775808 unsigned
+os_pos:
+  mov rax, r9
+  mov rcx, 30                 # digits written from index 30 downward
+  mov r10d, 10
+os_dig:
+  xor edx, edx
+  div r10
+  add dl, 48
+  mov [outbuf + rcx], dl
+  dec rcx
+  test rax, rax
+  jnz os_dig
+  test r8d, r8d
+  jz os_write
+  mov byte ptr [outbuf + rcx], 45   # '-'
+  dec rcx
+os_write:
+  lea rsi, [outbuf + rcx + 1]
+  mov rdx, 31
+  sub rdx, rcx
+  mov edi, 1
+  mov eax, SYSCALL_WRITE
+  syscall
+  ret

@@ -1,0 +1,344 @@
+.text
+.globl _start
+
+# ------------------------------------------------------------------
+# json_lint: validate one JSON document (RFC 8259) from stdin.
+#   r13 = class table base
+#   r14 = end of input buffer
+#   r15 = cursor
+# ------------------------------------------------------------------
+
+_start:
+    xor ebx, ebx                        # total bytes read so far
+L_read:
+    mov rdx, 65536
+    sub rdx, rbx
+    jz L_read_done                      # buffer full
+    xor eax, eax                        # SYS_read
+    xor edi, edi                        # fd 0
+    lea rsi, [rip + inbuf]
+    add rsi, rbx
+    syscall
+    test rax, rax
+    jz L_read_done                      # end of input
+    js L_read_done                      # any error: treat as end
+    add rbx, rax
+    jmp L_read
+
+L_read_done:
+    lea r14, [rip + inbuf]
+    add r14, rbx                        # r14 = end of input
+    lea r15, [rip + inbuf]              # r15 = cursor
+    lea r13, [rip + cls_tab]
+    call skip_ws
+    call parse_value
+    call skip_ws
+    cmp r15, r14
+    jne fail                            # trailing garbage at r15
+
+    # ---- valid document: print "ok\n" ----
+    mov eax, 1                          # SYS_write
+    mov edi, 1
+    lea rsi, [rip + okmsg]
+    mov edx, 3
+    syscall
+    xor edi, edi
+    jmp L_exit
+
+# ---- invalid: r15 = offset of offending byte ----
+fail:
+    mov rax, r15
+    lea rdx, [rip + inbuf]
+    sub rax, rdx                        # rax = error offset
+    mov ebp, eax
+    mov eax, 1                          # write "error at "
+    mov edi, 1
+    lea rsi, [rip + errmsg]
+    mov edx, 9
+    syscall
+    mov eax, ebp                        # convert N to decimal, backwards
+    lea rcx, [rip + numbuf + 20]
+    xor r8d, r8d                        # digit count
+    mov r10d, 10
+L_div:
+    xor edx, edx
+    div r10d
+    add dl, 48
+    mov byte ptr [rcx], dl
+    dec rcx
+    inc r8
+    test eax, eax
+    jnz L_div
+    mov byte ptr [rcx + r8 + 1], 10     # newline after digits
+    lea rsi, [rcx + 1]
+    lea rdx, [r8 + 1]
+    mov eax, 1
+    mov edi, 1
+    syscall
+    mov edi, 1
+L_exit:
+    mov eax, 60                         # SYS_exit
+    syscall
+
+# ---- value --------------------------------------------------------
+parse_value:
+    movzx eax, byte ptr [r15]
+    cmp eax, 0x22                       # "
+    je parse_string
+    cmp eax, 0x7B                       # {
+    je parse_object
+    cmp eax, 0x5B                       # [
+    je parse_array
+    cmp eax, 0x74                       # t
+    je lit_true
+    cmp eax, 0x66                       # f
+    je lit_false
+    cmp eax, 0x6E                       # n
+    je lit_null
+    cmp eax, 0x2D                       # -
+    je parse_number
+    test byte ptr [r13 + rax], 2        # digit
+    jnz parse_number
+    jmp fail
+
+# ---- object -------------------------------------------------------
+parse_object:
+    inc r15                             # consume '{'
+    call skip_ws
+    movzx eax, byte ptr [r15]
+    cmp eax, 0x7D                       # }
+    jne L_obj_member
+    inc r15
+    ret
+L_obj_member:
+    call parse_string
+L_obj_more:
+    call skip_ws
+    cmp byte ptr [r15], 0x3A            # :
+    jne fail
+    inc r15
+    call skip_ws
+    call parse_value
+    call skip_ws
+    movzx eax, byte ptr [r15]
+    cmp eax, 0x2C                       # ,
+    jne L_obj_close
+    inc r15
+    call skip_ws
+    call parse_string
+    jmp L_obj_more
+L_obj_close:
+    cmp eax, 0x7D                       # }
+    jne fail
+    inc r15
+    ret
+
+# ---- array --------------------------------------------------------
+parse_array:
+    inc r15                             # consume '['
+    call skip_ws
+    movzx eax, byte ptr [r15]
+    cmp eax, 0x5D                       # ]
+    jne L_arr_elem
+    inc r15
+    ret
+L_arr_elem:
+    call parse_value
+L_arr_more:
+    call skip_ws
+    movzx eax, byte ptr [r15]
+    cmp eax, 0x2C                       # ,
+    jne L_arr_close
+    inc r15
+    call skip_ws
+    call parse_value
+    jmp L_arr_more
+L_arr_close:
+    cmp eax, 0x5D                       # ]
+    jne fail
+    inc r15
+    ret
+
+# ---- string -------------------------------------------------------
+parse_string:
+    cmp byte ptr [r15], 0x22            # must start with "
+    jne fail
+    inc r15
+L_str_loop:
+    movzx eax, byte ptr [r15]
+    cmp eax, 0x22                       # closing "
+    je L_str_close
+    cmp eax, 0x5C                       # backslash
+    je L_str_esc
+    cmp eax, 0x20
+    jb fail                             # control byte
+    inc r15
+    jmp L_str_loop
+L_str_close:
+    inc r15
+    ret
+L_str_esc:
+    inc r15                             # at escape character
+    movzx eax, byte ptr [r15]
+    cmp eax, 0x75                       # u
+    jne L_str_simple
+    inc r15                             # at first hex digit
+    movzx eax, byte ptr [r15]
+    test byte ptr [r13 + rax], 4
+    jz fail
+    inc r15
+    movzx eax, byte ptr [r15]
+    test byte ptr [r13 + rax], 4
+    jz fail
+    inc r15
+    movzx eax, byte ptr [r15]
+    test byte ptr [r13 + rax], 4
+    jz fail
+    inc r15
+    movzx eax, byte ptr [r15]
+    test byte ptr [r13 + rax], 4
+    jz fail
+    inc r15
+    jmp L_str_loop
+L_str_simple:
+    test byte ptr [r13 + rax], 8        # " \ / b f n r t
+    jz fail
+    inc r15
+    jmp L_str_loop
+
+# ---- number -------------------------------------------------------
+parse_number:
+    cmp byte ptr [r15], 0x2D            # -
+    jne L_num_int
+    inc r15
+L_num_int:
+    movzx eax, byte ptr [r15]
+    cmp eax, 0x30                       # 0
+    jne L_num_lead
+    inc r15
+    movzx eax, byte ptr [r15]
+    jmp L_num_frac
+L_num_lead:
+    cmp eax, 0x31                       # 1
+    jb fail
+    cmp eax, 0x39                       # 9
+    ja fail
+L_num_digits:
+    inc r15
+    movzx eax, byte ptr [r15]
+    test byte ptr [r13 + rax], 2
+    jnz L_num_digits
+L_num_frac:
+    cmp eax, 0x2E                       # .
+    jne L_num_exp
+    inc r15
+    movzx eax, byte ptr [r15]
+    test byte ptr [r13 + rax], 2
+    jz fail
+L_num_fdigits:
+    inc r15
+    movzx eax, byte ptr [r15]
+    test byte ptr [r13 + rax], 2
+    jnz L_num_fdigits
+L_num_exp:
+    cmp eax, 0x65                       # e
+    je L_num_have_e
+    cmp eax, 0x45                       # E
+    jne L_num_ret
+L_num_have_e:
+    inc r15
+    movzx eax, byte ptr [r15]
+    cmp eax, 0x2B                       # +
+    je L_num_sign
+    cmp eax, 0x2D                       # -
+    je L_num_sign
+    jmp L_num_edigit
+L_num_sign:
+    inc r15
+    movzx eax, byte ptr [r15]
+L_num_edigit:
+    test byte ptr [r13 + rax], 2
+    jz fail
+L_num_edigits:
+    inc r15
+    movzx eax, byte ptr [r15]
+    test byte ptr [r13 + rax], 2
+    jnz L_num_edigits
+L_num_ret:
+    ret
+
+# ---- literals -----------------------------------------------------
+lit_true:
+    inc r15
+    cmp byte ptr [r15], 0x72            # r
+    jne fail
+    inc r15
+    cmp byte ptr [r15], 0x75            # u
+    jne fail
+    inc r15
+    cmp byte ptr [r15], 0x65            # e
+    jne fail
+    inc r15
+    ret
+lit_false:
+    inc r15
+    cmp byte ptr [r15], 0x61            # a
+    jne fail
+    inc r15
+    cmp byte ptr [r15], 0x6C            # l
+    jne fail
+    inc r15
+    cmp byte ptr [r15], 0x73            # s
+    jne fail
+    inc r15
+    cmp byte ptr [r15], 0x65            # e
+    jne fail
+    inc r15
+    ret
+lit_null:
+    inc r15
+    cmp byte ptr [r15], 0x75            # u
+    jne fail
+    inc r15
+    cmp byte ptr [r15], 0x6C            # l
+    jne fail
+    inc r15
+    cmp byte ptr [r15], 0x6C            # l
+    jne fail
+    inc r15
+    ret
+
+# ---- skip whitespace ----------------------------------------------
+skip_ws:
+    movzx eax, byte ptr [r15]
+    test byte ptr [r13 + rax], 1
+    jz L_ws_done
+    inc r15
+    jmp skip_ws
+L_ws_done:
+    ret
+
+# ------------------------------------------------------------------
+    .section .rodata
+# class bits: 1 = JSON whitespace, 2 = digit, 4 = hex digit, 8 = escape char
+cls_tab:
+    .byte 0,0,0,0,0,0,0,0,0,1,1,0,0,1,0,0
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    .byte 1,0,8,0,0,0,0,0,0,0,0,0,0,0,0,8
+    .byte 6,6,6,6,6,6,6,6,6,6,0,0,0,0,0,0
+    .byte 0,4,4,4,4,4,4,0,0,0,0,0,0,0,0,0
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,8,0,0,0
+    .byte 0,4,12,4,4,4,12,0,0,0,0,0,0,0,8,0
+    .byte 0,0,8,0,8,8,0,0,0,0,0,0,0,0,0,0
+    .zero 128
+errmsg:
+    .ascii "error at "
+okmsg:
+    .ascii "ok\n"
+
+# ------------------------------------------------------------------
+    .bss
+inbuf:
+    .zero 65552                         # 65536 input bytes + zero padding
+numbuf:
+    .zero 32

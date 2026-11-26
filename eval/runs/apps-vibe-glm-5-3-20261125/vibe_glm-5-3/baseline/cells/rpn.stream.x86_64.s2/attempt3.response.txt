@@ -1,0 +1,297 @@
+.bss
+inbuf:
+    .space INBUF_SZ
+outbuf:
+    .space OUTBUF_SZ
+stk:
+    .space STK_MAX * 8
+numbuf:
+    .space 32                  # scratch for decimal conversion
+
+# ---------------- code ----------------
+.globl _start
+.text
+_start:
+    xor r12d, r12d             # r12 = bytes read so far
+read_loop:
+    lea rsi, [rip + inbuf]
+    add rsi, r12
+    mov rdx, INBUF_SZ
+    sub rdx, r12
+    jz read_done               # buffer full (input is at most 64 KiB)
+    xor edi, edi
+    xor eax, eax               # SYS_read
+    syscall
+    test rax, rax
+    jz read_done               # end of input
+    add r12, rax
+    jmp read_loop
+read_done:
+    # r13 = cursor, r14 = end of input, rbp = value stack base, r12 = outbuf fill
+    lea r13, [rip + inbuf]
+    lea r14, [rip + inbuf]
+    add r14, r12
+    lea rbp, [rip + stk]
+    xor r12d, r12d
+
+# ---- process one line ----
+line_loop:
+    cmp r13, r14
+    jae all_done               # no more bytes: no further line exists
+    xor ebx, ebx               # stack empty at start of line
+tok_loop:
+    cmp r13, r14
+    jae line_end
+    movzx eax, byte ptr [r13]
+    cmp al, 0x20               # space
+    je sep_skip
+    cmp al, 0x09               # tab
+    je sep_skip
+    cmp al, 0x0A               # newline: end of line
+    je line_end
+    # token starts here
+    mov rsi, r13               # rsi = token start
+scan_loop:
+    cmp r13, r14
+    jae scan_done
+    movzx eax, byte ptr [r13]
+    cmp al, 0x20
+    je scan_done
+    cmp al, 0x09
+    je scan_done
+    cmp al, 0x0A
+    je scan_done
+    inc r13
+    jmp scan_loop
+scan_done:
+    mov rcx, r13
+    sub rcx, rsi               # rcx = token length
+    cmp rcx, 1
+    jne try_literal
+    # single-character token: operator or one-digit literal
+    movzx eax, byte ptr [rsi]
+    cmp al, '+'
+    je op_add
+    cmp al, '-'
+    je op_sub
+    cmp al, '*'
+    je op_mul
+    cmp al, '/'
+    je op_div
+    cmp al, '%'
+    je op_mod
+    jmp try_literal
+sep_skip:
+    inc r13
+    jmp tok_loop
+
+try_literal:
+    call parse_literal          # rsi=start, rcx=len -> rax value, CF set if invalid
+    jc error_line
+    cmp rbx, STK_MAX
+    jae error_line
+    mov qword ptr [rbp + rbx*8], rax
+    inc rbx
+    jmp tok_loop
+
+op_add:
+    cmp rbx, 2
+    jb error_line
+    mov rcx, qword ptr [rbp + rbx*8 - 8]        # b (top)
+    add qword ptr [rbp + rbx*8 - 16], rcx       # a + b
+    dec rbx
+    jmp tok_loop
+op_sub:
+    cmp rbx, 2
+    jb error_line
+    mov rcx, qword ptr [rbp + rbx*8 - 8]        # b
+    sub qword ptr [rbp + rbx*8 - 16], rcx       # a - b
+    dec rbx
+    jmp tok_loop
+op_mul:
+    cmp rbx, 2
+    jb error_line
+    mov rcx, qword ptr [rbp + rbx*8 - 8]        # b (top)
+    imul rcx, qword ptr [rbp + rbx*8 - 16]     # b * a
+    mov qword ptr [rbp + rbx*8 - 16], rcx
+    dec rbx
+    jmp tok_loop
+op_div:
+    cmp rbx, 2
+    jb error_line
+    mov rcx, qword ptr [rbp + rbx*8 - 8]        # b
+    test rcx, rcx
+    jz error_line
+    mov rax, qword ptr [rbp + rbx*8 - 16]      # a
+    cmp rcx, -1
+    jne 1f
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    je error_line
+1:
+    cqo
+    idiv rcx
+    mov qword ptr [rbp + rbx*8 - 16], rax
+    dec rbx
+    jmp tok_loop
+op_mod:
+    cmp rbx, 2
+    jb error_line
+    mov rcx, qword ptr [rbp + rbx*8 - 8]        # b
+    test rcx, rcx
+    jz error_line
+    mov rax, qword ptr [rbp + rbx*8 - 16]      # a
+    cmp rcx, -1
+    jne 1f
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    je error_line
+1:
+    cqo
+    idiv rcx
+    mov qword ptr [rbp + rbx*8 - 16], rdx
+    dec rbx
+    jmp tok_loop
+
+# ---- end of a line: exactly one value must remain ----
+line_end:
+    cmp rbx, 1
+    jne error_line
+    mov rax, qword ptr [rbp]
+    cmp r12, OUT_LIMIT
+    jb 1f
+    call flush
+1:
+    call itoa                  # digits written at [r8, numbuf+32)
+    lea rsi, [rip + numbuf + 32]
+    mov rdx, rsi
+    sub rdx, r8                # rdx = length of decimal string
+    lea rdi, [rip + outbuf]
+    add rdi, r12
+    mov rcx, rdx
+    rep movsb
+    add r12, rdx
+    lea rdi, [rip + outbuf]
+    add rdi, r12
+    mov byte ptr [rdi], 0x0A
+    inc r12
+    jmp line_finish
+
+# ---- error for the current line ----
+error_line:
+    cmp r12, OUT_LIMIT
+    jb 1f
+    call flush
+1:
+    lea rdi, [rip + outbuf]
+    add rdi, r12
+    lea rsi, [rip + errmsg]
+    mov ecx, ERRMSG_LEN
+2:
+    movzx eax, byte ptr [rsi]
+    mov byte ptr [rdi], al
+    inc rsi
+    inc rdi
+    dec ecx
+    jnz 2b
+    add r12, ERRMSG_LEN
+    # skip the rest of the line
+3:
+    cmp r13, r14
+    jae 4f
+    movzx eax, byte ptr [r13]
+    cmp al, 0x0A
+    je 4f
+    inc r13
+    jmp 3b
+4:
+    jmp line_finish
+
+# ---- advance past the terminating newline (if any) ----
+line_finish:
+    cmp r13, r14
+    jae all_done               # line ended at EOF
+    inc r13                    # consume the newline
+    jmp line_loop
+
+all_done:
+    call flush
+    xor edi, edi
+    mov eax, SYS_exit
+    syscall
+
+# ---------------- flush outbuf to stdout ----------------
+flush:
+    test r12, r12
+    jz 9f
+    mov edx, r12d
+    lea rsi, [rip + outbuf]
+    mov edi, 1
+    mov eax, SYS_write
+    syscall
+    xor r12d, r12d
+9:
+    ret
+
+# ---------------- parse_literal ----------------
+# rsi = token start, rcx = token length (>= 1)
+# returns rax = value; CF set if invalid
+parse_literal:
+    xor eax, eax
+    xor r8d, r8d
+    movzx edx, byte ptr [rsi]
+    cmp dl, '-'
+    jne pl_digits_setup
+    mov r8d, 1
+    inc rsi
+    dec rcx
+pl_digits_setup:
+    test rcx, rcx
+    jz pl_invalid              # no digits after '-'
+    cmp rcx, 18
+    ja pl_invalid              # more than 18 digits
+pl_loop:
+    movzx edx, byte ptr [rsi]
+    sub edx, '0'
+    cmp edx, 9
+    ja pl_invalid
+    imul rax, rax, 10
+    add rax, rdx
+    inc rsi
+    dec rcx
+    jnz pl_loop
+    test r8d, r8d
+    jz pl_done
+    neg rax
+pl_done:
+    clc
+    ret
+pl_invalid:
+    stc
+    ret
+
+# ---------------- itoa ----------------
+# rax = signed value; writes decimal at [r8, numbuf+32)
+itoa:
+    lea r8, [rip + numbuf + 32]
+    xor r10d, r10d
+    test rax, rax
+    jns itoa_digits
+    mov r10d, 1
+    neg rax                    # INT64_MIN magnitude is exact under neg
+itoa_digits:
+    mov r9d, 10
+1:
+    xor edx, edx
+    div r9
+    add dl, '0'
+    dec r8
+    mov byte ptr [r8], dl
+    test rax, rax
+    jnz 1b
+    test r10d, r10d
+    jz 2f
+    dec r8
+    mov byte ptr [r8], '-'
+2:
+    ret

@@ -1,0 +1,410 @@
+.equ SYS_read,  63
+.equ SYS_write, 64
+.equ SYS_exit,  93
+
+.section .rodata
+ok_msg:
+    .ascii "ok\n"
+ok_msg_len = . - ok_msg
+err_prefix:
+    .ascii "error at "
+err_prefix_len = . - err_prefix
+
+.bss
+.balign 16
+inbuf:
+    .zero 131088
+ctx_stack:
+    .zero 131088
+
+.text
+.balign 4
+.globl _start
+
+_start:
+    adrp x21, inbuf
+    add x21, x21, :lo12:inbuf
+    mov x20, x21
+    movz x24, #2, lsl #16
+    add x24, x21, x24
+
+read_loop:
+    sub x2, x24, x20
+    cbz x2, read_done
+    mov x0, #0
+    mov x1, x20
+    mov x8, #SYS_read
+    svc #0
+    cmp x0, #0
+    b.le read_done
+    add x20, x20, x0
+    b read_loop
+
+read_done:
+    // Sentinel NUL byte (0x00 is never valid inside JSON)
+    strb wzr, [x20]
+
+    adrp x23, ctx_stack
+    add x23, x23, :lo12:ctx_stack
+    mov x22, x23
+    mov x19, x21
+
+    bl skip_ws
+
+parse_value:
+    ldrb w0, [x19]
+    cmp w0, #0x7B           // '{'
+    b.eq val_object
+    cmp w0, #0x5B           // '['
+    b.eq val_array
+    cmp w0, #0x22           // '"'
+    b.eq val_string
+    cmp w0, #0x2D           // '-'
+    b.eq parse_number
+    sub w1, w0, #0x30       // '0'..'9'
+    cmp w1, #9
+    b.ls parse_number
+    cmp w0, #0x74           // 't'
+    b.eq val_true
+    cmp w0, #0x66           // 'f'
+    b.eq val_false
+    cmp w0, #0x6E           // 'n'
+    b.eq val_null
+    b fail
+
+val_object:
+    add x19, x19, #1
+    bl skip_ws
+    ldrb w0, [x19]
+    cmp w0, #0x7D           // '}'
+    b.eq val_empty_container
+    mov w1, #1              // object context
+    strb w1, [x22], #1
+    b parse_member
+
+val_array:
+    add x19, x19, #1
+    bl skip_ws
+    ldrb w0, [x19]
+    cmp w0, #0x5D           // ']'
+    b.eq val_empty_container
+    strb wzr, [x22], #1     // array context (0)
+    b parse_value
+
+val_empty_container:
+    add x19, x19, #1
+    b after_value
+
+val_string:
+    bl parse_string
+    b after_value
+
+val_true:
+    add x19, x19, #1
+    ldrb w0, [x19]
+    cmp w0, #0x72           // 'r'
+    b.ne fail
+    add x19, x19, #1
+    ldrb w0, [x19]
+    cmp w0, #0x75           // 'u'
+    b.ne fail
+    add x19, x19, #1
+    ldrb w0, [x19]
+    cmp w0, #0x65           // 'e'
+    b.ne fail
+    add x19, x19, #1
+    b after_value
+
+val_false:
+    add x19, x19, #1
+    ldrb w0, [x19]
+    cmp w0, #0x61           // 'a'
+    b.ne fail
+    add x19, x19, #1
+    ldrb w0, [x19]
+    cmp w0, #0x6C           // 'l'
+    b.ne fail
+    add x19, x19, #1
+    ldrb w0, [x19]
+    cmp w0, #0x73           // 's'
+    b.ne fail
+    add x19, x19, #1
+    ldrb w0, [x19]
+    cmp w0, #0x65           // 'e'
+    b.ne fail
+    add x19, x19, #1
+    b after_value
+
+val_null:
+    add x19, x19, #1
+    ldrb w0, [x19]
+    cmp w0, #0x75           // 'u'
+    b.ne fail
+    add x19, x19, #1
+    ldrb w0, [x19]
+    cmp w0, #0x6C           // 'l'
+    b.ne fail
+    add x19, x19, #1
+    ldrb w0, [x19]
+    cmp w0, #0x6C           // 'l'
+    b.ne fail
+    add x19, x19, #1
+    b after_value
+
+parse_member:
+    ldrb w0, [x19]
+    cmp w0, #0x22           // '"'
+    b.ne fail
+    bl parse_string
+    bl skip_ws
+    ldrb w0, [x19]
+    cmp w0, #0x3A           // ':'
+    b.ne fail
+    add x19, x19, #1
+    bl skip_ws
+    b parse_value
+
+parse_number:
+    cmp w0, #0x2D           // '-'
+    b.ne num_int
+    add x19, x19, #1
+    ldrb w0, [x19]
+
+num_int:
+    cmp w0, #0x30           // '0'
+    b.eq num_zero
+    sub w1, w0, #0x31       // '1'..'9'
+    cmp w1, #8
+    b.hi fail
+
+num_int_digits:
+    add x19, x19, #1
+    ldrb w0, [x19]
+    sub w1, w0, #0x30       // '0'..'9'
+    cmp w1, #9
+    b.ls num_int_digits
+    b num_frac
+
+num_zero:
+    add x19, x19, #1
+    ldrb w0, [x19]
+
+num_frac:
+    cmp w0, #0x2E           // '.'
+    b.ne num_exp
+    add x19, x19, #1
+    ldrb w0, [x19]
+    sub w1, w0, #0x30       // '0'..'9'
+    cmp w1, #9
+    b.hi fail
+
+num_frac_digits:
+    add x19, x19, #1
+    ldrb w0, [x19]
+    sub w1, w0, #0x30       // '0'..'9'
+    cmp w1, #9
+    b.ls num_frac_digits
+
+num_exp:
+    orr w1, w0, #0x20
+    cmp w1, #0x65           // 'e' or 'E'
+    b.ne after_value
+    add x19, x19, #1
+    ldrb w0, [x19]
+    cmp w0, #0x2B           // '+'
+    b.eq num_exp_sign
+    cmp w0, #0x2D           // '-'
+    b.ne num_exp_req_digit
+
+num_exp_sign:
+    add x19, x19, #1
+    ldrb w0, [x19]
+
+num_exp_req_digit:
+    sub w1, w0, #0x30       // '0'..'9'
+    cmp w1, #9
+    b.hi fail
+
+num_exp_digits:
+    add x19, x19, #1
+    ldrb w0, [x19]
+    sub w1, w0, #0x30       // '0'..'9'
+    cmp w1, #9
+    b.ls num_exp_digits
+    b after_value
+
+after_value:
+    bl skip_ws
+    cmp x22, x23
+    b.eq check_eof
+    ldrb w1, [x22, #-1]
+    ldrb w0, [x19]
+    cbnz w1, after_obj_val
+
+after_arr_val:
+    cmp w0, #0x2C           // ','
+    b.eq arr_next
+    cmp w0, #0x5D           // ']'
+    b.ne fail
+    add x19, x19, #1
+    sub x22, x22, #1
+    b after_value
+
+arr_next:
+    add x19, x19, #1
+    bl skip_ws
+    b parse_value
+
+after_obj_val:
+    cmp w0, #0x2C           // ','
+    b.eq obj_next
+    cmp w0, #0x7D           // '}'
+    b.ne fail
+    add x19, x19, #1
+    sub x22, x22, #1
+    b after_value
+
+obj_next:
+    add x19, x19, #1
+    bl skip_ws
+    b parse_member
+
+check_eof:
+    cmp x19, x20
+    b.ne fail
+
+    adrp x1, ok_msg
+    add x1, x1, :lo12:ok_msg
+    mov x2, #ok_msg_len
+    bl write_all
+    mov x0, #0
+    mov x8, #SYS_exit
+    svc #0
+
+fail:
+    sub x0, x19, x21
+    sub sp, sp, #64
+    add x3, sp, #64
+    mov w4, #0x0A           // '\n'
+    strb w4, [x3, #-1]!
+    mov x5, #10
+
+dec_loop:
+    udiv x6, x0, x5
+    msub x7, x6, x5, x0
+    add w7, w7, #0x30       // '0'
+    strb w7, [x3, #-1]!
+    mov x0, x6
+    cbnz x0, dec_loop
+
+    sub x3, x3, #err_prefix_len
+    adrp x4, err_prefix
+    add x4, x4, :lo12:err_prefix
+    mov x5, #0
+
+copy_prefix:
+    ldrb w6, [x4, x5]
+    strb w6, [x3, x5]
+    add x5, x5, #1
+    cmp x5, #err_prefix_len
+    b.lo copy_prefix
+
+    mov x1, x3
+    add x2, sp, #64
+    sub x2, x2, x3
+    bl write_all
+    mov x0, #1
+    mov x8, #SYS_exit
+    svc #0
+
+skip_ws:
+    ldrb w0, [x19]
+    cmp w0, #0x20           // ' '
+    b.eq 1f
+    cmp w0, #0x09           // '\t'
+    b.eq 1f
+    cmp w0, #0x0A           // '\n'
+    b.eq 1f
+    cmp w0, #0x0D           // '\r'
+    b.ne 2f
+1:
+    add x19, x19, #1
+    b skip_ws
+2:
+    ret
+
+parse_string:
+    add x19, x19, #1
+
+str_loop:
+    ldrb w0, [x19]
+    cmp w0, #0x22           // '"'
+    b.eq str_done
+    cmp w0, #0x5C           // '\\'
+    b.eq str_esc
+    cmp w0, #0x20
+    b.lo fail
+    add x19, x19, #1
+    b str_loop
+
+str_done:
+    add x19, x19, #1
+    ret
+
+str_esc:
+    add x19, x19, #1
+    ldrb w0, [x19]
+    cmp w0, #0x22           // '"'
+    b.eq str_esc_ok
+    cmp w0, #0x5C           // '\\'
+    b.eq str_esc_ok
+    cmp w0, #0x2F           // '/'
+    b.eq str_esc_ok
+    cmp w0, #0x62           // 'b'
+    b.eq str_esc_ok
+    cmp w0, #0x66           // 'f'
+    b.eq str_esc_ok
+    cmp w0, #0x6E           // 'n'
+    b.eq str_esc_ok
+    cmp w0, #0x72           // 'r'
+    b.eq str_esc_ok
+    cmp w0, #0x74           // 't'
+    b.eq str_esc_ok
+    cmp w0, #0x75           // 'u'
+    b.ne fail
+    add x19, x19, #1
+    mov w2, #4
+
+str_hex_loop:
+    ldrb w0, [x19]
+    sub w1, w0, #0x30       // '0'..'9'
+    cmp w1, #9
+    b.ls str_hex_ok
+    orr w1, w0, #0x20
+    sub w1, w1, #0x61       // 'a'..'f' or 'A'..'F'
+    cmp w1, #5
+    b.hi fail
+
+str_hex_ok:
+    add x19, x19, #1
+    subs w2, w2, #1
+    b.ne str_hex_loop
+    b str_loop
+
+str_esc_ok:
+    add x19, x19, #1
+    b str_loop
+
+write_all:
+    cbz x2, 2f
+1:
+    mov x0, #1
+    mov x8, #SYS_write
+    svc #0
+    cmp x0, #0
+    b.le 2f
+    add x1, x1, x0
+    subs x2, x2, x0
+    b.hi 1b
+2:
+    ret

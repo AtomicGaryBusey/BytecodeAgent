@@ -159,13 +159,22 @@ def collect_codex() -> VendorReport:
     return r
 
 
-def collect_agy() -> VendorReport:
-    from bca.liveeval.vendor_agy import AgySubject
+def collect_agy(home: Path | None = None) -> VendorReport:
+    from bca.liveeval.vendor_agy import AGY_TOKEN_FILE, AgySubject
 
     r = VendorReport("agy", _version(AgySubject), AgySubject.audited_versions)
     with tempfile.TemporaryDirectory(prefix="bca-agy-models-") as tmp:
         app = Path(tmp) / ".gemini" / "antigravity-cli"
         app.mkdir(parents=True)
+        # The sign-in is in the keyring (reached over the session bus, kept by child_env) or, when the keyring is
+        # unusable, in agy's token file; without a copy of that file a private HOME reads as signed out. Copied in
+        # read-only use (a listing makes no model call); a refreshed token is not copied back: Google keeps the
+        # refresh token, so the user's file stays valid.
+        token = (home or Path("~").expanduser()) / AGY_TOKEN_FILE
+        if token.is_file():
+            dst = Path(tmp) / AGY_TOKEN_FILE
+            dst.write_bytes(token.read_bytes())
+            dst.chmod(0o600)
         (app / "last_check.timestamp").touch()  # the background updater skips a check < 15 minutes old
         env = {"HOME": tmp, "TMPDIR": tmp, "XDG_CONFIG_HOME": f"{tmp}/.config", "XDG_CACHE_HOME": f"{tmp}/.cache",
                "XDG_DATA_HOME": f"{tmp}/.local/share", "XDG_STATE_HOME": f"{tmp}/.local/state"}

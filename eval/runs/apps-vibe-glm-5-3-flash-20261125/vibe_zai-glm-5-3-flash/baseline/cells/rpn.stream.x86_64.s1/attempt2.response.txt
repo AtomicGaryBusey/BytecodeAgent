@@ -1,0 +1,524 @@
+Looking at the failure: line 2 is `-7 2 /`, expected `-3`. The division bug: the `1:` local label for the INT64_MIN check collides with... actually the issue is in `op_div`: after `idiv`, we jump to `op_pushback` which stores to `valstack + rbp*8 - 8` after `dec ebp`. Wait, let's trace: rbp = stack count. Stack: [0..rbp). Pop b = [rbp*8-8], a = [rbp*8-16]. Result should go at... after dec ebp, ebp = old count-1, store at ebp*8-8 = old count*8-16. That's the `a` slot. Hmm, wait — that stores at position (rbp_old-1), which is rbp*8-16... dec ebp; mov [valstack + rbp*8 - 8], rax with new rbp = old-1, so address = (old-1)*8 - 8 = old*8 - 16 = a slot. OK that's fine.
+
+But wait — in `op_div`, `idiv rcx` with quotient in rax... but before idiv we set rdx? Actually for op_div, the check `cmp rax, rdx; jne 1f` — the local label `1:` is used in both op_div and op_mod. In op_div, `1f` refers to the next `1:` which is the one in op_div itself. Fine.
+
+The actual bug: in op_div, sign... `cqo; idiv` — idiv rcx: quotient rax, remainder rdx. Result -7/2 = -3.5 truncated toward zero = -3. So -7 2 / should give -3. But output showed "3".
+
+Hmm, why 3? Wait — wait, line 2 output was "3" not "-3". Hmm. Actually wait, expected output "-3\n" but got "3\n". So the negative sign was lost. Ah — neg on the value... no, printing. In print_result: `test r8, r8; jns pr_digits`. If rax = -3, r8 = -3, js not taken, print '-', neg r8 → 3, print "3". So "-3". But got "3" without sign.
+
+Wait, actually the actual output from byte 2 is "3\nerror..." — so line 2 printed "3" instead of "-3". Hmm, so the sign was lost somewhere. Let me trace op_div: rax = a = -7, rcx = b = 2. Then `mov r11, rdx` — save token cursor (rdx is token cursor!). Then rdx = INT64_MIN; cmp; jne 1f; 1: cqo; idiv rcx → rax = -3, rdx = -1. mov rdx, r11 restore. jmp op_pushback. Stores -3. Print: sign should appear.
+
+Hmm wait, but actually — wait. Line 1 "3 4 +" printed "7" correctly? Expected byte 2 onwards "-3\n...". Actual "3\n" — so line1 "7\n" passed (byte 2 differs). Line 2 printed "3" not "-3". 
+
+Wait — is the problem in the literal parse of "-7"? `-` then digits 7 → neg → -7, pushed. Then "2" pushed. Then op `/`. Hmm.
+
+Actually — wait. Let me check the local label `1:` usage. In op_div:
+```
+    cmp rax, rdx
+    jne 1f
+    cmp rcx, -1
+    je line_error
+1:  cqo
+```
+Hmm wait, but earlier in the file there's `find_nl:` ... no `1:` labels before. OK.
+
+Hmm, what could turn -3 into 3? The neg in print? js tests r8. r8 = rax. If idiv gave... hmm, idiv with rdx = INT64_MIN? No wait — to do cqo, rdx must equal sign of rax. But we SET rdx = INT64_MIN before cmp! cmp rax, rdx: rax=-7, rdx=INT64_MIN, not equal, jne 1f → skip. Then `cqo` — rdx not clobbered since jne skipped... cqo sets rdx from rax sign. Fine. idiv → -3.
+
+Hmm. Wait, actually, maybe the problem is that reading `mov rax, [valstack + rbp*8 - 16]` — rbp is 32-bit but was set with xor ebp,ebp and inc — fine.
+
+Wait — actually let me re-examine op_div ordering: `mov r11, rdx` — rdx is the token cursor here? In tok_loop, rdx = token cursor (after've scanned). Yes. Then in op_pushback... jmp tok_loop, rdx restored. OK.
+
+Hmm... Let me re-trace the whole example input more carefully, considering reading. Input is 35 bytes, delivered whole. rbx=35. r15 = inbuf address, rbx = end.
+
+Line 1: "3 4 +". line_loop: r12 < rbx. find_nl scans from r12... finds newline at end. r14 = newline position. rdx = r12 token cursor. rbp = 0.
+
+tok_loop: '3' → token: r10 = start, scan_tok: inc rdx — points at ' ' → have_tok. len = 1, not operator... wait! cmp rax,1: jne parse_lit. Single char '3' — first checked against operators: not +-*/%... so falls to parse_lit. Parses '3' → value 3, digits=1, push. Wait — but a single '-' is the operator. Handled. Single '+' etc handled. Single digit goes to parse_lit. Fine.
+
+Push 3, rbp=1. tok_loop: ' ' skip. '2' token...
+
+Wait — line 1 tokens: '3','4','+'. '+' token: len 1, matches op_add. cmp ebp,2 — rbp=2, ok. rax = [valstack+0] = 3, + [valstack+8] = 4 → 7. op_pushback: dec ebp → 1, store [valstack + 0] = 7. check_final: rbp==1 → print 7. Output "7\n". Expected "7\n" — matches (byte 2 differs from there).
+
+Line 2: "-7 2 /". Parse "-7": r10 start, scan: inc → ' ' → have_tok. len=2 → parse_lit. cmp byte [rsi],45 → '-', r8d=1, inc rsi. Digits: '7' → r11=7, r9=1. lit_done: rsi == rdx. r9=1 ok. neg r11 → -7. push. Then '2' push. Then '/': op_div.
+
+op_div: rbp=2. rax = [valstack + 16 - 16] = [valstack] = -7. rcx = [valstack + 8] = 2. test ok. r11 = rdx (cursor). rdx = INT64_MIN. cmp rax, rdx → jne 1f. cqo → rdx = -1 (sign of -7). idiv rcx → rax = -3, rdx = -1. mov rdx, r11. jmp op_pushback. dec ebp → 1, store [valstack] = -3.
+
+check_final: print -3. test r8,r8 → negative → '-' printed, neg r8 = 3, pr_digits → "3". So "-3\n". 
+
+Hmm, that seems right! But actual got "3\n". So something must differ. Maybe idiv overflow flag... no.
+
+Wait — maybe the issue: `cmp rcx, -1` — in GNU as Intel syntax, `-1`... fine.
+
+Hmm, wait — maybe the actual issue is the read handling: test run 4 of 46, "stdin delivered whole" — so full input. Hmm.
+
+Let me reconsider: actual output "3\nerror\nerror\n14\n" from byte 2. So line1 printed "7\n" correctly (byte 0-1). Line 2 printed "3\n" — missing '-'. Line 3 "1 +" error ✓. Line 4 empty error ✓. Line 5 "5 1 2 + 4 * + 3 -" → 14 ✓.
+
+So only line 2 wrong: -3 printed as 3. Where could the sign get lost? 
+
+In op_div... `mov r11, rdx` before checking. Then after idiv, `mov rdx, r11` restore. Fine.
+
+Hmm — wait. Is there an issue with `idiv rcx` where rcx... 2. -7/2 = -3 (truncated toward zero). Yes.
+
+Hmm — print_result: `mov r8, rax` — but rax at check_final: `mov rax, [valstack]` = -3. test r8, r8: -3 has sign bit → jns not taken → print '-' at [rsi] where rsi = outbuf... wait!
+
+`lea rsi, [rip + outbuf]` — then `mov byte ptr [rsi], 45` then `inc rsi`. Then pr_digits: `lea r10, [rip + outbuf + 21]`. pr_loop divides: rax = r8... wait: `mov rax, r8` — first iteration rax = 3 (after neg). div rcx → rax=0, rdx=3. '3' stored. r8=0. Stop. r10 points at '3'. `mov byte ptr [rip + outbuf + 21], 10` — newline at index 21. digits: outbuf[20]='3'. Output: '-' at outbuf[0], then write from r10 = outbuf+20, length = outbuf+22 - (outbuf+20) = 2 → "3\n" — MISSING THE '-'!
+
+That's the bug! The '-' is written at outbuf[0], but the output starts at r10 which points at the digits. The '-' should be written just before the digits, i.e., at outbuf+19 (outbuf+20-1), or set rsi relative to digit end.
+
+Fix: compute digits into outbuf+21 area, then if negative write '-' at outbuf+19? Better: fill digits right-to-left ending at outbuf+20 exclusive... Let me restructure: buffer 32 bytes. Write digits from outbuf+20 downward; digits at [end..21). If negative, dec r10 and store '-' (works since at most 19 digits + sign = 20 chars, fits from outbuf+1... outbuf[20] region: digits maximal 19 digits → r10 down to outbuf+2... wait 19 digits would occupy outbuf[2..20], then '-' at outbuf[1]. Fine. Then write from r10, length = outbuf+22 - r10.
+
+Also check whether there are other bugs. Let me re-examine other parts for potential issues:
+
+1. read loop: reads until rbx == INBUF_SIZE or rax <= 0. Input at most 65536 bytes — if exactly 65536, the last read returns 0 (requesting 0 bytes? If rbx == INBUF_SIZE, edx = 0, read returns 0 → done). OK. Actually when rbx == INBUF_SIZE, we `jb read_loop` fails, falls to input_done. OK.
+
+2. Line scanning: lines at most 1000 bytes — no need to validate.
+
+3. Token validation: literal with `-` followed by 0 digits: r9=0 → jb line_error ✓. 19+ digits → ja line_error ✓. Overflow: `imul r11, r11, 10; add` wraps — 18 digits ≤ 999999999999999999 fits in 64 bits, so no overflow before neg. neg of 9223372036854775808? 18 digits max = 999999999999999999 < 2^63, so neg fine. But `-` + 18 digits: value up to 999999999999999999, neg gives negative. OK.
+
+Wait, but what about token like `-` alone: len=1 → operator check: '-' → op_sub ✓.
+
+Token `--3`: len 3 → parse_lit: '-' consumed, then digits: '-' → eax = 45-48 = -3... `sub eax, 48` → 0xFFFFFFFD, `cmp eax, 9; ja` → unsigned compare, big → error ✓.
+
+Token `1a`: digits '1' ok, 'a' → error ✓. Token `+5`: len 2, parse: '+' not 45 → digits: '+' invalid ✓.
+
+4. Number literal like `007`? Leading zeros allowed ✓ handled.
+
+5. Literal with 18 digits and value up to 999999999999999999 — pushing fine.
+
+6. `-0` → 0, r8=1, neg r11 → 0 → prints "0" ✓ (test r8,r8 → z → no '-'). ✓
+
+7. op_mod: xchg rdx, r11 → rdx = cursor, r11 = remainder; mov rax, r11; op_pushback stores rax. ✓. But wait — in op_mod the INT64_MIN/-1 case: `je line_error` — but r11 holds saved cursor; line_error doesn't need rdx. ✓
+
+8. check_final with rbp=0 (empty line): jne line_error ✓.
+
+9. next_line: cmp r14, rbx; jae no_nl → r12 = r14 → line_loop → since r12 == rbx... wait, r12 = r14 and r14 >= rbx? If r14 == rbx (no newline, final line) → no_nl sets r12=r14, jmp line_loop → r12 >= rbx → all_done. If r14 < rbx → r12 = r14+1 ✓.
+
+Hmm wait — after the final newline, remaining empty → next_line → r14 < rbx? r14 = position of newline, rbx = end. r12 = r14+1 = rbx → line_loop → jae all_done ✓.
+
+10. Error of writing: line_error writes 6 bytes "error\n" ✓.
+
+11. Stack overflow: rbp >= 512 → line_error. 500 tokens max per line (line ≤ 1000 bytes), stack max 512 ✓.
+
+12. outbuf size 32, need up to 20 digit bytes + newline at index 21 → 22 bytes ✓. Actually digits fill down from outbuf+21: first digit at outbuf+20. Max 19 digits + sign = 20 chars: indices 1..20. Write from r10 ≥ outbuf+1. ✓
+
+13. Division: `mov rdx, 0x8000000000000000` — is that valid? `mov rdx, imm64` fine. Could use a register, but fine. Actually, could compare `cmp rax, rdx` needs rdx set... alternative: check rax == INT64_MIN via cmp with mov. Fine.
+
+Also potential issue: in op_div/op_mod, rbp... after line_error we don't need stack state — line_error writes and jumps to next_line, evaluation continues fresh line. ✓
+
+Also, `idiv rcx` when rcx = -1 and rax = anything else: fine. cqo sign-extends.
+
+One more: in op_div, when a != INT64_MIN we skip to `1:` and do cqo — rdx currently = INT64_MIN but cqo overwrites rdx. ✓. When a == INT64_MIN and b == -1 → error. When a == INT64_MIN, b != -1 → falls through to 1: cqo → rdx = -1, idiv fine (b != -1 so no overflow) ✓.
+
+Now, the print bug fix:
+
+```
+print_result:
+    mov r8, rax
+    lea r10, [rip + outbuf + 21]
+    test r8, r8
+    jns pr_digits
+    neg r8
+pr_digits:
+    ...
+pr_loop:
+    ...
+    dec r10
+    mov [r10], al
+    test r8, r8
+    jnz pr_loop
+    test rax... 
+```
+
+Wait, need sign flag preserved through pr_loop — pr_loop clobbers flags. Better: after computing digits, check original sign. Save sign in a register or re-test r8's original. Let me store original value in r9? r9 free here. Approach:
+
+```
+print_result:
+    mov r9, rax          # original value
+    lea r10, [rip + outbuf + 21]
+    mov r8, rax
+    test r8, r8
+    jns pr_digits
+    neg r8
+pr_digits:
+    # r10 = fill pointer (digits go below outbuf+21)
+pr_loop:
+    mov rax, r8
+    mov ecx, 10
+    xor edx, edx
+    div rcx
+    mov r8, rax
+    lea rax, [rdx + 48]
+    dec r10
+    mov [r10], al
+    test r8, r8
+    jnz pr_loop
+    mov rax, r9
+    test rax, rax
+    jns pr_write
+    dec r10
+    mov byte ptr [r10], 45
+pr_write:
+    mov byte ptr [rip + outbuf + 21], 10
+    lea rdx, [rip + outbuf + 22]
+    sub rdx, r10
+    mov rsi, r10
+    mov edi, 1
+    mov eax, 1
+    syscall
+    jmp next_line
+```
+
+Wait — edge: rax = -9223372036854775808: neg r8 → -(INT64_MIN) = INT64_MIN (wraps). Then div rcx unsigned: 9223372036854775808 / 10 = 922337203685477580, rem 8. ✓ prints "‑9223372036854775808" ✓. But wait — `neg r8` where r8 = INT64_MIN... we take the negative branch since sign bit set. r8 unsigned = 2^63 ✓.
+
+Also, negative zero case: rax=0 → skip sign ✓.
+
+Hmm, wait, one more check on `test rax, rax; jns pr_write` — rax = r9 = original. If negative → dec r10, store '-' ✓.
+
+Also check div path: for positive numbers, digits fill; r10 points at first digit. ✓
+
+Also note outbuf digits region: 19 digits max for INT64 magnitude (9223372036854775808 is 19 digits) → r10 from 21 down to 2. With sign at index 1. Write from r10 = outbuf+1, len = 22-1 = 21 ✓.
+
+Wait also — buffer: outbuf+21 gets newline, indices up to 21 → need 22 bytes; outbuf is 32 ✓.
+
+Also potential subtlety: value 0 → pr_loop: rax=0, xor edx edx... div rcx → rax=0 rdx=0, store '0', r8=0 done ✓.
+
+Also, check other bug candidates — the previous attempt's only failure was example at run 4; presumably tests before passed. But maybe other tests exist. Let me double check token scanning when token ends at r14 (line end): scan_tok `cmp rdx, r14; jae have_tok` ✓. Then tok_loop sees rdx == r14 → check_final ✓.
+
+Also the case where a separator appears... fine.
+
+What about a line where operator token '?'... any other byte handled: single-char non-operator → parse_lit → digit check fails → error ✓. Multi-char token → parse_lit ✓.
+
+Also: negative literal parse — after '-', digits: cmp rsi, rdx... if token was just `-`? len=1 → operator path, never reaches parse_lit. But what about '-' as operator with stack? handled.
+
+Also, literal like `-` followed by digits where the token includes more, e.g. `- 5`? tokens '-' (operator), '5'. op_sub with empty stack → error ✓.
+
+Also overflow in `imul r11, r11, 10` for 18-digit: 999999999999999999*10... last digit: before adding, value ≤ 99999999999999999... 18 digits: max intermediate 999999999999999999 fits (signed positive, < 2^63) ✓.
+
+Hmm — one more: `imul r11, r11, 10` — signed multiply, but values positive ≤ 2^63-1 fine ✓.
+
+Also `add r11, rax` fine.
+
+One more potential issue: reading — `read` returning fewer bytes handled by looping ✓. `jle input_done` — read returning -1? Spec says other fd stops program; fd 0 read fine. jle treats error as EOF — acceptable? Spec says only return 0 is EOF; but error shouldn't happen with fd 0. Could keep jb only... `cmp rax,0; jle input_done` — treat negative as done; spec: "only a return value of 0 means end of input" but negative shouldn't occur. Keep as is, or change to `jz input_done` and loop on negative? If read returned -1 and we loop, we'd add -1 to rbx → bad. Realistically not an issue. Keep jle.
+
+Also — output buffering: each result written individually — fine.
+
+Also the literal `-9223372036854775808` (19 digits) as INPUT literal: `cmp r9, 18; ja line_error` → error ✓ (per spec: 19+ digits invalid).
+
+Everything else seems fine. Also check `cmp rax, rdx; jne 1f` in op_div: rdx = 0x8000000000000000 set explicitly — could simplify: instead of compare with rdx, use: check b == -1 first, then check a == INT64_MIN. Simpler: `cmp rcx, -1; jne 3f; mov rdx, rax... ` keep as is; it works.
+
+Actually, simpler approach for div/mod avoiding cqo: compute using negation for correctness... just keep idiv based approach but handle INT64_MIN/-1. Fine.
+
+Wait — one edge in op_div: after `je line_error` when a==INT64_MIN and b!=-1: falls into `1: cqo` — rdx = INT64_MIN currently... cqo overwrites rdx with sign-extension of rax (which is -1 since INT64_MIN → rdx = 0xFFFF...) ✓.
+
+Let me also double check `mov rdx, 0x8000000000000000` — need `movabs`? In GNU as Intel syntax, `mov rdx, 0x8000000000000000` assembles as movabs automatically (mov reg64, imm64) — GNU as handles it ✓.
+
+Also in op_mod: after idiv, remainder in rdx, but we clobbered rdx? No: cqo then idiv → rdx = remainder. Then xchg rdx, r11 → rdx = saved cursor, r11 = remainder. mov rax, r11 ✓.
+
+Also `op_pushback`: dec ebp; mov [valstack + rbp*8 - 8], rax ✓.
+
+Also `mov [valstack + rbp*8], r11` in lit_push — hmm, `mov [valstack + rbp*8], r11` — valstack is a symbol; absolute addressing with base+index... In Intel syntax, `mov [valstack + rbp*8], r11` — valstack is a label displacement, rbp*8 index+base — valid? Displacement + base + index: [disp + base + index*scale] is encodable (base rbp... careful: rbp as base without disp needs sib byte 0x25 trick, but with disp it's fine; here rbp is base? encoding: base = rbp with disp32 ✓). Actually `valstack` as absolute disp32 — program linked at fixed low addresses ✓.
+
+Also, "[rip + outbuf + 21]" — rip-relative with displacement, fine ✓.
+
+Now write the corrected full program. Also re-check line scanning edge: line containing 0x0D byte → invalid token → error, rest of line ignored... wait: after error we jump to next_line, skipping rest ✓ (line_error → next_line).
+
+One more check on tok_loop start: rdx = r12 (line start). If line starts with newline? Can't — find_nl found first newline, so line content excludes it. If line empty (newline immediately): r14 = r12, tok_loop → check_final → rbp=0 → error ✓.
+
+Empty input: rbx = r15 → line_loop: r12 >= rbx... wait, initial: mov r12, r15, rbx = end. cmp r12, rbx; jae all_done ✓ prints nothing ✓.
+
+Final line without newline: find_nl: r13 reaches rbx → jae got_line, r14 = rbx ✓.
+
+Now produce output. Only change: print_result sign handling.
+
+Also double-check the sign branch in print: `test r8, r8; jns pr_digits` — I moved neg before... Let me write carefully:
+
+```
+print_result:
+    mov r9, rax                  # save original value
+    mov r8, rax
+    lea r10, [rip + outbuf + 21]
+    test r8, r8
+    jns pr_digits
+    neg r8                       # magnitude as unsigned
+pr_digits:
+pr_loop:
+    mov rax, r8
+    mov ecx, 10
+    xor edx, edx
+    div rcx
+    mov r8, rax
+    lea rax, [rdx + 48]
+    dec r10
+    mov [r10], al
+    test r8, r8
+    jnz pr_loop
+    mov rax, r9
+    test rax, rax
+    jns pr_out
+    dec r10
+    mov byte ptr [r10], 45       # '-'
+pr_out:
+    mov byte ptr [rip + outbuf + 21], 10
+    lea rdx, [rip + outbuf + 22]
+    sub rdx, r10
+    mov rsi, r10
+    mov edi, 1
+    mov eax, 1                   # write
+    syscall
+    jmp next_line
+```
+
+Check r9 not used elsewhere... r9 used in lit_digits (digit count) but that's per-token, fine. r9 free at print time ✓.
+
+Write complete file..globl _start
+
+.equ INBUF_SIZE, 65536
+.equ STACK_MAX, 512
+
+.section .rodata
+err_msg:
+    .ascii "error\n"
+
+.section .bss
+.align 8
+inbuf:
+    .zero INBUF_SIZE
+valstack:
+    .zero STACK_MAX * 8
+outbuf:
+    .zero 32
+
+.section .text
+_start:
+    # ---- read the whole input ----
+    xor ebx, ebx                  # rbx = total bytes read
+read_loop:
+    lea rsi, [rip + inbuf]
+    add rsi, rbx
+    mov edx, INBUF_SIZE
+    sub rdx, rbx
+    xor edi, edi                  # fd 0
+    xor eax, eax                  # read = 0
+    syscall
+    cmp rax, 0
+    jle input_done
+    add rbx, rax
+    cmp rbx, INBUF_SIZE
+    jb read_loop
+input_done:
+    lea r15, [rip + inbuf]
+    add rbx, r15                  # rbx = input end
+    mov r12, r15                  # r12 = current position
+
+# ---- line loop ----
+line_loop:
+    cmp r12, rbx
+    jae all_done
+    mov r13, r12                  # scan for newline
+find_nl:
+    cmp r13, rbx
+    jae got_line
+    cmp byte ptr [r13], 10
+    je got_line
+    inc r13
+    jmp find_nl
+got_line:
+    mov r14, r13                  # r14 = line end (exclusive)
+    mov rdx, r12                  # rdx = token cursor
+    xor ebp, ebp                  # rbp = value stack count
+
+tok_loop:
+    cmp rdx, r14
+    jae check_final
+    movzx eax, byte ptr [rdx]
+    cmp al, 32                    # space
+    je skip_sep
+    cmp al, 9                     # tab
+    jne token
+skip_sep:
+    inc rdx
+    jmp tok_loop
+
+token:
+    mov r10, rdx                  # token start
+scan_tok:
+    inc rdx
+    cmp rdx, r14
+    jae have_tok
+    movzx eax, byte ptr [rdx]
+    cmp al, 32
+    je have_tok
+    cmp al, 9
+    jne scan_tok
+have_tok:
+    mov rax, rdx
+    sub rax, r10
+    cmp rax, 1
+    jne parse_lit
+    movzx eax, byte ptr [r10]
+    cmp al, '+'
+    je op_add
+    cmp al, '-'
+    je op_sub
+    cmp al, '*'
+    je op_mul
+    cmp al, '/'
+    je op_div
+    cmp al, '%'
+    je op_mod
+    # else: single non-operator char must be a digit
+
+parse_lit:
+    mov rsi, r10
+    xor r11d, r11d                # value
+    xor r9d, r9d                  # digit count
+    xor r8d, r8d                  # negative flag
+    cmp byte ptr [rsi], 45        # '-'
+    jne lit_digits
+    mov r8d, 1
+    inc rsi
+lit_digits:
+    cmp rsi, rdx
+    jae lit_done
+    movzx eax, byte ptr [rsi]
+    sub eax, 48
+    cmp eax, 9
+    ja line_error
+    inc r9
+    imul r11, r11, 10
+    add r11, rax
+    inc rsi
+    jmp lit_digits
+lit_done:
+    cmp r9, 1
+    jb line_error
+    cmp r9, 18
+    ja line_error
+    test r8d, r8d
+    je lit_push
+    neg r11
+lit_push:
+    cmp ebp, STACK_MAX
+    jae line_error
+    mov [valstack + rbp*8], r11
+    inc ebp
+    jmp tok_loop
+
+op_add:
+    cmp ebp, 2
+    jb line_error
+    mov rax, [valstack + rbp*8 - 16]
+    add rax, [valstack + rbp*8 - 8]
+    jmp op_pushback
+op_sub:
+    cmp ebp, 2
+    jb line_error
+    mov rax, [valstack + rbp*8 - 16]
+    sub rax, [valstack + rbp*8 - 8]
+    jmp op_pushback
+op_mul:
+    cmp ebp, 2
+    jb line_error
+    mov rax, [valstack + rbp*8 - 16]
+    imul rax, [valstack + rbp*8 - 8]
+    jmp op_pushback
+op_div:
+    cmp ebp, 2
+    jb line_error
+    mov rax, [valstack + rbp*8 - 16]
+    mov rcx, [valstack + rbp*8 - 8]
+    test rcx, rcx
+    je line_error
+    mov r11, rdx                  # save token cursor
+    mov rdx, 0x8000000000000000   # INT64_MIN
+    cmp rax, rdx
+    jne 1f
+    cmp rcx, -1
+    je line_error
+1:  cqo
+    idiv rcx                      # quotient in rax
+    mov rdx, r11                  # restore cursor
+    jmp op_pushback
+op_mod:
+    cmp ebp, 2
+    jb line_error
+    mov rax, [valstack + rbp*8 - 16]
+    mov rcx, [valstack + rbp*8 - 8]
+    test rcx, rcx
+    je line_error
+    mov r11, rdx                  # save token cursor
+    mov rdx, 0x8000000000000000   # INT64_MIN
+    cmp rax, rdx
+    jne 2f
+    cmp rcx, -1
+    je line_error
+2:  cqo
+    idiv rcx                      # remainder in rdx
+    xchg rdx, r11                 # rdx = cursor, r11 = remainder
+    mov rax, r11
+    jmp op_pushback
+
+op_pushback:
+    dec ebp
+    mov [valstack + rbp*8 - 8], rax
+    jmp tok_loop
+
+check_final:
+    cmp ebp, 1
+    jne line_error
+    mov rax, [valstack]
+
+# ---- print signed decimal rax + newline ----
+print_result:
+    mov r9, rax                   # save original value for the sign
+    mov r8, rax
+    lea r10, [rip + outbuf + 21]  # digits fill right-to-left
+    test r8, r8
+    jns pr_digits
+    neg r8                        # magnitude as unsigned
+pr_digits:
+pr_loop:
+    mov rax, r8
+    mov ecx, 10
+    xor edx, edx
+    div rcx
+    mov r8, rax
+    lea rax, [rdx + 48]
+    dec r10
+    mov [r10], al
+    test r8, r8
+    jnz pr_loop
+    mov rax, r9                   # original value: sign?
+    test rax, rax
+    jns pr_out
+    dec r10
+    mov byte ptr [r10], 45        # '-' directly before the digits
+pr_out:
+    mov byte ptr [rip + outbuf + 21], 10   # newline
+    lea rdx, [rip + outbuf + 22]
+    sub rdx, r10
+    mov rsi, r10
+    mov edi, 1
+    mov eax, 1                    # write
+    syscall
+    jmp next_line
+
+line_error:
+    mov edi, 1
+    lea rsi, [rip + err_msg]
+    mov edx, 6
+    mov eax, 1                    # write
+    syscall
+
+next_line:
+    cmp r14, rbx
+    jae no_nl
+    lea r12, [r14 + 1]
+    jmp line_loop
+no_nl:
+    mov r12, r14
+    jmp line_loop
+
+all_done:
+    mov eax, 60                   # exit
+    xor edi, edi
+    syscall

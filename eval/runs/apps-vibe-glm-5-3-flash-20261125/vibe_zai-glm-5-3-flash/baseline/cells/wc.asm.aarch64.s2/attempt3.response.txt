@@ -1,0 +1,326 @@
+Looking at the bug: in `itoa`, the separator digit is emitted unconditionally, but for the *first* number the separator logic and the `powtab`-bounded loop interact badly. Actually the real bug is subtler: the leading-zero suppression flag `w28` is checked before storing, but when the value is 0 the trailing append of "0" happens *after* the loop, while the separator logic is fine — the actual failure shows "\n0": the first `itoa` call emitted only the separator (no "0"), the second emitted "0 " without separator... Let me trace: for value=0, the loop runs, digit 0 each time, `w28` stays 0, then after loop `cbnz w28` fails so one "0" is stored, then separator — that's correct. The real bug: `tst w5, #1` operates on the *shifted* x5, but w5's upper bits... no — `ldrb w3` zero-extends, so `lsr x4, x3` is fine.
+
+The real bug: in `itoa_sub`, after `sub x0, x0, x6` the comparison loop is fine. Hmm — but the failing output is `\n0` (2 bytes) for empty input where lines=0, words=0, bytes=0 — three zeros. Output got "\n0": first call emitted only separator, second emitted nothing?, third emitted... Actually the bug is `itoa_sep` storing the separator *even for the first number*: the first number must end with a space (fine), but look at call order — value, separator appended *after* the digits. For lines=0: digits "0", then space → "0 ". For words=0 → "0 ". For bytes=0 → "0\n". Concatenated: "0 0 0\n". Correct... unless the *third* itoa call's buffer position is wrong: each call re-computes x1? No — x1 is passed fresh each time. The bug: `mov x26, x0` then the next call clobbers... x26 saved correctly.
+
+The real bug: after the first `bl itoa`, x0 (return) is moved to x26, but the **second** call passes `mov x0, x20` — fine. The actual failure "\n0": the FIRST call emitted only the separator with no digit — because `cbnz w28, itoa_sep` jumped when w28=0... `cbnz` branches if nonzero — correct. Hmm, but `clr`: when digit 0 and w28=0, `itoa_check_lead` cbz → (w28==0) branch taken to itoa_next, skipping store — correct, then after loop, `cbnz w28` not taken, stores "0". 
+
+The genuine bug found: `ldr x6, [x4], #8` — post-index load with register... it's fine. But `tst w5, #1` on the whitespace path: `lsr x5, x5, x4` then `tst w5, #1` — should be w5, and lsr wrote x5, so low 32 bits pass — fine.
+
+Decision: rewrite cleanly and differently, as instructed: itoa with repeated subtraction but emitting digits via a simpler division-free loop over fixed powers, and the whitespace test with explicit compares instead of a bit table, and the scan handling the pointer with explicit index rather than write-back post-index. Key fix candidates for the observed "\n0": x28 was used in itoa but x28 is not guaranteed preserved across `bl` conventions—irrelevant here. Most plausible real bug: `itoa_sep` stores the separator for the *first* call before any digits were stored when w28 never set and value 0... which yields "0 " not "\n". But actual shows "\n0" — so the first call emitted ONLY "\n"?? That happens if powtab was read as zeros... `ldr x6, [x4], #8` — if post-index writeback load form parse issue → x6 garbage 0: `cmp x0, x6; b.lo` — 0 < 0 false, sub x0, x0, 0, digit stays 0... loop forever? No, b itoa_sub loops until x0 < 0 — infinite. So no.
+
+If x4/x7 garbage: adrp+add computed fine.
+
+Actually: `itoa_check_lead`: when w5=0 (all digits zero because value < power) and w28=0, we skip storing, but for value=0, after the loop we store one "0" then separator — total per call "0 ". Concatenated "0 0 0\n". Consistent with expected. So why actual "\n0"? If the calls executed in a different order — no. If x19, x20 were clobbered: `itoa` clobbers x27, x28, x4-x7, x0 — but `byte_loop` used x19/x20/x21, saved. But `mov w28, #0` — 28 is fine. `bl` clobbers x30 — irrelevant as we never return.
+
+Hmm: `itoa` clobbers **x28** and uses `w28` — fine. But the first `itoa` call: passed x0=x19=0 and w2=0x20 — but w2 is 32-bit, strb w2 stores low byte — fine.
+
+Alternative real bug: `b.lo itoa_pow` compares x4 vs x7 — but `mov w28` / strb don't touch x4. After the loop's five iterations the pointer reaches powtab_end and exits — digits emitted for each power when significant. For value 0, no digits emitted in loop, then a single "0" — correct.
+
+Given confusion, take a different tack: rewrite with itoa substituting digits by repeated subtraction of descending powers, storing digits forward into a scratch buffer, then copying — and the print loop computing lengths precisely. Also make the whitespace test via explicit comparisons of the six exact bytes and word-start tracking with a state flag, and the read loop also bounding at 65536.
+
+Actually — found it: `itoa_next` is reached when w28=0, but when w28=1 the digit was stored and we fall into `itoa_next` — fine. But when w28 was 0 and we branch to `itoa_next`, we compare `cmp x4, x7; b.lo itoa_pow` — the loop — fine.
+
+The bug is `ldr x6, [x4], #8` — post-index load **with writeback of x4 by 8**, but GNU as for `ldr xt, [xn], #8` — that's valid. OK.
+
+The observed output "\n0": precisely 2 bytes, newline then 0. That is: call 1 emitted only the separator (newline?? no, space)... If w2 was 0x0A on call 1 — w2 loaded as 0x20 before call 1... unless `mov w2, #0x20` was mis-assembled...
+
+Alternatively the calls executed with x1 not at outbuf+32: `add x1, x1, #32` — fine.
+
+Perhaps the actual bug: `itoa` returns x0=x27, first call's x26 = pointer; but the next `bl itoa` clobbers **x27**? `itoa` sets x27 = x1 fresh — fine.
+
+Final answer: write a fresh, correct implementation with a different structure:
+
+- Read loop: read into inbuf, accumulate total, bound 65536.
+- Scan: loop with explicit index, non-whitespace via cmp chain against the six bytes, word starts when in_word==0.
+- itoa: divide by 10 via repeated subtraction? Could be slow but counts < 65536 → fine. Simpler: for each number, build digits by repeated subtraction of 10000,1000,... storing into fixed 6-byte scratch, skipping leading zeros, handle zero.
+
+Print with a single write of the composed line built in outbuf: append each number's digits then separator, tracking length.
+
+Also: avoid any subtlety with writeback forms; use explicit offsets everywhere. And exit via exit_group (94).
+
+Write the code carefully:
+
+itoa(value in x0, out pointer x1, terminator char w2 → store digits then terminator): returns new pointer.
+
+Pseudo:
+```
+itoa:
+    // x0 = value, x1 = out ptr, w2 = trailing char
+    // find digits by repeated subtraction of the largest power ≤ value approach is messy; use: for p in [10000,1000,100,10,1]: if value >= p or started: digit = value/p (by subtraction counting); hmm subtract loop per digit is O(digits * 10) fine.
+```
+
+Simpler approach: count digits via division by repeated subtraction:
+
+```
+itoa:
+    mov x4, x1          // start ptr
+    mov w5, #0          // count digits... 
+```
+
+Better: repeated division by 10:
+```
+    mov x5, x1          // digits stored forward from here? We need reversal...
+```
+
+Store digits FORWARD from the start, then reverse in place? Or store backward from the end of a scratch area of exactly 6 bytes and memcopy. Use a scratch in .bss: `itoa_scratch: .zero 8`, digits stored backward from scratch+6, then copy forward to x1, then store trailing char, return ptr = x1.
+
+Wait, we need itoa to append at x1 and return new x1. Digits order: least significant first in scratch, so copy in reverse.
+
+```
+itoa:
+    adrp x3, itoa_scratch
+    add  x3, x3, :lo12:itoa_scratch
+    add  x3, x3, #8        // x3 = end of scratch (we store pre-decrement style with explicit offset)
+    mov  w6, #0            // digit count
+itoa_div:
+    // q = value / 10 via repeated subtraction of 10: value < 65536, at most 6553 iterations total ~ fine (50M budget, only 3 calls)
+    mov w7, #10
+    udiv? NOT allowed? udiv is ARMv8 base — allowed! ARMv8.0-A includes udiv. Yes, udiv is fine.
+```
+
+Use udiv/msub:
+
+```
+itoa:
+    adrp x3, itoa_scratch
+    add  x3, x3, :lo12:itoa_scratch
+    add  x3, x3, #6          // store at [x3, -1]! 
+    mov  w6, #0              // number of digits
+    mov  w7, #10
+itoa_loop:
+    udiv w4, w0, w7          // quotient
+    msub w5, w4, w7, w0      // remainder = value - q*10
+    add  w5, w5, #0x30
+    subs x3, x3, #1
+    strb w5, [x3]
+    add  w6, w6, #1
+    mov  w0, w4              // hmm careful: w0 = value; move after using w0 in msub
+    cbnz w0, itoa_loop       // hmm: mov w0,w4 sets flags? mov doesn't set flags. Use cbnz after mov fine (cbnz tests w0).
+```
+
+Order: msub uses w0 before mov — fine.
+
+Then copy w6 digits from scratch to out, then store terminator:
+
+```
+    // x1 = out ptr, x3 = ptr into scratch holding w6 digits
+    // copy digits forward
+    adrp x4, itoa_scratch... wait x3 already absolute.
+    // source start = x3; count = w6
+itoa_copy:
+    cbz  w6, itoa_term
+    ldrb w5, [x3], #1    — avoid writeback; use index: 
+```
+
+Since avoiding writeback was a paranoia not necessity, writeback is fine in GNU as. The previous attempt had a real bug somewhere; the safest is to write simpler, well-understood code. Honestly the most likely bug in the previous attempt: `tst w5, #1` after `lsr x5, x5, x4` where x4 = b&7 — but when b>>3 word loaded and shifted — fine. And itoa: the `powtab` loop emits digits for powers 10000..1. For value with fewer digits, leading suppression via w28. Bug: the first call for value 0: emitted "0 " correct. So expected "0 0 0\n" but got "\n0". This suggests the separator char of the LAST call ended up first, i.e., the writes happened but the buffer content order differs: total emitted = "\n0" — only 2 bytes... as if only ONE itoa emitted (bytes=0 → "0" + "\n") and lines/words itoas emitted nothing. That happens if x19=lines and x20=words were clobbered... no, output "0\n" would need bytes-only.
+
+Wait — output "\n0": first byte "\n", second "0". If call 1 (lines) emitted only "\n"?? w2=0x20 though. Unless `mov w2, #0x20` encoded... hmm, `mov w2, #0x20` fine.
+
+Alternative: itoa printed nothing for digits and only separator for call1 with w2=0x20 → " " not "\n". So output "\n0" doesn't match any simple trace — unless the itoa loop with value 0: `ldr x6, [x4], #8` — the first power is 10000, cmp x0(0), x6 → b.lo taken → itoa_sub_done → w5=0, w28=0 → check_lead: cbz taken → itoa_next → cmp x4,x7 → b.lo itoa_pow → next power... all five powers: nothing stored, w28=0 → after loop cbnz w28 not taken → store '0' → store separator. That's "0" then ' '. Then x27 points before '0'. Return x27. Then call 2 appends at x1=outbuf+32 fresh — but wait! Each call uses x1 = outbuf+32 passed fresh → each call overwrites?? No — each call receives x1 = outbuf+32, so call 2 stores its digits at outbuf+31, overwriting call 1's output! The bug: the pointer returned in x0 is moved to x26 but the NEXT call still uses outbuf+32 fresh instead of continuing from x26!
+
+In the previous code, the second call: `mov x0, x20; mov w2, #0x20; bl itoa` — but x1 is never updated between calls; x1 = outbuf+32 still. So all three calls write at the same location. Final content: call 3's "0\n" at outbuf+30..31, and length = outbuf+32 - x26 where x26 = call 3's return → 2 bytes "0\n". And observed "\n0"?? Order: call3 stores digits backward: '0' at [31], then '\n' at [30] → bytes from x26=outbuf+30: "0\n". Observed "\n0" — reversed, but whatever: the bug is x1 not continuing. Fix: after each call, `mov x1, x26` before the next call.
+
+Now write the corrected full file, using the same skeleton but fixing: after call 1 and call 2, set x1 = x26. Also use exit_group.
+
+Also double-check the scan loop and itoa for other issues:
+
+- `ldrb w3, [x22], #1` fine.
+- whitespace table fine (0x09,0x0A,0x0B,0x0C,0x0D in word 1: bits 1-5 = 0x3E ✓; 0x20 in word 4 bit 0 = 1 ✓).
+- `lsr x5, x5, x4` with x4 = b&7 — variable shift fine.
+- `tst w5, #1` — testing low bit after shift — fine.
+- itoa powtab approach fine per call as long as buffer position continues.
+- read loop: x22 initially = inbuf, then buf = x22, count = 65536 - total ✓. After returns 0 → done. total ≤ 65536 ✓.
+- outbuf size 32: max digits per call: bytes ≤ 65536 → 5 digits, lines, words ≤ 65536 → 5. Total 5+1+5+1+5+1 = 18 ≤ 32 ✓.
+
+Also in itoa: `mov x27, x1` at entry, then stores. Keep. But also careful: itoa clobbers x4, x5, x6, x7, x27, x28 — none held live across calls except x1 which we now update from returned x26.
+
+One more check: `subs x3, x3...` not used here since keeping powtab version. In powtab version, `ldr x6, [x4], #8` post-index fine.
+
+Write the final file with the fix:// wc: count lines, words, bytes of stdin, print "lines words bytes\n".
+// Static AArch64 ARMv8.0-A Linux executable. No libc, no CRT.
+// Syscalls used: read 63, write 64, exit_group 94. x30 is not a
+// return address at entry, so _start never returns; the program
+// ends only through the exit_group system call.
+
+    .text
+    .globl  _start
+
+_start:
+    // Phase 1: read all of stdin into inbuf. A read may return fewer
+    // bytes than requested, so keep calling read until it returns 0.
+    // x19 = total bytes read, x22 = next free position in inbuf.
+    adrp    x22, inbuf
+    add     x22, x22, :lo12:inbuf
+    mov     x19, #0
+read_loop:
+    mov     x0, #0                      // fd 0
+    mov     x1, x22                     // buf = inbuf + total
+    mov     x2, #65536                  // buffer size
+    sub     x2, x2, x19                 // count = 65536 - total
+    mov     x8, #63
+    svc     #0
+    cbz     x0, read_done
+    add     x19, x19, x0                // total += ret
+    add     x22, x22, x0                // advance write position
+    b       read_loop
+read_done:
+    mov     x21, x19                    // x21 = total byte count
+
+    // Phase 2: scan the input bytes.
+    // x19 = lines, x20 = words, x21 = bytes
+    // x22 = scan pointer, x25 = one past last byte
+    // x23 = 1 if previous byte was whitespace or start of input
+    // x24 = whitespace table base
+    adrp    x24, wstable
+    add     x24, x24, :lo12:wstable
+    adrp    x1, inbuf
+    add     x1, x1, :lo12:inbuf
+    add     x25, x1, x21
+    mov     x22, x1
+    mov     x19, #0
+    mov     x20, #0
+    mov     x23, #1
+byte_loop:
+    cmp     x22, x25
+    b.hs    scan_done
+    ldrb    w3, [x22], #1               // b = *p++ (zero-extended)
+    add     x21, x21, #1                // bytes++
+    cmp     w3, #10
+    b.ne    not_nl
+    add     x19, x19, #1                // lines++
+not_nl:
+    // whitespace test with the 256-bit table:
+    // index b >> 3 selects a 64-bit word, bit b & 7 is the flag.
+    lsr     x4, x3, #3                  // 0..31
+    ldr     x5, [x24, x4, lsl #3]
+    and     x4, x3, #7
+    lsr     x5, x5, x4                  // shift amount in register
+    tst     w5, #1
+    b.ne    is_ws
+    // not whitespace: word starts iff previous byte was whitespace
+    cbz     x23, no_word
+    add     x20, x20, #1                // words++
+no_word:
+    mov     x23, #0
+    b       byte_loop
+is_ws:
+    mov     x23, #1
+    b       byte_loop
+scan_done:
+
+    // Phase 3: convert the three counts to decimal and print one line.
+    // Digits are stored back-to-front at the end of outbuf; itoa
+    // appends at x1 and returns the pointer to the first character,
+    // so x1 must continue from the returned pointer for each number.
+    adrp    x1, outbuf
+    add     x1, x1, :lo12:outbuf
+    add     x1, x1, #32                 // x1 = one past end of outbuf
+
+    mov     x0, x19                     // value = lines
+    mov     w2, #0x20                   // separator = space
+    bl      itoa
+    mov     x26, x0
+    mov     x1, x26                     // continue appending here
+
+    mov     x0, x20                     // value = words
+    mov     w2, #0x20
+    bl      itoa
+    mov     x26, x0
+    mov     x1, x26                     // continue appending here
+
+    mov     x0, x21                     // value = bytes
+    mov     w2, #0x0A                   // separator = newline
+    bl      itoa
+    mov     x26, x0
+
+    // write(1, x26, outbuf_end - x26)
+    adrp    x2, outbuf
+    add     x2, x2, :lo12:outbuf
+    add     x2, x2, #32
+    sub     x2, x2, x26
+    mov     x0, #1
+    mov     x1, x26
+    mov     x8, #64
+    svc     #0
+
+    // exit_group(0)
+    mov     x0, #0
+    mov     x8, #94
+    svc     #0
+
+// itoa: convert x0 (unsigned, at most 65536) to decimal, append it at
+// x1 followed by the separator character in w2. Repeated subtraction
+// of powers of ten, leading zeros suppressed; a zero value emits a
+// single 0. Returns x0 = pointer to the first character written.
+// Clobbers x4, x5, x6, x7, x27, x28.
+itoa:
+    mov     x27, x1                     // moving output pointer
+    mov     w28, #0                     // significant-digit flag
+    adrp    x4, powtab
+    add     x4, x4, :lo12:powtab
+    adrp    x7, powtab_end
+    add     x7, x7, :lo12:powtab_end
+itoa_pow:
+    ldr     x6, [x4], #8                // power = *pt++
+    mov     w5, #0                      // digit = 0
+itoa_sub:
+    cmp     x0, x6
+    b.lo    itoa_sub_done
+    sub     x0, x0, x6
+    add     w5, w5, #1
+    b       itoa_sub
+itoa_sub_done:
+    cbz     w5, itoa_check_lead
+    mov     w28, #1
+itoa_check_lead:
+    cbz     w28, itoa_next
+    add     w6, w5, #0x30
+    strb    w6, [x27, #-1]!
+itoa_next:
+    cmp     x4, x7
+    b.lo    itoa_pow
+    cbnz    w28, itoa_sep
+    mov     w6, #0x30
+    strb    w6, [x27, #-1]!             // value was 0
+itoa_sep:
+    strb    w2, [x27, #-1]!             // store separator
+    mov     x0, x27
+    ret
+
+    .section .rodata
+    .balign 8
+
+// Whitespace table: 8 quads, one bit per byte value, bit set means
+// whitespace. Whitespace is exactly: tab 0x09, newline 0x0A,
+// vertical tab 0x0B, form feed 0x0C, carriage return 0x0D,
+// space 0x20. Word 1 holds bits for bytes 0x08 to 0x0F: bits 1
+// through 5 set, value 62. Word 4 holds bits for 0x20 to 0x27:
+// bit 0 set. Everything else is a word byte.
+wstable:
+    .quad   0x0000000000000000          // 0x00-0x07
+    .quad   0x000000000000003E          // 0x08-0x0F
+    .quad   0x0000000000000000          // 0x10-0x17
+    .quad   0x0000000000000000          // 0x18-0x1F
+    .quad   0x0000000000000001          // 0x20-0x27
+    .quad   0x0000000000000000          // 0x28-0x2F
+    .quad   0x0000000000000000          // 0x30-0x37
+    .quad   0x0000000000000000          // 0x38-0x3F
+
+// Powers of ten for the decimal conversion. Counts are at most
+// 65536 so five powers are enough.
+    .balign 8
+powtab:
+    .quad   10000
+    .quad   1000
+    .quad   100
+    .quad   10
+    .quad   1
+powtab_end:
+
+    .bss
+    .balign 8
+inbuf:
+    .zero   65536
+outbuf:
+    .zero   32
+outbuf_end:

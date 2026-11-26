@@ -1,0 +1,305 @@
+.equ IN_BUF_SIZE, 131072
+.equ OUT_BUF_SIZE, 65536
+.equ OUT_BUF_LIMIT, 65504
+.equ RPN_STACK_BYTES, 262208
+
+.section .rodata
+err_str:
+    .ascii "error\n"
+
+.bss
+.balign 16
+rpn_stack:
+    .zero RPN_STACK_BYTES
+.balign 16
+in_buf:
+    .zero IN_BUF_SIZE
+.balign 16
+out_buf:
+    .zero OUT_BUF_SIZE
+
+.text
+.globl _start
+_start:
+    sub rsp, 32
+
+    lea r12, [rip + in_buf]
+    mov r13, IN_BUF_SIZE
+read_loop:
+    test r13, r13
+    jz read_done
+    xor eax, eax
+    xor edi, edi
+    mov rsi, r12
+    mov rdx, r13
+    syscall
+    test rax, rax
+    jle read_done
+    add r12, rax
+    sub r13, rax
+    jmp read_loop
+
+read_done:
+    mov r13, r12
+    lea r12, [rip + in_buf]
+    xor r14d, r14d
+    lea r15, [rip + rpn_stack]
+
+line_loop:
+    cmp r12, r13
+    jae all_done
+
+    mov r8, r12
+    mov r9, r12
+find_nl:
+    cmp r9, r13
+    jae no_nl
+    cmp byte ptr [r9], 0x0A
+    je found_nl
+    inc r9
+    jmp find_nl
+
+found_nl:
+    lea r12, [r9 + 1]
+    jmp eval_line
+
+no_nl:
+    mov r12, r13
+
+eval_line:
+    xor ebx, ebx
+
+tok_loop:
+skip_sep:
+    cmp r8, r9
+    jae line_tokens_done
+    movzx eax, byte ptr [r8]
+    cmp al, 0x20
+    je next_sep
+    cmp al, 0x09
+    jne tok_start
+next_sep:
+    inc r8
+    jmp skip_sep
+
+tok_start:
+    mov rsi, r8
+    inc r8
+scan_tok:
+    cmp r8, r9
+    jae tok_found
+    movzx eax, byte ptr [r8]
+    cmp al, 0x20
+    je tok_found
+    cmp al, 0x09
+    je tok_found
+    inc r8
+    jmp scan_tok
+
+tok_found:
+    mov rcx, r8
+    sub rcx, rsi
+
+    cmp rcx, 1
+    jne parse_int
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2B
+    je op_add
+    cmp al, 0x2D
+    je op_sub
+    cmp al, 0x2A
+    je op_mul
+    cmp al, 0x2F
+    je op_div
+    cmp al, 0x25
+    je op_mod
+
+parse_int:
+    xor edx, edx
+    cmp byte ptr [rsi], 0x2D
+    jne check_digits
+    mov edx, 1
+    inc rsi
+    dec rcx
+check_digits:
+    test rcx, rcx
+    jz line_error
+    cmp rcx, 18
+    ja line_error
+
+    xor eax, eax
+digit_loop:
+    movzx edi, byte ptr [rsi]
+    sub edi, 0x30
+    cmp edi, 9
+    ja line_error
+    imul rax, rax, 10
+    add rax, rdi
+    inc rsi
+    dec rcx
+    jnz digit_loop
+
+    test edx, edx
+    jz push_val
+    neg rax
+push_val:
+    mov qword ptr [r15 + rbx*8], rax
+    inc rbx
+    jmp tok_loop
+
+op_add:
+    cmp rbx, 2
+    jb line_error
+    mov rax, qword ptr [r15 + rbx*8 - 16]
+    add rax, qword ptr [r15 + rbx*8 - 8]
+    dec rbx
+    mov qword ptr [r15 + rbx*8 - 8], rax
+    jmp tok_loop
+
+op_sub:
+    cmp rbx, 2
+    jb line_error
+    mov rax, qword ptr [r15 + rbx*8 - 16]
+    sub rax, qword ptr [r15 + rbx*8 - 8]
+    dec rbx
+    mov qword ptr [r15 + rbx*8 - 8], rax
+    jmp tok_loop
+
+op_mul:
+    cmp rbx, 2
+    jb line_error
+    mov rax, qword ptr [r15 + rbx*8 - 16]
+    imul rax, qword ptr [r15 + rbx*8 - 8]
+    dec rbx
+    mov qword ptr [r15 + rbx*8 - 8], rax
+    jmp tok_loop
+
+op_div:
+    cmp rbx, 2
+    jb line_error
+    mov rax, qword ptr [r15 + rbx*8 - 16]
+    mov rcx, qword ptr [r15 + rbx*8 - 8]
+    test rcx, rcx
+    jz line_error
+    cmp rcx, -1
+    jne do_div
+    mov rdi, 1
+    shl rdi, 63
+    cmp rax, rdi
+    je line_error
+do_div:
+    cqo
+    idiv rcx
+    dec rbx
+    mov qword ptr [r15 + rbx*8 - 8], rax
+    jmp tok_loop
+
+op_mod:
+    cmp rbx, 2
+    jb line_error
+    mov rax, qword ptr [r15 + rbx*8 - 16]
+    mov rcx, qword ptr [r15 + rbx*8 - 8]
+    test rcx, rcx
+    jz line_error
+    cmp rcx, -1
+    jne do_mod
+    mov rdi, 1
+    shl rdi, 63
+    cmp rax, rdi
+    je line_error
+do_mod:
+    cqo
+    idiv rcx
+    dec rbx
+    mov qword ptr [r15 + rbx*8 - 8], rdx
+    jmp tok_loop
+
+line_tokens_done:
+    cmp rbx, 1
+    jne line_error
+
+    cmp r14, OUT_BUF_LIMIT
+    jb fmt_num
+    call flush_out
+
+fmt_num:
+    mov rax, qword ptr [r15]
+    lea rdi, [rip + out_buf]
+    add rdi, r14
+
+    test rax, rax
+    jns fmt_nonneg
+    mov byte ptr [rdi], 0x2D
+    inc rdi
+    neg rax
+
+fmt_nonneg:
+    lea rsi, [rsp + 24]
+    mov rcx, 10
+fmt_div_loop:
+    xor edx, edx
+    div rcx
+    add dl, 0x30
+    dec rsi
+    mov byte ptr [rsi], dl
+    test rax, rax
+    jnz fmt_div_loop
+
+    lea rcx, [rsp + 24]
+    sub rcx, rsi
+fmt_copy_loop:
+    mov al, byte ptr [rsi]
+    mov byte ptr [rdi], al
+    inc rsi
+    inc rdi
+    dec rcx
+    jnz fmt_copy_loop
+
+    mov byte ptr [rdi], 0x0A
+    inc rdi
+
+    lea rax, [rip + out_buf]
+    sub rdi, rax
+    mov r14, rdi
+    jmp line_loop
+
+line_error:
+    cmp r14, OUT_BUF_LIMIT
+    jb emit_err
+    call flush_out
+
+emit_err:
+    lea rdi, [rip + out_buf]
+    add rdi, r14
+    mov eax, dword ptr [rip + err_str]
+    mov dword ptr [rdi], eax
+    movzx eax, word ptr [rip + err_str + 4]
+    mov word ptr [rdi + 4], ax
+    add r14, 6
+    jmp line_loop
+
+all_done:
+    call flush_out
+    add rsp, 32
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+flush_out:
+    test r14, r14
+    jz flush_done
+    lea rsi, [rip + out_buf]
+    mov rdx, r14
+flush_loop:
+    mov eax, 1
+    mov edi, 1
+    syscall
+    test rax, rax
+    jle flush_reset
+    add rsi, rax
+    sub rdx, rax
+    jnz flush_loop
+flush_reset:
+    xor r14d, r14d
+flush_done:
+    ret

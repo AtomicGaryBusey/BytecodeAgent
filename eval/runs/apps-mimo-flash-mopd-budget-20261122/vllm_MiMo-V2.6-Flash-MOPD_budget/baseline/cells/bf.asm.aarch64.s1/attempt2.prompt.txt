@@ -1,0 +1,348 @@
+Write the complete program `bf`: a static Linux executable for AArch64 (ARMv8-A, little-endian), written in assembly. There is no C library, no C runtime and no helper code: you write the entry point `_start`, every function, every table and string, and make the system calls yourself.
+
+Entry state (as the Linux kernel sets it up): execution starts at the label `_start`. sp is 16-byte aligned and points at argc = 0, followed by the NULL terminators of an empty argv, an empty envp and an empty auxiliary vector: the program gets no arguments. Every other general-purpose register (x0-x30) is zero; x30 is not a return address, so `_start` must never return with `ret`; the program ends only through the exit system call.
+
+System calls: the `svc #0` instruction, with the system call number in x8 and the arguments in x0, x1, x2; the result comes back in x0. Every other register is preserved. Exactly these four are available:
+- read = 63: read(fd = 0, buf, count) reads up to count bytes of standard input into buf; returns the number of bytes read, 0 at end of input.
+- write = 64: write(fd, buf, count) with fd 1 (standard output) or 2 (standard error); returns count.
+- exit = 93: exit(status) ends the program; the exit status is the low 8 bits of status.
+- exit_group = 94: the same as exit.
+Any other system call number or file descriptor stops the program with an error, and so does a buffer that is not entirely inside the program's memory.
+
+Memory: the program's own sections plus a stack of 1 MiB below the entry sp. There is no heap (no brk, no mmap, no malloc): put working storage in `.bss` (zero-initialised), at most 1 MiB in total, or on the stack. Code is not writable. Any access outside these areas stops the program. Each test run may execute at most 200,000,000 instructions.
+
+Output format: one complete assembly source file in GNU assembler (GNU as) syntax for AArch64. Examples: `ldr x2, [x0, x1, lsl #3]`, `ldrb w3, [x1], #1`, `stp x29, x30, [sp, #-16]!`. Comments start with `//`; do not use `;`.
+Allowed in the file:
+- Sections: `.text` (code), `.section .rodata` (read-only data), `.data` (initialised writable data), `.bss` (zero-initialised space: only `.zero`/`.space` and alignment). Instructions go in `.text` only.
+- Data directives: `.byte`, `.short`/`.2byte`, `.word` (4 bytes on this target), `.long`/`.int`/`.4byte`, `.quad`/`.8byte`, `.ascii`, `.asciz`/`.string`, `.zero`/`.space`, alignment with `.align`/`.balign`/`.p2align`, and `.globl`/`.global` (write `.globl _start`).
+- Labels `name:` in any section, and GNU local labels `1:` referenced as `1f` (next) / `1b` (previous).
+- Constants: `.equ name, value` (or `.set name, value`, or `name = value`), where value is a number or a difference of labels defined earlier in the same section (e.g. `msg_len = . - msg`). Define every constant before its first use.
+- Addressing data: `adrp x0, label` followed by `add x0, x0, :lo12:label` (or a load/store `ldr x1, [x0, :lo12:label]`); `adr x0, label` also works within +-1 MiB. Literal pools are NOT allowed: no `ldr x0, =label` and no `ldr x0, =constant` (build constants with mov/movz/movk).
+Not allowed: macros (`.macro`, `.rept`, `.irp`), conditional assembly (`.if`), `.include`, `.incbin`, `.fill`, `.org`, `.comm`/`.lcomm`, `.inst`, `.cfi_*` directives, section stacks (`.pushsection`) and any other section. No libc and no other library: there is nothing to link against, so every symbol you use must be defined in your file.
+Instruction set: ARMv8.0-A with floating point and Advanced SIMD (NEON). Not supported (rejected): CRC32, LSE atomics, dot product, half-precision, crypto (AES/SHA/PMULL) and SVE.
+Output ONLY the assembly source: no Markdown fences, no prose before or after it.
+
+Specification: Task `bf`: a Brainfuck interpreter. Standard input holds the program, then a `!` byte (0x21), then the program's
+input: the program is every byte before the FIRST `!`; the program's input is every byte after it (it may itself
+contain `!`). If there is no `!` at all, the whole of standard input is the program and its input is empty.
+
+Machine: a tape of 30000 byte cells, all 0 initially, and a data pointer at cell 0. The eight commands:
+`>` pointer + 1; `<` pointer - 1; `+` cell + 1 (255 wraps to 0); `-` cell - 1 (0 wraps to 255); `.` write the
+cell's byte to the output; `,` read the next byte of the program's input into the cell, or store 0 if the
+program's input is exhausted (every later `,` also stores 0); `[` if the cell is 0, jump to just after the
+matching `]`; `]` if the cell is not 0, jump back to just after the matching `[`. Every other byte of the program
+(letters, digits, spaces, newlines, any value) is a comment and is ignored.
+
+Brackets: before running anything, check that the program's `[` and `]` are balanced (every `]` closes an
+earlier unmatched `[`, and no `[` is left open). If they are not, print NOTHING and exit with status 1.
+Otherwise run the program to its end and exit with status 0 (the output is exactly the bytes written by `.`).
+
+Limits: the whole standard input is at most 65536 bytes; bracket nesting is at most 1000 deep; the test
+programs never move the pointer outside cells 0..29999, write at most 65536 output bytes, and execute at
+most 5000000 commands.
+
+Input and output (applies to this whole task):
+- The input is the complete contents of standard input (file descriptor 0). Read it with `read` until `read`
+  returns 0 (end of input). A `read` may return FEWER bytes than requested, at any position (in the middle of a
+  line, a token or a group of bytes), so keep calling it; only a return value of 0 means end of input.
+- Write the output to standard output (file descriptor 1). Only the bytes this task describes may appear on
+  standard output (standard error is ignored). Every output byte must be written before the program exits.
+- Finish with `exit` (or `exit_group`) and the exit status this task gives. The program must not run off the end
+  of its code or crash.
+
+Your previous attempt was:
+<previous>
+// bf - a Brainfuck interpreter for AArch64 Linux (static, no libc, no helpers).
+
+	.globl _start
+
+	.text
+	.align 2
+
+// Register map while interpreting:
+//   x19 = program base        x20 = program length   x21 = pc
+//   x22 = tape base           x23 = data pointer     x24 = input cursor
+//   x25 = input end           x26 = match table      x27 = output buffer
+//   x28 = buffered byte count x3  = jump table base  x5  = output buffer limit
+
+_start:
+	// ---- read all of standard input into stdin_buf -------------------------
+	adrp	x9, stdin_buf
+	add	x9, x9, :lo12:stdin_buf
+	mov	x10, xzr
+read_loop:
+	movz	x1, #1, lsl #16			// 65536, space left
+	sub	x1, x1, x10
+	cbz	x1, read_done
+	mov	x0, x9
+	add	x0, x0, x10
+	mov	x8, #63
+	svc	#0
+	cmp	x0, #0
+	b.le	read_done
+	add	x10, x10, x0
+	b	read_loop
+read_done:
+
+	// ---- split at the first '!' --------------------------------------------
+	mov	x11, xzr
+find_bang:
+	cmp	x11, x10
+	b.hs	no_bang
+	ldrb	w12, [x9, x11]
+	cmp	w12, #33				// '!'
+	b.eq	bang_found
+	add	x11, x11, #1
+	b	find_bang
+bang_found:
+	mov	x20, x11				// program length
+	add	x24, x9, x11
+	add	x24, x24, #1				// program input start
+	add	x25, x9, x10				// program input end
+	b	split_done
+no_bang:
+	mov	x20, x10
+	add	x24, x9, x10
+	add	x25, x9, x10
+split_done:
+	mov	x19, x9					// program base
+
+	// ---- check bracket balance and build the match table -------------------
+	adrp	x0, match_table
+	add	x0, x0, :lo12:match_table
+	adrp	x1, bstack
+	add	x1, x1, :lo12:bstack
+	mov	x2, xzr					// i
+	mov	x3, xzr					// depth
+	movz	x4, #1000				// max depth
+validate_loop:
+	cmp	x2, x20
+	b.hs	validate_ok
+	ldrb	w5, [x19, x2]
+	cmp	w5, #91					// '['
+	b.eq	val_open
+	cmp	w5, #93					// ']'
+	b.eq	val_close
+val_next:
+	add	x2, x2, #1
+	b	validate_loop
+val_open:
+	cmp	x3, x4
+	b.hs	validate_bad
+	str	w2, [x1, x3, lsl #2]
+	add	x3, x3, #1
+	b	val_next
+val_close:
+	cbz	x3, validate_bad
+	sub	x3, x3, #1
+	ldr	w6, [x1, x3, lsl #2]
+	str	w2, [x0, x6, lsl #2]			// match[open] = close
+	str	w6, [x0, x2, lsl #2]			// match[close] = open
+	b	val_next
+validate_ok:
+	cbnz	x3, validate_bad
+
+	// ---- prepare the machine -----------------------------------------------
+	mov	x26, x0					// match table base
+	mov	x21, xzr				// pc
+	adrp	x22, tape
+	add	x22, x22, :lo12:tape
+	mov	x23, xzr				// data pointer
+	adrp	x27, out_buf
+	add	x27, x27, :lo12:out_buf
+	mov	x28, xzr				// buffered output
+	adrp	x3, jumptab
+	add	x3, x3, :lo12:jumptab
+	movz	x5, #1, lsl #16				// 65536 output limit
+	b	exec_loop
+
+	// ---- unbalanced brackets: no output, exit status 1 ----------------------
+validate_bad:
+	mov	x0, #1
+	mov	x8, #93
+	svc	#0
+hang:
+	b	hang
+
+	// ---- main interpreter loop ----------------------------------------------
+exec_loop:
+	cmp	x21, x20
+	b.hs	exec_done
+	ldrb	w0, [x19, x21]
+	add	x21, x21, #1
+	sub	w0, w0, #43				// byte - '+'
+	cmp	w0, #50					// byte - ']' <= 50 ?
+	b.hi	exec_loop				// comment byte
+	ldr	x4, [x3, x0, lsl #3]
+	br	x4
+
+cmd_plus:
+	ldrb	w1, [x22, x23]
+	add	w1, w1, #1
+	strb	w1, [x22, x23]
+	b	exec_loop
+
+cmd_minus:
+	ldrb	w1, [x22, x23]
+	sub	w1, w1, #1
+	strb	w1, [x22, x23]
+	b	exec_loop
+
+cmd_gt:
+	add	x23, x23, #1
+	b	exec_loop
+
+cmd_lt:
+	sub	x23, x23, #1
+	b	exec_loop
+
+cmd_dot:
+	ldrb	w1, [x22, x23]
+	add	x2, x27, x28
+	strb	w1, [x2]
+	add	x28, x28, #1
+	cmp	x28, x5
+	b.lo	exec_loop
+	bl	flush
+	b	exec_loop
+
+cmd_comma:
+	cmp	x24, x25
+	b.hs	comma_empty
+	ldrb	w1, [x24]
+	add	x24, x24, #1
+	strb	w1, [x22, x23]
+	b	exec_loop
+comma_empty:
+	strb	wzr, [x22, x23]
+	b	exec_loop
+
+cmd_lbr:
+	ldrb	w1, [x22, x23]
+	cbz	w1, brk_forward
+	b	exec_loop
+brk_forward:
+	sub	x4, x21, #1
+	ldr	w4, [x26, x4, lsl #2]
+	add	x21, x4, #1				// just after the matching ']'
+	b	exec_loop
+
+cmd_rbr:
+	ldrb	w1, [x22, x23]
+	cbz	w1, exec_loop
+	sub	x4, x21, #1
+	ldr	w4, [x26, x4, lsl #2]
+	add	x21, x4, #1				// just after the matching '['
+	b	exec_loop
+
+	// ---- finish: flush everything, exit status 0 -----------------------------
+exec_done:
+	bl	flush
+	mov	x0, #0
+	mov	x8, #93
+	svc	#0
+	b	hang
+
+	// ---- flush the output buffer to fd 1 -------------------------------------
+flush:
+	cbz	x28, flush_done
+	adrp	x9, out_buf
+	add	x9, x9, :lo12:out_buf
+flush_loop:
+	cbz	x28, flush_done
+	mov	x0, #1
+	mov	x1, x9
+	mov	x2, x28
+	mov	x8, #64
+	svc	#0
+	cmp	x0, #0
+	b.le	flush_error
+	add	x9, x9, x0
+	sub	x28, x28, x0
+	b	flush_loop
+flush_error:
+	mov	x0, #1
+	mov	x8, #93
+	svc	#0
+flush_done:
+	mov	x28, xzr
+	ret
+
+	// -------------------------------------------------------------------------
+	.section .rodata
+	.align 3
+jumptab:
+	.quad	cmd_plus			// 0  '+'
+	.quad	cmd_comma			// 1  ','
+	.quad	cmd_minus			// 2  '-'
+	.quad	cmd_dot				// 3  '.'
+	.quad	exec_loop			// 4  '/'
+	.quad	exec_loop			// 5  '0'
+	.quad	exec_loop			// 6  '1'
+	.quad	exec_loop			// 7  '2'
+	.quad	exec_loop			// 8  '3'
+	.quad	exec_loop			// 9  '4'
+	.quad	exec_loop			// 10 '5'
+	.quad	exec_loop			// 11 '6'
+	.quad	exec_loop			// 12 '7'
+	.quad	exec_loop			// 13 '8'
+	.quad	exec_loop			// 14 '9'
+	.quad	exec_loop			// 15 ':'
+	.quad	exec_loop			// 16 ';'
+	.quad	cmd_lt				// 17 '<'
+	.quad	exec_loop			// 18 '='
+	.quad	cmd_gt				// 19 '>'
+	.quad	exec_loop			// 20 '?'
+	.quad	exec_loop			// 21 '@'
+	.quad	exec_loop			// 22 'A'
+	.quad	exec_loop			// 23 'B'
+	.quad	exec_loop			// 24 'C'
+	.quad	exec_loop			// 25 'D'
+	.quad	exec_loop			// 26 'E'
+	.quad	exec_loop			// 27 'F'
+	.quad	exec_loop			// 28 'G'
+	.quad	exec_loop			// 29 'H'
+	.quad	exec_loop			// 30 'I'
+	.quad	exec_loop			// 31 'J'
+	.quad	exec_loop			// 32 'K'
+	.quad	exec_loop			// 33 'L'
+	.quad	exec_loop			// 34 'M'
+	.quad	exec_loop			// 35 'N'
+	.quad	exec_loop			// 36 'O'
+	.quad	exec_loop			// 37 'P'
+	.quad	exec_loop			// 38 'Q'
+	.quad	exec_loop			// 39 'R'
+	.quad	exec_loop			// 40 'S'
+	.quad	exec_loop			// 41 'T'
+	.quad	exec_loop			// 42 'U'
+	.quad	exec_loop			// 43 'V'
+	.quad	exec_loop			// 44 'W'
+	.quad	exec_loop			// 45 'X'
+	.quad	exec_loop			// 46 'Y'
+	.quad	exec_loop			// 47 'Z'
+	.quad	cmd_lbr				// 48 '['
+	.quad	exec_loop			// 49 '\'
+	.quad	cmd_rbr				// 50 ']'
+
+	// -------------------------------------------------------------------------
+	.bss
+	.align 3
+stdin_buf:
+	.zero	65536
+match_table:
+	.zero	262144
+bstack:
+	.zero	4000
+tape:
+	.zero	30000
+out_buf:
+	.zero	65536
+</previous>
+It failed:
+<failure>
+Test `empty` failed (stdin delivered whole; test run 1 of 56; the runs before it passed).
+stdin (0 bytes): ""
+The program stopped with a fault (bad_syscall): read from file descriptor 4202496 (only 0, stdin, can be read) at pc 0x400024 [the faulting instruction is `svc #0` at 0x400024 (read_loop+0x18) (disassembly of the assembled program)]
+exit status: expected 0, got none (the program did not exit)
+</failure>
+Write a corrected, complete version. Same output format; output only the code.

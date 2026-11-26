@@ -1,0 +1,194 @@
+```
+// bf - a Brainfuck interpreter for AArch64 Linux, no libc
+//
+// stdin: <program> '!' <input>   (first '!' splits; no '!' -> all program,
+// no input). 30000 byte cells, balanced-bracket check before running.
+//
+// Registers (during the run):
+//   x19 = program / input buffer base
+//   x20 = program length
+//   x21 = program counter (byte index into program)
+//   x22 = next input byte address
+//   x23 = end of input address
+//   x24 = cell pointer (address into tape)
+//   x25 = jump table base (4 bytes per program position)
+//   x26, x27 = scratch
+
+INMAX  = 65536                     // max stdin size
+TAPESZ = 30000                      // brainfuck tape cells
+
+.text
+.globl _start
+
+_start:
+    // ---------------- read all of stdin into inbuf ----------------
+    adrp x19, inbuf
+    add  x19, x19, :lo12:inbuf      // x19 = buffer base
+    mov  x20, #0                    // x20 = bytes read so far
+read_loop:
+    movz x2, #INMAX
+    sub  x2, x2, x20                // space left in buffer
+    cbz  x2, read_done
+    add  x1, x19, x20               // buf + pos
+    mov  x0, #0                     // fd 0
+    mov  x8, #63                    // read
+    svc  #0
+    cmp  x0, #0
+    ble  read_done                  // 0 = EOF (negative treated as end too)
+    add  x20, x20, x0               // pos += n
+    b    read_loop
+read_done:
+    // x20 = total input length
+
+    // ---------------- locate the first '!' ----------------
+    mov  x0, #0                     // scan index
+scan_loop:
+    cmp  x0, x20
+    b.ge scan_end
+    ldrb w1, [x19, x0]
+    cmp  w1, #0x21                  // '!'
+    b.eq scan_hit
+    add  x0, x0, #1
+    b    scan_loop
+scan_hit:
+    // x0 = index of '!'
+    add  x23, x19, x20              // input end = base + total
+    mov  x20, x0                    // program length
+    add  x22, x19, x0
+    add  x22, x22, #1               // input start = base + index + 1
+    b    scan_ok
+scan_end:
+    // no '!' : whole input is program, input is empty
+    add  x23, x19, x20              // input end = base + total
+    mov  x22, x23                   // input start = end (empty)
+scan_ok:
+
+    // ---------------- check brackets, build jump table ----------------
+    adrp x25, jt
+    add  x25, x25, :lo12:jt         // jump table base
+    adrp x26, bstack
+    add  x26, x26, :lo12:bstack     // bracket nesting stack
+    mov  x0, #0                     // program index
+    mov  x1, #0                     // nesting depth
+b_scan:
+    cmp  x0, x20
+    b.ge b_end
+    ldrb w2, [x19, x0]
+    cmp  w2, #0x5B                  // '['
+    b.eq b_open
+    cmp  w2, #0x5D                  // ']'
+    b.eq b_close
+b_next:
+    add  x0, x0, #1
+    b    b_scan
+b_open:
+    str  w0, [x26, x1, lsl #2]      // push '[' index
+    add  x1, x1, #1
+    b    b_next
+b_close:
+    cbz  x1, fail                   // ']' with no open '['
+    sub  x1, x1, #1
+    ldr  w3, [x26, x1, lsl #2]      // matching '[' index
+    str  w3, [x25, x0, lsl #2]      // jt[']'] = '[' position
+    str  w0, [x25, x3, lsl #2]      // jt['['] = ']' position
+    b    b_next
+b_end:
+    cbnz x1, fail                   // unclosed '['
+
+    // ---------------- run the program ----------------
+    adrp x24, tape
+    add  x24, x24, :lo12:tape       // cell pointer
+    mov  x21, #0                    // program counter
+run_loop:
+    cmp  x21, x20
+    b.ge run_done
+    ldrb w26, [x19, x21]
+    cmp  w26, #0x3E                  // '>'
+    b.eq c_gt
+    cmp  w26, #0x3C                  // '<'
+    b.eq c_lt
+    cmp  w26, #0x2B                  // '+'
+    b.eq c_plus
+    cmp  w26, #0x2D                  // '-'
+    b.eq c_minus
+    cmp  w26, #0x2E                  // '.'
+    b.eq c_out
+    cmp  w26, #0x2C                  // ','
+    b.eq c_in
+    cmp  w26, #0x5B                  // '['
+    b.eq c_open
+    cmp  w26, #0x5D                  // ']'
+    b.eq c_close
+next_cmd:
+    add  x21, x21, #1
+    b    run_loop
+
+c_gt:
+    add  x24, x24, #1
+    b    next_cmd
+c_lt:
+    sub  x24, x24, #1
+    b    next_cmd
+c_plus:
+    ldrb w27, [x24]
+    add  w27, w27, #1
+    strb w27, [x24]
+    b    next_cmd
+c_minus:
+    ldrb w27, [x24]
+    sub  w27, w27, #1
+    strb w27, [x24]
+    b    next_cmd
+c_out:
+    mov  x0, #1                      // fd 1
+    mov  x1, x24                     // address of the cell
+    mov  x2, #1                       // one byte
+    mov  x8, #64                      // write
+    svc  #0
+    b    next_cmd
+c_in:
+    cmp  x22, x23
+    b.ge c_in_zero                    // input exhausted
+    ldrb w27, [x22], #1
+    strb w27, [x24]
+    b    next_cmd
+c_in_zero:
+    strb wzr, [x24]
+    b    next_cmd
+c_open:
+    ldrb w27, [x24]
+    cbnz w27, next_cmd                // non-zero: fall into the loop
+    ldr  w27, [x25, x21, lsl #2]      // matching ']' position
+    add  x21, x27, #1                 // jump to just after it
+    b    run_loop
+c_close:
+    ldrb w27, [x24]
+    cbz  w27, next_cmd                // zero: leave the loop
+    ldr  w27, [x25, x21, lsl #2]      // matching '[' position
+    add  x21, x27, #1                 // jump to just after it
+    b    run_loop
+
+run_done:
+    mov  x0, #0
+    mov  x8, #93                      // exit(0)
+    svc  #0
+fail:
+    mov  x0, #1
+    mov  x8, #93                      // exit(1), nothing printed
+    svc  #0
+
+// ---------------- working storage ----------------
+.bss
+.balign 16
+inbuf:                                   // whole stdin, program first
+    .space INMAX
+.balign 4
+tape:
+    .space TAPESZ
+.balign 4
+jt:                                      // matching bracket per position
+    .space INMAX*4
+.balign 4
+bstack:                                 // bracket indices while checking
+    .space INMAX*4
+```

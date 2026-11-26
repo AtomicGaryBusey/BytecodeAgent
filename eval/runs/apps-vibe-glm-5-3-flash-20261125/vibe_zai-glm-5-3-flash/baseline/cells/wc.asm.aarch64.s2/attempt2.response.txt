@@ -1,0 +1,186 @@
+```assembly
+// wc: count lines, words, bytes of stdin, print "lines words bytes\n".
+// Static AArch64 ARMv8.0-A Linux executable. No libc, no CRT.
+// Syscalls used: read 63, write 64, exit 93. Program ends only via svc
+// because x30 is not a return address at entry and _start never returns.
+
+    .text
+    .globl  _start
+
+_start:
+    // Phase 1: read all of stdin into inbuf. A read may return fewer
+    // bytes than requested, so keep calling read until it returns 0.
+    // x19 = total bytes read, x22 = next free position in inbuf.
+    adrp    x22, inbuf
+    add     x22, x22, :lo12:inbuf
+    mov     x19, #0
+read_loop:
+    mov     x0, #0                      // fd 0
+    mov     x1, x22                     // buf = inbuf + total
+    mov     x2, #65536                  // buffer size
+    sub     x2, x2, x19                 // count = 65536 - total
+    mov     x8, #63
+    svc     #0
+    cbz     x0, read_done
+    add     x19, x19, x0                // total += ret
+    add     x22, x22, x0                // advance write position
+    b       read_loop
+read_done:
+    mov     x21, x19                    // x21 = total byte count
+
+    // Phase 2: scan the input bytes.
+    // x19 = lines, x20 = words, x21 = bytes
+    // x22 = scan pointer, x25 = one past last byte
+    // x23 = 1 if previous byte was whitespace or start of input
+    // x24 = whitespace table base
+    adrp    x24, wstable
+    add     x24, x24, :lo12:wstable
+    adrp    x1, inbuf
+    add     x1, x1, :lo12:inbuf
+    add     x25, x1, x21
+    mov     x22, x1
+    mov     x19, #0
+    mov     x20, #0
+    mov     x23, #1
+byte_loop:
+    cmp     x22, x25
+    b.hs    scan_done
+    ldrb    w3, [x22], #1               // b = *p++ (zero-extended)
+    add     x21, x21, #1                // bytes++
+    cmp     w3, #10
+    b.ne    not_nl
+    add     x19, x19, #1                // lines++
+not_nl:
+    // whitespace test with the 256-bit table:
+    // index b >> 3 selects a 64-bit word, bit b & 7 is the flag.
+    lsr     x4, x3, #3                  // 0..31
+    ldr     x5, [x24, x4, lsl #3]
+    and     x4, x3, #7
+    lsr     x5, x5, x4                  // shift amount in register
+    tst     w5, #1
+    b.ne    is_ws
+    // not whitespace: word starts iff previous byte was whitespace
+    cbz     x23, no_word
+    add     x20, x20, #1                // words++
+no_word:
+    mov     x23, #0
+    b       byte_loop
+is_ws:
+    mov     x23, #1
+    b       byte_loop
+scan_done:
+
+    // Phase 3: convert the three counts to decimal and print one line.
+    // Digits are stored back-to-front in outbuf using pre-index strb;
+    // itoa returns the pointer to the first character it stored.
+    adrp    x1, outbuf
+    add     x1, x1, :lo12:outbuf
+    add     x1, x1, #32                 // x1 = one past end of outbuf
+
+    mov     x0, x19                     // value = lines
+    mov     w2, #0x20                   // separator = space
+    bl      itoa
+    mov     x26, x0
+
+    mov     x0, x20                     // value = words
+    mov     w2, #0x20
+    bl      itoa
+    mov     x26, x0
+
+    mov     x0, x21                     // value = bytes
+    mov     w2, #0x0A                   // separator = newline
+    bl      itoa
+    mov     x26, x0
+
+    // write(1, x26, outbuf_end - x26)
+    adrp    x2, outbuf
+    add     x2, x2, :lo12:outbuf
+    add     x2, x2, #32
+    sub     x2, x2, x26
+    mov     x0, #1
+    mov     x1, x26
+    mov     x8, #64
+    svc     #0
+
+    // exit(0)
+    mov     x0, #0
+    mov     x8, #93
+    svc     #0
+
+// itoa: convert x0 (unsigned, at most 65536) to decimal followed by
+// the separator character in w2, ending at the buffer end in x1.
+// Repeated subtraction of powers of ten, leading zeros suppressed,
+// a zero value emits a single 0. Returns x0 = pointer to first char.
+// Clobbers x4, x5, x6, x7, x27.
+itoa:
+    mov     x27, x1                     // moving out pointer
+    mov     w28, #0                     // significant-digit flag
+    adrp    x4, powtab
+    add     x4, x4, :lo12:powtab
+    adrp    x7, powtab_end
+    add     x7, x7, :lo12:powtab_end
+itoa_pow:
+    ldr     x6, [x4], #8                // power = *pt++
+    mov     w5, #0                      // digit = 0
+itoa_sub:
+    cmp     x0, x6
+    b.lo    itoa_sub_done
+    sub     x0, x0, x6
+    add     w5, w5, #1
+    b       itoa_sub
+itoa_sub_done:
+    cbz     w5, itoa_check_lead
+    mov     w28, #1
+itoa_check_lead:
+    cbz     w28, itoa_next
+    add     w6, w5, #0x30
+    strb    w6, [x27, #-1]!
+itoa_next:
+    cmp     x4, x7
+    b.lo    itoa_pow
+    cbnz    w28, itoa_sep
+    mov     w6, #0x30
+    strb    w6, [x27, #-1]!             // value was 0
+itoa_sep:
+    strb    w2, [x27, #-1]!             // store separator
+    mov     x0, x27
+    ret
+
+    .section .rodata
+    .balign 8
+
+// Whitespace table: 8 quads, one bit per byte value, bit set means
+// whitespace. Whitespace is exactly: tab 0x09, newline 0x0A,
+// vertical tab 0x0B, form feed 0x0C, carriage return 0x0D,
+// space 0x20. Word 1 holds bits for bytes 0x08 to 0x0F: bits 1
+// through 5 set, value 62. Word 4 holds bits for 0x20 to 0x27:
+// bit 0 set. Everything else is a word byte.
+wstable:
+    .quad   0x0000000000000000          // 0x00-0x07
+    .quad   0x000000000000003E          // 0x08-0x0F
+    .quad   0x0000000000000000          // 0x10-0x17
+    .quad   0x0000000000000000          // 0x18-0x1F
+    .quad   0x0000000000000001          // 0x20-0x27
+    .quad   0x0000000000000000          // 0x28-0x2F
+    .quad   0x0000000000000000          // 0x30-0x37
+    .quad   0x0000000000000000          // 0x38-0x3F
+
+// Powers of ten for the decimal conversion. Counts are at most
+// 65536 so five powers are enough.
+    .balign 8
+powtab:
+    .quad   10000
+    .quad   1000
+    .quad   100
+    .quad   10
+    .quad   1
+powtab_end:
+
+    .bss
+    .balign 8
+inbuf:
+    .zero   65536
+outbuf:
+    .zero   32
+outbuf_end:
+```

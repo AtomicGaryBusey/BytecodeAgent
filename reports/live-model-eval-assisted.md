@@ -45,6 +45,10 @@ every run's records).
 | Microsoft MAI-Code 1.1 Flash (Copilot) | assisted | 110 | **98/110 (89%)** | 108/110 (98%) | 1.17 | 34/38 (89%) | 30/36 (83%) | 34/36 (94%) |
 | Qwen3-Coder-Next Q4 (local) | baseline | 110 | **10/110 (9%)** | 25/110 (23%) | 3.55 | 10/38 (26%) | 0/36 (0%) | 0/36 (0%) |
 | Qwen3-Coder-Next Q4 (local) | assisted | 110 | **26/110 (24%)** | 42/110 (38%) | 3.12 | 7/38 (18%) | 2/36 (6%) | 17/36 (47%) |
+| Claude Opus 4.8 | baseline | 110 | **83/110 (75%)** | 109/110 (99%) | 1.29 | 31/38 (82%) | 33/36 (92%) | 19/36 (53%) |
+| Claude Opus 4.8 | assisted | 110 | **101/110 (92%)** | 109/110 (99%) | 1.10 | 30/38 (79%) | 35/36 (97%) | 36/36 (100%) |
+| Claude Sonnet 5 | baseline | 110 | **89/110 (81%)** | 109/110 (99%) | 1.27 | 32/38 (84%) | 26/36 (72%) | 31/36 (86%) |
+| Claude Sonnet 5 | assisted | 110 | **94/110 (85%)** | 109/110 (99%) | 1.22 | 29/38 (76%) | 31/36 (86%) | 34/36 (94%) |
 
 First-attempt failure categories, baseline → assisted (cells whose first attempt failed):
 
@@ -54,13 +58,19 @@ First-attempt failure categories, baseline → assisted (cells whose first attem
 | Codex GPT-6 Luna | 21→5 | 4→1 | 0→1 | 0→0 | 7→9 | 0→1 | 1→1 | 0→1 | 3→1 | 0→0 | 0→1 | 0→0 | 0→1 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | 33→2 | 6→3 | 1→0 | 0→0 | 7→4 | 0→2 | 2→0 | 0→0 | 0→0 | 1→1 | 0→0 | 0→0 | 0→0 |
 | Qwen3-Coder-Next Q4 (local) | 36→8 | 39→26 | 6→15 | 0→0 | 7→16 | 10→11 | 1→3 | 0→0 | 1→4 | 0→1 | 0→0 | 0→0 | 0→0 |
+| Claude Opus 4.8 | 17→0 | 3→1 | 0→0 | 0→0 | 4→1 | 1→2 | 1→3 | 0→0 | 0→0 | 0→1 | 0→0 | 0→0 | 1→1 |
+| Claude Sonnet 5 | 5→2 | 8→7 | 1→0 | 0→0 | 4→0 | 0→4 | 1→1 | 0→0 | 1→0 | 0→1 | 0→0 | 0→0 | 1→1 |
 
 Runs: `eval/runs/assisted-haiku-20261001`, `assisted-luna-20261001`, `assisted-mai-20261001`,
-`assisted-coder-next-20261001`; tables from `eval/assist_tables.py`. Baselines are each model's committed
+`assisted-coder-next-20261001`, and (2026-11-25) `assisted-opus-4-8-20261125`, `assisted-sonnet-5-20261125`;
+tables from `eval/assist_tables.py`. Baselines are each model's committed
 baseline runs (Claude Haiku 4.5: `r12-haiku-sonnet-20260927-193906`; GPT-6 Luna via Codex:
 `vendors-all-20260928-202226`; MAI-Code via Copilot: `copilot-r1-20260929-233516`; Qwen3-Coder-Next:
-`local-r2-20260930-075050`). Efforts are each CLI's default, as in baseline. Claude Code was 2.1.283 for
+`local-r2-20260930-075050`; Claude Opus 4.8: `opus-4-8-20260929-171043`; Claude Sonnet 5:
+`r12-haiku-sonnet-20260927-193906`). Efforts are each CLI's default, as in baseline. Claude Code was 2.1.283 for
 Haiku's baseline and newer for the assisted run (Claude Code is not version-pinned); the other CLIs are pinned.
+The Opus 4.8 and Sonnet 5 assisted runs used the pinned Claude Code 2.1.323 against baselines from 2.1.285 and
+2.1.283, so a small part of their change may be the CLI.
 
 ## Findings
 
@@ -76,6 +86,11 @@ Haiku's baseline and newer for the assisted run (Claude Code is not version-pinn
 - **The weakest model gains least in absolute terms.** Qwen3-Coder-Next more than doubled (10 to 26, QBE 0 to
   17 of 36) but stays far below the cloud models; its remaining failures are malformed JSON brackets, invented
   mnemonics and logic errors, which notes do not fix. Its stream score dipped (10 to 7 of 38).
+- **Strong models gain too, mostly on QBE (added 2026-11-25).** Claude Opus 4.8 went from 83 to 101 of 110 on
+  the first attempt: QBE 19/36 to 36/36, structured 33 to 35, raw assembly 31 to 30. First-attempt QBE compile
+  failures fell from 17 to 0. Claude Sonnet 5, whose baseline QBE was already 31/36, gained less (89 to 94):
+  QBE 31 to 34, structured 26 to 31, but raw assembly fell from 32 to 29 and 4 first attempts broke the ABI
+  (none at baseline). Both stay at 109/110 within four. Claude Ultra account, CVP caveat applies.
 - **What this means for the main tables:** for weaker models the QBE column mostly measures whether they know
   QBE's syntax. Baseline remains the fair headline (every model gets the same prompt); the assisted numbers are
   what a better prompt reaches for the same model, rules and checks.

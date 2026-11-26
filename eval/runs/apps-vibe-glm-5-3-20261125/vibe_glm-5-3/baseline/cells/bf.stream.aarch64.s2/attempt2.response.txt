@@ -1,0 +1,205 @@
+// bf - a Brainfuck interpreter for AArch64 Linux, no libc
+//
+// stdin: <program> '!' <input>  (first '!' splits the stream; a missing '!'
+// means the whole stream is the program and the input is empty).
+// 30000 byte cells; bracket balance is checked before anything runs.
+
+.equ STDIN,     0
+.equ STDOUT,    1
+.equ SYS_READ,  63
+.equ SYS_WRITE, 64
+.equ SYS_EXIT,  93
+
+.equ INMAX,  65536          // maximum stdin size
+.equ TAPESZ, 30000          // brainfuck tape cells
+.equ JTMAX,  65536          // jump table entries: one per possible program byte
+
+.text
+.globl _start
+
+_start:
+    // ---------- read all of stdin into inbuf ----------
+    adrp x19, inbuf
+    add  x19, x19, :lo12:inbuf      // x19 = buffer base
+    mov  x20, #0                    // x20 = bytes read so far
+read_loop:
+    movz x2, #1, lsl #16            // x2 = 65536
+    sub  x2, x2, x20                // remaining space
+    cbz  x2, read_done              // buffer full: stop
+    mov  x0, #STDIN
+    add  x1, x19, x20               // destination
+    mov  x8, #SYS_READ
+    svc  #0
+    cmp  x0, #1
+    b.lt read_done                  // 0 (or negative): end of input
+    add  x20, x20, x0
+    b    read_loop
+read_done:
+    // ---------- find the first '!' (0x21) ----------
+    mov  x1, #0
+scan_loop:
+    cmp  x1, x20
+    b.ge scan_nobang
+    ldrb w0, [x19, x1]
+    cmp  w0, #0x21
+    b.eq scan_found
+    add  x1, x1, #1
+    b    scan_loop
+scan_found:
+    add  x23, x19, x20             // x23 = input end address
+    mov  x20, x1                   // x20 = program length
+    add  x22, x19, x1
+    add  x22, x22, #1              // x22 = input start address
+    b    scan_done
+scan_nobang:
+    add  x23, x19, x20             // x23 = input end address
+    mov  x22, x23                  // input empty
+scan_done:
+    // ---------- check that brackets are balanced ----------
+    mov  x1, #0                    // index
+    mov  x2, #0                    // depth
+bal_loop:
+    cmp  x1, x20
+    b.ge bal_end
+    ldrb w0, [x19, x1]
+    cmp  w0, #0x5B                 // '['
+    b.eq bal_open
+    cmp  w0, #0x5D                 // ']'
+    b.eq bal_close
+    b    bal_next
+bal_open:
+    add  x2, x2, #1
+    b    bal_next
+bal_close:
+    subs x2, x2, #1
+    b.lt exit_bad                  // ']' without a matching '['
+    b    bal_next
+bal_next:
+    add  x1, x1, #1
+    b    bal_loop
+bal_end:
+    cbnz x2, exit_bad              // '[' left open
+    // ---------- build the jump table ----------
+    // jt['['] = index of matching ']' ; jt[']'] = index of matching '[' + 1
+    // the jt slots of unmatched '[' hold the previous unmatched '[' index
+    // (a linked list with -1 as the empty marker; the head lives in x27)
+    adrp x25, jumptab
+    add  x25, x25, :lo12:jumptab
+    mov  x1, #0                    // index
+    mov  x27, #-1                   // head of unmatched '[' list
+jt_loop:
+    cmp  x1, x20
+    b.ge jt_done
+    ldrb w0, [x19, x1]
+    cmp  w0, #0x5B
+    b.eq jt_open
+    cmp  w0, #0x5D
+    b.eq jt_close
+    b    jt_next
+jt_open:
+    str  w27, [x25, x1, lsl #2]    // jt[i] = head
+    mov  x27, x1                   // head = i
+    b    jt_next
+jt_close:
+    ldr  w2, [x25, x27, lsl #2]    // w2 = previous head
+    str  w1, [x25, x27, lsl #2]    // jt['['] = i  (this ']')
+    add  w3, w27, #1
+    str  w3, [x25, x1, lsl #2]     // jt[']'] = index of '[' + 1
+    mov  x27, x2                   // head = previous
+    b    jt_next
+jt_next:
+    add  x1, x1, #1
+    b    jt_loop
+jt_done:
+    // ---------- run ----------
+    // x19 buffer base, x20 program length, x21 pc,
+    // x22 input pointer, x23 input end, x24 data pointer, x25 jump table
+    adrp x24, tape
+    add  x24, x24, :lo12:tape
+    mov  x21, #0
+run:
+    cmp  x21, x20
+    b.ge exit_ok
+    ldrb w0, [x19, x21]
+    cmp  w0, #0x2B                 // '+'
+    b.eq op_add
+    cmp  w0, #0x2D                 // '-'
+    b.eq op_sub
+    cmp  w0, #0x3E                 // '>'
+    b.eq op_right
+    cmp  w0, #0x3C                 // '<'
+    b.eq op_left
+    cmp  w0, #0x5B                 // '['
+    b.eq op_open
+    cmp  w0, #0x5D                 // ']'
+    b.eq op_close
+    cmp  w0, #0x2E                 // '.'
+    b.eq op_out
+    cmp  w0, #0x2C                 // ','
+    b.eq op_in
+    b    op_next                    // comment byte
+op_add:
+    ldrb w1, [x24]
+    add  w1, w1, #1
+    strb w1, [x24]
+    b    op_next
+op_sub:
+    ldrb w1, [x24]
+    sub  w1, w1, #1
+    strb w1, [x24]
+    b    op_next
+op_right:
+    add  x24, x24, #1
+    b    op_next
+op_left:
+    sub  x24, x24, #1
+    b    op_next
+op_open:
+    ldrb w1, [x24]
+    cbnz w1, op_next
+    ldr  w1, [x25, x21, lsl #2]    // matching ']' index
+    add  x21, x1, #1               // just after it
+    b    run
+op_close:
+    ldrb w1, [x24]
+    cbz  w1, op_next
+    ldr  w1, [x25, x21, lsl #2]    // matching '[' index + 1
+    mov  x21, x1
+    b    run
+op_out:
+    mov  x0, #STDOUT
+    mov  x1, x24
+    mov  x2, #1
+    mov  x8, #SYS_WRITE
+    svc  #0
+    b    op_next
+op_in:
+    cmp  x22, x23
+    b.hs op_in_empty
+    ldrb w1, [x22], #1
+    strb w1, [x24]
+    b    op_next
+op_in_empty:
+    strb wzr, [x24]
+    b    op_next
+op_next:
+    add  x21, x21, #1
+    b    run
+exit_ok:
+    mov  x0, #0
+    mov  x8, #SYS_EXIT
+    svc  #0
+exit_bad:
+    mov  x0, #1
+    mov  x8, #SYS_EXIT
+    svc  #0
+
+.bss
+.balign 16
+inbuf:
+    .space INMAX
+tape:
+    .space TAPESZ
+.balign 16
+jumptab:
+    .space JTMAX * 4

@@ -1,0 +1,212 @@
+```assembly
+// bf - Brainfuck interpreter, AArch64 Linux, freestanding, no libc.
+//
+// stdin:  <program> ['!' <program input>]  (read fully; short reads handled)
+// stdout: bytes written by the '.' command
+// exit:   0 on normal completion, 1 if the brackets are unbalanced.
+
+.equ SYS_READ,   63
+.equ SYS_WRITE,  64
+.equ SYS_EXIT,   93
+
+.equ BANG,       0x21            // '!' separates program from its input
+
+.equ IN_SIZE,    65536
+.equ TAPE_SIZE,  30000
+.equ OUT_SIZE,   65536
+.equ MATCH_SIZE, 262144          // 4 bytes per possible program byte
+.equ BSTACK_SIZE, 262144         // 4 bytes per possible program byte
+
+.globl _start
+
+.text
+_start:
+    adrp    x21, inbuf
+    add     x21, x21, :lo12:inbuf
+    adrp    x25, tape
+    add     x25, x25, :lo12:tape
+    adrp    x26, outbuf
+    add     x26, x26, :lo12:outbuf
+    adrp    x28, match_tab
+    add     x28, x28, :lo12:match_tab
+    adrp    x14, bstack
+    add     x14, x14, :lo12:bstack
+
+    // ---- read all of stdin into inbuf (x15 = fill ptr, x16 = end) ----
+    mov     x15, x21
+    add     x16, x21, #IN_SIZE
+1:  cmp     x15, x16
+    b.hs    2f
+    mov     x0, #0                  // fd 0
+    mov     x1, x15
+    sub     x2, x16, x15
+    mov     x8, #SYS_READ
+    svc     #0
+    cmp     x0, #0
+    b.le    2f                      // 0 (or error) = end of input
+    add     x15, x15, x0
+    b       1b
+2:
+    sub     x9, x15, x21            // x9 = N, total bytes read
+
+    // ---- find the FIRST '!' ----
+    mov     x22, x9                 // prog_len = N by default (no '!')
+    mov     x23, x21
+    add     x24, x21, x9            // end of data
+3:  cmp     x23, x24
+    b.hs    4f
+    ldrb    w2, [x23]
+    cmp     w2, #BANG
+    b.eq    5f
+    add     x23, x23, #1
+    b       3b
+5:  sub     x22, x23, x21           // prog_len = index of the '!'
+    add     x23, x23, #1            // input pointer = just after '!'
+    b       6f
+4:  mov     x23, x24                // no '!': program input is empty
+6:  // x24 = input end = inbuf + N (already correct)
+
+    // ---- bracket check and match-table build ----
+    mov     x0, #0                  // scan index
+    mov     x2, #0                  // depth
+    mov     x3, x14                 // bracket stack pointer
+7:  cmp     x0, x22
+    b.hs    9f
+    ldrb    w4, [x21, x0]
+    cmp     w4, #0x5b               // '['
+    b.ne    8f
+    str     w0, [x3], #4
+    add     x2, x2, #1
+    b       81f
+8:  cmp     w4, #0x5d               // ']'
+    b.ne    81f
+    cmp     x2, #0
+    b.eq    exit1                   // ']' with no matching '['
+    sub     x2, x2, #1
+    ldr     w5, [x3, #-4]!
+    str     w5, [x28, x0, lsl #2]   // match[']'] = '['
+    str     w0, [x28, x5, lsl #2]   // match['['] = ']'
+81: add     x0, x0, #1
+    b       7b
+9:  cmp     x2, #0
+    b.ne    exit1                   // unmatched '[' left open
+
+    // ---- run the program ----
+    mov     x19, #0                 // pc
+    mov     x20, #0                 // dp
+main_loop:
+    cmp     x19, x22
+    b.hs    done
+    ldrb    w4, [x21, x19]
+    cmp     w4, #0x2b               // +
+    b.eq    op_plus
+    cmp     w4, #0x2d               // -
+    b.eq    op_minus
+    cmp     w4, #0x3e               // >
+    b.eq    op_gt
+    cmp     w4, #0x3c               // <
+    b.eq    op_lt
+    cmp     w4, #0x2e               // .
+    b.eq    op_dot
+    cmp     w4, #0x2c               // ,
+    b.eq    op_comma
+    cmp     w4, #0x5b               // [
+    b.eq    op_open
+    cmp     w4, #0x5d               // ]
+    b.eq    op_close
+    add     x19, x19, #1            // any other byte: comment
+    b       main_loop
+
+op_gt:
+    add     x20, x20, #1
+    add     x19, x19, #1
+    b       main_loop
+
+op_lt:
+    sub     x20, x20, #1
+    add     x19, x19, #1
+    b       main_loop
+
+op_plus:
+    ldrb    w5, [x25, x20]
+    add     w5, w5, #1
+    strb    w5, [x25, x20]
+    add     x19, x19, #1
+    b       main_loop
+
+op_minus:
+    ldrb    w5, [x25, x20]
+    sub     w5, w5, #1
+    strb    w5, [x25, x20]
+    add     x19, x19, #1
+    b       main_loop
+
+op_dot:
+    ldrb    w5, [x25, x20]
+    add     x6, x26, x27
+    strb    w5, [x6]
+    add     x27, x27, #1
+    cmp     x27, #OUT_SIZE
+    b.lo    20f
+    mov     x0, #1                  // flush a full output buffer
+    mov     x1, x26
+    mov     x2, x27
+    mov     x8, #SYS_WRITE
+    svc     #0
+    mov     x27, #0
+20: add     x19, x19, #1
+    b       main_loop
+
+op_comma:
+    cmp     x23, x24                // input exhausted?
+    b.hs    22f
+    ldrb    w5, [x23], #1
+    strb    w5, [x25, x20]
+    b       23f
+22: strb    wzr, [x25, x20]         // store 0 once input is gone
+23: add     x19, x19, #1
+    b       main_loop
+
+op_open:
+    ldrb    w5, [x25, x20]
+    cbnz    w5, 26f                 // cell != 0: fall into the loop
+    ldr     w6, [x28, x19, lsl #2]  // cell == 0: pc = match + 1
+    add     x19, x6, #1
+    b       main_loop
+26: add     x19, x19, #1
+    b       main_loop
+
+op_close:
+    ldrb    w5, [x25, x20]
+    cbz     w5, 28f                 // cell == 0: leave the loop
+    ldr     w6, [x28, x19, lsl #2]  // cell != 0: pc = match + 1
+    add     x19, x6, #1
+    b       main_loop
+28: add     x19, x19, #1
+    b       main_loop
+
+done:
+    cmp     x27, #0                 // flush whatever output remains
+    b.eq    exit0
+    mov     x0, #1
+    mov     x1, x26
+    mov     x2, x27
+    mov     x8, #SYS_WRITE
+    svc     #0
+exit0:
+    mov     x0, #0
+    mov     x8, #SYS_EXIT
+    svc     #0
+exit1:
+    mov     x0, #1
+    mov     x8, #SYS_EXIT
+    svc     #0
+
+.bss
+.balign 64
+inbuf:     .space IN_SIZE               // program + input, as read from stdin
+tape:      .space TAPE_SIZE             // 30000 brainfuck cells
+outbuf:    .space OUT_SIZE              // output staging buffer
+match_tab: .space MATCH_SIZE            // bracket match table
+bstack:    .space BSTACK_SIZE           // bracket checking stack
+```

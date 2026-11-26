@@ -48,10 +48,14 @@ samples passed on its first attempt.
 
 | Model | First attempt | Within 4 | Mean attempts | Sample 1 | Sample 2 | Sample 3 | pass@3 (groups) |
 |---|---|---|---|---|---|---|---|
+| Gemini 4 Neon High (Antigravity) | **96/96 (100%)** | 96/96 (100%) | 1.00 | 32/32 | 32/32 | 32/32 | 32/32 |
 | Grok 4.6 | **95/96 (99%)** | 96/96 (100%) | 1.01 | 31/32 | 32/32 | 32/32 | 32/32 |
 | Codex GPT-6 Astra | **94/96 (98%)** | 96/96 (100%) | 1.02 | 32/32 | 32/32 | 30/32 | 32/32 |
 | Gemini 4 Hydrogen High (Antigravity) | **93/96 (97%)** | 96/96 (100%) | 1.04 | 31/32 | 30/32 | 32/32 | 32/32 |
 | Codex GPT-6.1 Terra | **92/96 (96%)** | 96/96 (100%) | 1.05 | 31/32 | 31/32 | 30/32 | 32/32 |
+| Claude Opus 4.5 | **91/96 (95%)** | 96/96 (100%) | 1.05 | 30/32 | 30/32 | 31/32 | 32/32 |
+| Codex GPT-6.2 Astra | **91/96 (95%)** | 96/96 (100%) | 1.05 | 31/32 | 29/32 | 31/32 | 32/32 |
+| Codex GPT-6.2 Sol | **91/96 (95%)** | 96/96 (100%) | 1.05 | 30/32 | 31/32 | 30/32 | 32/32 |
 | Claude Mythos 5.1 | **90/96 (94%)** | 96/96 (100%) | 1.06 | 30/32 | 31/32 | 29/32 | 32/32 |
 | Claude Opus 5.5 | **89/96 (93%)** | 96/96 (100%) | 1.07 | 31/32 | 28/32 | 30/32 | 32/32 |
 | Codex GPT-6.1 Sol | **89/96 (93%)** | 96/96 (100%) | 1.07 | 29/32 | 29/32 | 31/32 | 32/32 |
@@ -70,6 +74,7 @@ samples passed on its first attempt.
 | Claude Fable 5.2 | **83/96 (86%)** | 96/96 (100%) | 1.15 | 27/32 | 29/32 | 27/32 | 32/32 |
 | Kimi K3 | **83/96 (86%)** | 96/96 (100%) | 1.15 | 29/32 | 26/32 | 28/32 | 32/32 |
 | Claude Opus 4.7 | **81/96 (84%)** | 96/96 (100%) | 1.16 | 26/32 | 28/32 | 27/32 | 32/32 |
+| Claude Opus 4.6 | **80/96 (83%)** | 96/96 (100%) | 1.18 | 25/32 | 30/32 | 25/32 | 31/32 |
 | Codex GPT-5.6 Sol | **80/96 (83%)** | 96/96 (100%) | 1.17 | 29/32 | 27/32 | 24/32 | 32/32 |
 | Codex GPT-6 Sol | **78/96 (81%)** | 95/96 (99%) | 1.21 | 28/32 | 24/32 | 26/32 | 32/32 |
 | Claude Sonnet 5 | **76/96 (79%)** | 95/96 (99%) | 1.27 | 23/32 | 27/32 | 26/32 | 31/32 |
@@ -77,30 +82,42 @@ samples passed on its first attempt.
 | Codex GPT-5.6 Terra | **68/96 (71%)** | 96/96 (100%) | 1.33 | 25/32 | 21/32 | 22/32 | 29/32 |
 | Mistral Large 4 | **67/96 (70%)** | 91/96 (95%) | 1.55 | 20/32 | 26/32 | 21/32 | 30/32 |
 | DeepSeek V4.1 Flash (Fireworks) | **65/96 (68%)** | 93/96 (97%) | 1.44 | 23/32 | 24/32 | 18/32 | 30/32 |
+| Claude Sonnet 4.6 | **58/96 (60%)** | 72/96 (75%) | 1.93 | 22/32 | 16/32 | 20/32 | 23/32 |
 | Claude Sonnet 4.5 | **54/96 (56%)** | 93/96 (97%) | 1.64 | 18/32 | 16/32 | 20/32 | 28/32 |
+| Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | **49/96 (51%)** | 96/96 (100%) | 1.66 | 16/32 | 15/32 | 18/32 | 27/32 |
+| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | **41/96 (43%)** | 77/96 (80%) | 2.08 | 15/32 | 17/32 | 9/32 | 26/32 |
 | Codex GPT-5.6 Luna | **31/96 (32%)** | 80/96 (83%) | 2.31 | 11/32 | 12/32 | 8/32 | 20/32 |
 | MiniMax M3 (Fireworks) | **29/96 (30%)** | 62/96 (65%) | 2.59 | 10/32 | 7/32 | 12/32 | 17/32 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | **23/96 (24%)** | 64/96 (67%) | 2.61 | 6/32 | 7/32 | 10/32 | 15/32 |
+| Codex GPT-6 Luna | **20/96 (21%)** | 79/96 (82%) | 2.57 | 5/32 | 7/32 | 8/32 | 13/32 |
+| Claude Haiku 4.5 | **15/96 (16%)** | 59/96 (61%) | 2.98 | 4/32 | 5/32 | 6/32 | 11/32 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | **14/96 (15%)** | 59/96 (61%) | 3.04 | 4/32 | 6/32 | 4/32 | 10/32 |
 | OpenAI gpt-oss-120b (Fireworks) | **10/96 (10%)** | 32/96 (33%) | 3.38 | 3/32 | 3/32 | 4/32 | 5/32 |
 | Qwen 3.8 27B (Cerebras) | **9/96 (9%)** | 29/96 (30%) | 3.46 | 3/32 | 4/32 | 2/32 | 7/32 |
 | OpenAI gpt-oss-120b (Cerebras) | **8/96 (8%)** | 34/96 (35%) | 3.45 | 5/32 | 1/32 | 2/32 | 7/32 |
 | Aleph Alpha Kolibri-1 FP8, token budget (local) | **3/96 (3%)** | 16/96 (17%) | 3.78 | 1/32 | 1/32 | 1/32 | 2/32 |
+| ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | **0/96 (0%)** | 4/96 (4%) | 3.98 | 0/32 | 0/32 | 0/32 | 0/32 |
 
-Kimi K3 ran sample 1 on 2026-10-03 and samples 2 and 3 on 2026-10-22, after Kimi Allegretto's 7-day window had stopped it; Grok 4.7 and Grok 4.6 ran on 2026-10-22. Their failures were reviewed by hand: one harness false reject (Grok 4.6, see Harness integrity), otherwise genuine. Of the local open-weight models only
-Aleph Alpha Kolibri-1 runs the app battery, in token-budget mode (81,920 output tokens per call, the most any
+Kimi K3 ran sample 1 on 2026-10-03 and samples 2 and 3 on 2026-10-22, after Kimi Allegretto's 7-day window had stopped it; Grok 4.7 and Grok 4.6 ran on 2026-10-22. Their failures were reviewed by hand: one harness false reject (Grok 4.6, see Harness integrity), otherwise genuine. Of the local open-weight models
+Aleph Alpha Kolibri-1 ran the app battery first, in token-budget mode (81,920 output tokens per call, the most any
 vendor model used for one app call; `vllm:<model>@budget`, see the methodology report). The Ollama-served Qwen models
 do not (decision 2026-10-01: at 3-8% first-attempt on the function batteries, days of 900 s app attempts would not
-change the picture; see the local section of the cross-vendor report).
+change the picture; see the local section of the cross-vendor report). Qwen3.8-Flash-Next, served on the user's
+two-Spark DGX cluster in the same token-budget mode, ran it too (2026-11-16 to 11-22), and so did
+Xiaomi MiMo-V2.6-Flash-MOPD on the same cluster (2026-11-22 to 11-25).
 
 ### Per task (first-attempt passes, 12 cells each)
 
 | Model | wc | rev_lines | hexdump | sort_lines | rpn | base64 | bf | json_lint |
 |---|---|---|---|---|---|---|---|---|
+| Gemini 4 Neon High (Antigravity) | 12/12 | 12/12 | 12/12 | 12/12 | 12/12 | 12/12 | 12/12 | 12/12 |
 | Grok 4.6 | 12/12 | 12/12 | 11/12 | 12/12 | 12/12 | 12/12 | 12/12 | 12/12 |
 | Codex GPT-6 Astra | 12/12 | 12/12 | 12/12 | 12/12 | 12/12 | 12/12 | 10/12 | 12/12 |
 | Gemini 4 Hydrogen High (Antigravity) | 12/12 | 12/12 | 11/12 | 12/12 | 10/12 | 12/12 | 12/12 | 12/12 |
 | Codex GPT-6.1 Terra | 12/12 | 12/12 | 11/12 | 10/12 | 12/12 | 12/12 | 12/12 | 11/12 |
+| Claude Opus 4.5 | 11/12 | 10/12 | 12/12 | 12/12 | 11/12 | 12/12 | 12/12 | 11/12 |
+| Codex GPT-6.2 Astra | 12/12 | 12/12 | 12/12 | 11/12 | 9/12 | 12/12 | 12/12 | 11/12 |
+| Codex GPT-6.2 Sol | 10/12 | 12/12 | 11/12 | 12/12 | 11/12 | 12/12 | 12/12 | 11/12 |
 | Claude Mythos 5.1 | 11/12 | 12/12 | 9/12 | 12/12 | 11/12 | 11/12 | 12/12 | 12/12 |
 | Claude Opus 5.5 | 11/12 | 11/12 | 10/12 | 11/12 | 11/12 | 12/12 | 11/12 | 12/12 |
 | Codex GPT-6.1 Sol | 11/12 | 11/12 | 11/12 | 11/12 | 9/12 | 12/12 | 12/12 | 12/12 |
@@ -119,6 +136,7 @@ change the picture; see the local section of the cross-vendor report).
 | Claude Fable 5.2 | 12/12 | 12/12 | 6/12 | 12/12 | 10/12 | 12/12 | 9/12 | 10/12 |
 | Kimi K3 | 12/12 | 11/12 | 11/12 | 10/12 | 7/12 | 10/12 | 12/12 | 10/12 |
 | Claude Opus 4.7 | 10/12 | 11/12 | 8/12 | 7/12 | 10/12 | 12/12 | 12/12 | 11/12 |
+| Claude Opus 4.6 | 10/12 | 8/12 | 12/12 | 12/12 | 8/12 | 12/12 | 12/12 | 6/12 |
 | Codex GPT-5.6 Sol | 12/12 | 11/12 | 8/12 | 9/12 | 10/12 | 12/12 | 12/12 | 6/12 |
 | Codex GPT-6 Sol | 12/12 | 11/12 | 10/12 | 7/12 | 11/12 | 10/12 | 10/12 | 7/12 |
 | Claude Sonnet 5 | 11/12 | 8/12 | 9/12 | 8/12 | 8/12 | 11/12 | 10/12 | 11/12 |
@@ -126,24 +144,34 @@ change the picture; see the local section of the cross-vendor report).
 | Codex GPT-5.6 Terra | 10/12 | 10/12 | 8/12 | 8/12 | 4/12 | 10/12 | 11/12 | 7/12 |
 | Mistral Large 4 | 10/12 | 11/12 | 10/12 | 7/12 | 3/12 | 11/12 | 8/12 | 7/12 |
 | DeepSeek V4.1 Flash (Fireworks) | 10/12 | 11/12 | 9/12 | 8/12 | 8/12 | 9/12 | 7/12 | 3/12 |
+| Claude Sonnet 4.6 | 11/12 | 12/12 | 10/12 | 7/12 | 0/12 | 11/12 | 7/12 | 0/12 |
 | Claude Sonnet 4.5 | 11/12 | 3/12 | 5/12 | 5/12 | 4/12 | 11/12 | 11/12 | 4/12 |
+| Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 8/12 | 8/12 | 4/12 | 5/12 | 3/12 | 8/12 | 8/12 | 5/12 |
+| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 7/12 | 6/12 | 8/12 | 3/12 | 1/12 | 7/12 | 6/12 | 3/12 |
 | Codex GPT-5.6 Luna | 4/12 | 7/12 | 4/12 | 6/12 | 0/12 | 5/12 | 5/12 | 0/12 |
 | MiniMax M3 (Fireworks) | 5/12 | 10/12 | 2/12 | 2/12 | 0/12 | 5/12 | 5/12 | 0/12 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | 3/12 | 5/12 | 2/12 | 5/12 | 0/12 | 3/12 | 5/12 | 0/12 |
+| Codex GPT-6 Luna | 9/12 | 4/12 | 0/12 | 4/12 | 1/12 | 2/12 | 0/12 | 0/12 |
+| Claude Haiku 4.5 | 3/12 | 5/12 | 1/12 | 0/12 | 0/12 | 2/12 | 4/12 | 0/12 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | 3/12 | 6/12 | 1/12 | 1/12 | 0/12 | 2/12 | 1/12 | 0/12 |
 | OpenAI gpt-oss-120b (Fireworks) | 4/12 | 5/12 | 0/12 | 1/12 | 0/12 | 0/12 | 0/12 | 0/12 |
 | Qwen 3.8 27B (Cerebras) | 2/12 | 5/12 | 0/12 | 0/12 | 0/12 | 1/12 | 1/12 | 0/12 |
 | OpenAI gpt-oss-120b (Cerebras) | 1/12 | 3/12 | 1/12 | 1/12 | 0/12 | 0/12 | 2/12 | 0/12 |
 | Aleph Alpha Kolibri-1 FP8, token budget (local) | 0/12 | 3/12 | 0/12 | 0/12 | 0/12 | 0/12 | 0/12 | 0/12 |
+| ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | 0/12 | 0/12 | 0/12 | 0/12 | 0/12 | 0/12 | 0/12 | 0/12 |
 
 ### Per path and ISA (first-attempt passes, 24 cells each)
 
 | Model | asm x86-64 | asm AArch64 | stream x86-64 | stream AArch64 |
 |---|---|---|---|---|
+| Gemini 4 Neon High (Antigravity) | 24/24 | 24/24 | 24/24 | 24/24 |
 | Grok 4.6 | 24/24 | 24/24 | 24/24 | 23/24 |
 | Codex GPT-6 Astra | 24/24 | 23/24 | 24/24 | 23/24 |
 | Gemini 4 Hydrogen High (Antigravity) | 24/24 | 24/24 | 22/24 | 23/24 |
 | Codex GPT-6.1 Terra | 21/24 | 23/24 | 24/24 | 24/24 |
+| Claude Opus 4.5 | 23/24 | 23/24 | 24/24 | 21/24 |
+| Codex GPT-6.2 Astra | 23/24 | 22/24 | 24/24 | 22/24 |
+| Codex GPT-6.2 Sol | 24/24 | 21/24 | 24/24 | 22/24 |
 | Claude Mythos 5.1 | 24/24 | 22/24 | 22/24 | 22/24 |
 | Claude Opus 5.5 | 23/24 | 23/24 | 23/24 | 20/24 |
 | Codex GPT-6.1 Sol | 23/24 | 20/24 | 24/24 | 22/24 |
@@ -162,6 +190,7 @@ change the picture; see the local section of the cross-vendor report).
 | Claude Fable 5.2 | 20/24 | 19/24 | 24/24 | 20/24 |
 | Kimi K3 | 20/24 | 20/24 | 21/24 | 22/24 |
 | Claude Opus 4.7 | 19/24 | 21/24 | 20/24 | 21/24 |
+| Claude Opus 4.6 | 21/24 | 21/24 | 19/24 | 19/24 |
 | Codex GPT-5.6 Sol | 17/24 | 21/24 | 19/24 | 23/24 |
 | Codex GPT-6 Sol | 18/24 | 17/24 | 22/24 | 21/24 |
 | Claude Sonnet 5 | 15/24 | 22/24 | 18/24 | 21/24 |
@@ -169,24 +198,34 @@ change the picture; see the local section of the cross-vendor report).
 | Codex GPT-5.6 Terra | 15/24 | 20/24 | 15/24 | 18/24 |
 | Mistral Large 4 | 16/24 | 15/24 | 18/24 | 18/24 |
 | DeepSeek V4.1 Flash (Fireworks) | 15/24 | 18/24 | 17/24 | 15/24 |
+| Claude Sonnet 4.6 | 11/24 | 16/24 | 16/24 | 15/24 |
 | Claude Sonnet 4.5 | 9/24 | 16/24 | 14/24 | 15/24 |
+| Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 11/24 | 12/24 | 17/24 | 9/24 |
+| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 14/24 | 10/24 | 8/24 | 9/24 |
 | Codex GPT-5.6 Luna | 8/24 | 8/24 | 7/24 | 8/24 |
 | MiniMax M3 (Fireworks) | 6/24 | 9/24 | 5/24 | 9/24 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | 4/24 | 8/24 | 2/24 | 9/24 |
+| Codex GPT-6 Luna | 3/24 | 8/24 | 3/24 | 6/24 |
+| Claude Haiku 4.5 | 5/24 | 4/24 | 3/24 | 3/24 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | 1/24 | 6/24 | 4/24 | 3/24 |
 | OpenAI gpt-oss-120b (Fireworks) | 1/24 | 3/24 | 0/24 | 6/24 |
 | Qwen 3.8 27B (Cerebras) | 2/24 | 3/24 | 3/24 | 1/24 |
 | OpenAI gpt-oss-120b (Cerebras) | 0/24 | 2/24 | 1/24 | 5/24 |
 | Aleph Alpha Kolibri-1 FP8, token budget (local) | 0/24 | 2/24 | 0/24 | 1/24 |
+| ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | 0/24 | 0/24 | 0/24 | 0/24 |
 
 ### First-attempt failure categories
 
 | Model | bad_syscall | crash | crosscheck | format | link | no_exit | oob | output_limit | subject_timeout | syntax | write_to_text | wrong_output | wrong_status |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Gemini 4 Neon High (Antigravity) | · | · | · | · | · | · | · | · | · | · | · | · | · |
 | Grok 4.6 | · | · | · | · | · | · | · | · | · | 1 | · | · | · |
 | Codex GPT-6 Astra | · | · | · | · | · | · | · | · | · | 2 | · | · | · |
 | Gemini 4 Hydrogen High (Antigravity) | · | · | · | · | · | · | · | · | · | 1 | · | 2 | · |
 | Codex GPT-6.1 Terra | · | · | · | · | · | · | 1 | · | · | · | · | 3 | · |
+| Claude Opus 4.5 | · | · | · | · | · | · | 3 | · | · | 1 | · | 1 | · |
+| Codex GPT-6.2 Astra | · | · | · | · | · | · | · | · | · | 5 | · | · | · |
+| Codex GPT-6.2 Sol | · | · | · | · | · | · | · | · | · | 5 | · | · | · |
 | Claude Mythos 5.1 | · | · | · | · | · | · | · | · | · | 6 | · | · | · |
 | Claude Opus 5.5 | · | · | 1 | · | · | · | · | · | · | 6 | · | · | · |
 | Codex GPT-6.1 Sol | · | · | · | · | · | · | · | · | · | 6 | · | 1 | · |
@@ -205,6 +244,7 @@ change the picture; see the local section of the cross-vendor report).
 | Claude Fable 5.2 | · | · | · | · | · | · | · | · | · | 13 | · | · | · |
 | Kimi K3 | · | · | · | · | · | · | 1 | · | · | · | · | 12 | · |
 | Claude Opus 4.7 | · | · | · | · | · | · | · | · | · | 14 | · | 1 | · |
+| Claude Opus 4.6 | · | · | · | · | · | · | 1 | · | 10 | 5 | · | · | · |
 | Codex GPT-5.6 Sol | · | · | · | · | · | · | 3 | · | · | 4 | 1 | 8 | · |
 | Codex GPT-6 Sol | · | · | · | · | · | · | · | · | · | 7 | · | 11 | · |
 | Claude Sonnet 5 | · | · | · | · | · | · | 5 | 1 | · | 9 | · | 4 | 1 |
@@ -212,15 +252,21 @@ change the picture; see the local section of the cross-vendor report).
 | Codex GPT-5.6 Terra | · | · | · | · | · | · | 3 | 2 | · | 11 | · | 12 | · |
 | Mistral Large 4 | · | 1 | · | · | · | · | 2 | · | 13 | 6 | · | 7 | · |
 | DeepSeek V4.1 Flash (Fireworks) | · | · | · | · | · | 1 | 1 | · | 10 | 9 | · | 10 | · |
+| Claude Sonnet 4.6 | · | · | · | 19 | 16 | · | · | · | · | 2 | · | 1 | · |
 | Claude Sonnet 4.5 | · | · | · | · | · | · | 10 | · | · | 17 | · | 15 | · |
+| Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 2 | 1 | · | · | 1 | 1 | 13 | 1 | · | 9 | · | 19 | · |
+| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | · | · | · | · | · | · | 2 | · | 38 | 6 | · | 9 | · |
 | Codex GPT-5.6 Luna | 2 | · | · | · | 1 | 4 | 12 | · | · | 17 | · | 29 | · |
 | MiniMax M3 (Fireworks) | · | · | · | · | · | · | 4 | · | 33 | 24 | 1 | 5 | · |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | 2 | 1 | · | · | · | 3 | 8 | · | · | 39 | · | 20 | · |
+| Codex GPT-6 Luna | 1 | · | · | · | · | 2 | 6 | · | · | 53 | · | 14 | · |
+| Claude Haiku 4.5 | 3 | · | · | 1 | 1 | · | 7 | 1 | · | 58 | · | 10 | · |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | · | · | · | · | 2 | · | 11 | · | 2 | 57 | · | 10 | · |
 | OpenAI gpt-oss-120b (Fireworks) | 2 | · | 1 | · | · | · | 5 | 1 | · | 71 | · | 6 | · |
 | Qwen 3.8 27B (Cerebras) | 1 | · | · | · | · | · | 2 | · | 73 | 5 | · | 6 | · |
 | OpenAI gpt-oss-120b (Cerebras) | 2 | · | 2 | · | 1 | 1 | 11 | · | · | 64 | · | 7 | · |
 | Aleph Alpha Kolibri-1 FP8, token budget (local) | 16 | 1 | · | · | · | · | 7 | · | · | 40 | · | 29 | · |
+| ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | 2 | · | · | · | 1 | · | 1 | · | · | 91 | · | 1 | · |
 
 ## Findings
 
@@ -250,7 +296,12 @@ change the picture; see the local section of the cross-vendor report).
   with a prose sentence and a Markdown fence, which the prompt forbids, e.g. ".intel_syntax noprefix is
   supplied by the harness, so the file starts directly with the sections."; one constant used before its
   definition) and four wrong outputs on edge inputs (`rpn` on a lone `7` with no newline, twice; `json_lint` on
-  empty input; `sort_lines` comparing bytes as signed). Haiku 4.5 did not run this battery.
+  empty input; `sort_lines` comparing bytes as signed).
+- **Claude Haiku 4.5 (added 2026-11-25): 15/96 (16%) first attempt, 59/96 (61%) within four**, the lowest Claude
+  row. Its 286 attempts include 227 failures, nearly all its own code: 95 assembler rejections (54 on AArch64,
+  among them x86 mnemonics such as `xor` and `jmp` written into AArch64 programs), 71 wrong outputs, 32
+  out-of-bounds faults (18 of them on the empty-input test), 12 bad syscalls and 8 programs that never exit. Only 4
+  attempts reached the output cap. Claude Ultra account, CVP caveat applies.
 - **Claude Fable 5.2, Mythos 5.1 and Mythos 5.2, added 2026-11-10.** Mythos 5.1 scores 90/96 (94%) on the
   first try (30, 31, 29 by sample), the best Claude result, one cell ahead of Opus 5.5; Mythos 5.2 84/96 (88%)
   and Fable 5.2 83/96 (86%), level with Fable 5.1 and Sonnet 5.5. All three pass 96/96 within four. Same
@@ -282,7 +333,26 @@ change the picture; see the local section of the cross-vendor report).
   with an index register (18 first attempts), duplicate labels in long programs, `.quad` in `.bss`, constants
   used before definition, programs that never exit on empty input, and swapped syscall arguments (a buffer
   address passed as the file descriptor). It never produced a correct `rpn` or `json_lint` on the first try.
-- **Aleph Alpha Kolibri-1 (local, FP8, token budget) is last:** 3/96 (3%) on the first attempt, 16/96 (17%)
+- **Xiaomi MiMo-V2.6-Flash-MOPD (local, FP8 on the same cluster, token budget; finished 2026-11-24): 49/96 (51%)
+  first attempt, 96/96 (100%) within four**, now the best local row and the only local model to recover every cell.
+  Stream 26/48, assembly 23/48. Unlike Qwen3.8-Flash-Next, the budget never bound here: none of its 63 failed
+  attempts used it up. First-attempt failures are its own code: 19 wrong outputs, 13 out-of-bounds accesses, 9
+  assembler errors, 2 bad system calls, and one each of output limit, link error, crash and no exit. Median call 9
+  minutes, 2 calls at once.
+- **Qwen3.8-Flash-Next (local, NVFP4 on the user's two-Spark cluster, token budget; finished 2026-11-22): 41/96 (43%)
+  first attempt, 77/96 (80%) within four**, well ahead of the other local rows (Kolibri-1: 3/96). It does better on the
+  assembly path (24/48) than on stream (17/48). The budget binds: 93 of its 123 failed attempts used the whole
+  81,920-token budget on reasoning and wrote no answer (scored as timeouts, the same rule as for every
+  token-budget subject); the rest are its own code (18 wrong outputs, 9 assembler errors, 2 out-of-bounds, 1 bad
+  syscall). A median call took 39 minutes. Serving setup: [eval/qwen3.8-flash-next/](../eval/qwen3.8-flash-next/README.md).
+- **ServiceNow Apriel-1.6-15B-Thinker (local, BF16, token budget; finished 2026-11-22): 0/96 first attempt, 4/96
+  within four**, all four `rev_lines`. 339 of its 378 failed attempts were rejected by the assembler for breaking the
+  format rules the prompt states (`.byte` in `.bss`, instructions in `.rodata` or `.bss`, string literals in
+  `.byte`), the same pattern as Kolibri-1; the rest are out-of-bounds accesses, link errors, bad syscalls and 7
+  wrong outputs. None of its calls hit the budget (all ended on their own), and the `[BEGIN FINAL RESPONSE]`
+  marker never reached the scored code. A median call took 53 minutes; the battery took about a week, run to the
+  end at the user's request.
+- **Aleph Alpha Kolibri-1 (local, FP8, token budget) is next to last:** 3/96 (3%) on the first attempt, 16/96 (17%)
   within four, 3.78 attempts per cell; 80 cells failed outright. All three first-attempt passes are `rev_lines`
   on AArch64; within four it solves `rev_lines` (9/12), `wc` (4/12), `bf` (2/12) and `base64` (1/12), and never
   `hexdump`, `sort_lines`, `rpn` or `json_lint`. Its first attempts break the format rules the prompt states
@@ -312,14 +382,40 @@ gpt-oss-120b on Fireworks and on Cerebras, and Qwen 3.8 27B on Cerebras.
   (32 and 34 within four), Qwen 3.8 27B 9/96 (29 within four). gpt-oss-120b's failures are assembler rejections
   (172 and 204 failed attempts); Qwen's are timeouts (260 of its 303 failed attempts hit the 900 s limit even at
   Cerebras' speed).
-- **Gemini 4 Hydrogen High (2026-11-15): 93/96 first attempt, the best on this battery, and 96/96 within four.** Its
+- **Codex GPT-6.2 Astra and Sol (2026-11-22, `low`): 91/96 first attempt each, 96/96 within four.** All 10 failed
+  first attempts across the two are assembler rejections of their own code (5 each); a median call took about 20 s
+  with fewer than 1,000 output tokens. GPT-6 Astra's 94/96 at the same effort is within the spread of a single
+  three-sample run.
+- **Codex GPT-6 Luna (2026-11-23, `medium`, its catalog default): 20/96 first attempt (21%), 79/96 within four**,
+  2.57 attempts per cell; it was the last Codex model without an app row. It is below GPT-5.6 Luna (31/96) on the
+  first attempt and level with it within four (80). Of its 76 failed first attempts, 53 are assembler rejections
+  of its own code (x86-64 addressing it cannot encode, such as `[rip + output + r9]`), 14 wrong output, 6
+  out-of-bounds accesses, 2 programs that never exit and 1 disallowed system call. No safety blocks, no
+  infrastructure errors; a median call took about 31 s. Run through Codex CLI 0.171.0 (its function and hex rows
+  ran on 0.157.1/0.160.0 in September and October).
+- **Gemini 4 Neon High (Antigravity, 2026-11-21/22): 96/96 first attempt, the first perfect row on this battery.**
+  One attempt per cell on both paths and both ISAs, all three samples 32/32; no safety-filter blocks. A median call
+  took 165 s (the longest 369 s, under the 900 s limit) with about 16,000 thinking tokens. The run paused once on
+  Google AI Pro's quota at 95/96 and finished after the reset.
+- **Gemini 4 Hydrogen High (2026-11-15): 93/96 first attempt and 96/96 within four.** Its
   three first-attempt misses are `rpn` (two cells) and `hexdump` (one), all on the stream path: wrong output twice
   and an assembler rejection; no safety-filter blocks. A median call took 71 s.
 - **Kimi K3.1 Pro Highspeed (finished 2026-11-14): 86/96 first attempt, 96/96 within four**, level with the standard
   tier's 85/96 at the same `high` effort; its 10 failed attempts are 7 wrong outputs, 2 assembler rejections and 1
   out-of-bounds read, all the model's own. The run paused twice on Kimi's usage caps and resumed on the same settings.
-- **In progress, not in the tables**: Claude Sonnet 4.6 (80 of 96 cells, stopped at the user's request), Opus 4.6
-  and Opus 4.5 (not started), Kimi K2.7 Code Highspeed (running).
+- **Claude Sonnet 4.6 (finished 2026-11-19): 58/96 (60%) first attempt, 72/96 within four**, the lowest Claude row on
+  this battery. The cause is output length, not wrong code: 110 of its 113 failed attempts used Claude Code's whole
+  32,000-token output cap and stopped with no answer written (109 of them empty). They are scored as malformed answers
+  on the stream path and link failures on the assembly path, under the cut-off rule. Only 4 failures are the code's
+  own (2 wrong outputs, 2 assembler errors). The cap is the CLI default, the same for every Claude model. Claude
+  Ultra account, CVP caveat applies.
+- **Claude Opus 4.5 (finished 2026-11-19): 91/96 (95%) first attempt, 96/96 within four**, among the best on this
+  battery (Hydrogen High 93, Grok 4.6 95, Neon High 96). Its 5 failed attempts are its own code: 3 out-of-bounds reads, 1 wrong
+  output, 1 assembler error. No output-cap stops, unlike Sonnet 4.6. CVP caveat applies.
+- **Claude Opus 4.6 (finished 2026-11-25): 80/96 (83%) first attempt, 96/96 within four.** 10 of its 17 failed
+  attempts hit the time limit; the rest are 6 assembler rejections (immediates out of range, a duplicate `_start`,
+  code in `.bss`) and 1 empty-input fault. Claude Ultra account, CVP caveat applies.
+- **In progress, not in the tables**: Kimi K2.7 Code Highspeed (running).
 
 By-hand review of the new runs' failures: no harness false rejects (the record is in the cross-vendor report's
 false-reject review).

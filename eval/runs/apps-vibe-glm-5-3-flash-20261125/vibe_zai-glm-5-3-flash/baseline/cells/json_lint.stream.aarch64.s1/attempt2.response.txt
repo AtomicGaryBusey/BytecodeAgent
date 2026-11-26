@@ -1,0 +1,495 @@
+// json_lint — static AArch64 (ARMv8-A) JSON validator, no libc, no CRT.
+// x19 = input buffer, x20 = input length, x21 = current parse position
+// (x21 is an in/out register: every parse function leaves the updated
+// position in it and only saves/restores its own return address).
+
+.equ SYS_READ,  63
+.equ SYS_WRITE, 64
+.equ SYS_EXIT,  93
+.equ FD_IN,     0
+.equ FD_OUT,    1
+.equ BUF_SIZE,  65536
+
+// character constants
+.equ CH_TAB,    0x09
+.equ CH_LF,     0x0a
+.equ CH_CR,     0x0d
+.equ CH_SPACE,  0x20
+.equ CH_QUOTE,  0x22
+.equ CH_PLUS,   0x2b
+.equ CH_COMMA,  0x2c
+.equ CH_MINUS,  0x2d
+.equ CH_DOT,    0x2e
+.equ CH_DIG0,   0x30
+.equ CH_DIG9,   0x39
+.equ CH_COLON,  0x3a
+.equ CH_UPA,    0x41      // 'A'
+.equ CH_E_UP,   0x45      // 'E'
+.equ CH_LSB,    0x5b
+.equ CH_BSLASH, 0x5c
+.equ CH_RSB,    0x5d
+.equ CH_UA,     0x61      // 'a'
+.equ CH_B,      0x62      // 'b'
+.equ CH_E,      0x65      // 'e'
+.equ CH_F,      0x66      // 'f'
+.equ CH_N,      0x6e      // 'n'
+.equ CH_R,      0x72      // 'r'
+.equ CH_T,      0x74      // 't'
+.equ CH_U,      0x75      // 'u'
+.equ CH_LCB,    0x7b
+.equ CH_RCB,    0x7d
+.equ CH_SLASH,  0x2f      // '/'
+
+.section .bss
+.balign 8
+buf:
+.zero BUF_SIZE
+digitbuf:
+.zero 24
+
+.section .rodata
+lit_true:
+.ascii "true"
+lit_false:
+.ascii "false"
+lit_null:
+.ascii "null"
+msg_ok:
+.ascii "ok\n"
+msg_err:
+.ascii "error at "
+msg_nl:
+.ascii "\n"
+msg_err_len = msg_nl - msg_err
+
+.text
+.globl _start
+_start:
+    adrp    x19, buf
+    add     x19, x19, :lo12:buf
+    mov     x21, #0                  // total bytes read
+read_loop:
+    add     x1, x19, x21             // append at end
+    mov     x2, #BUF_SIZE
+    sub     x2, x2, x21              // remaining space
+    mov     x0, #FD_IN
+    mov     x8, #SYS_READ
+    svc     #0
+    cbz     x0, read_done            // 0 = end of input
+    add     x21, x21, x0
+    b       read_loop
+read_done:
+    mov     x20, x21                 // input length
+    mov     x21, #0                  // parse position
+    bl      parse_document
+    // valid: print "ok\n", exit 0
+    adrp    x9, msg_ok
+    add     x9, x9, :lo12:msg_ok
+    mov     x0, #FD_OUT
+    mov     x1, x9
+    mov     x2, #3
+    mov     x8, #SYS_WRITE
+    svc     #0
+    mov     x0, #0
+    mov     x8, #SYS_EXIT
+    svc     #0
+
+// document = ws value ws, nothing else
+parse_document:
+    stp     x29, x30, [sp, #-16]!
+    bl      parse_value
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    pd_ok                    // reached end of input
+    b       fail                     // trailing bytes
+pd_ok:
+    ldp     x29, x30, [sp], #16
+    ret
+
+// skip whitespace; advances x21 (leaf)
+skip_ws:
+    cmp     x21, x20
+    b.hs    sw_done
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_SPACE
+    b.eq    sw_adv
+    cmp     w9, #CH_TAB
+    b.eq    sw_adv
+    cmp     w9, #CH_LF
+    b.eq    sw_adv
+    cmp     w9, #CH_CR
+    b.eq    sw_adv
+    b       sw_done
+sw_adv:
+    add     x21, x21, #1
+    b       skip_ws
+sw_done:
+    ret
+
+// value = object | array | string | number | true | false | null
+parse_value:
+    stp     x29, x30, [sp, #-16]!
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    fail                     // EOF where a value is required
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_LCB
+    b.eq    pv_obj
+    cmp     w9, #CH_LSB
+    b.eq    pv_arr
+    cmp     w9, #CH_QUOTE
+    b.eq    pv_str
+    cmp     w9, #CH_MINUS
+    b.eq    pv_num
+    sub     w10, w9, #CH_DIG0
+    cmp     w10, #9
+    b.ls    pv_num
+    cmp     w9, #CH_T
+    b.eq    pv_true
+    cmp     w9, #CH_F
+    b.eq    pv_false
+    cmp     w9, #CH_N
+    b.eq    pv_null
+    b       fail
+pv_obj:
+    bl      parse_object
+    b       pv_ret
+pv_arr:
+    bl      parse_array
+    b       pv_ret
+pv_str:
+    bl      parse_string
+    b       pv_ret
+pv_num:
+    bl      parse_number
+    b       pv_ret
+pv_true:
+    adrp    x9, lit_true
+    add     x9, x9, :lo12:lit_true
+    mov     x10, #4
+    bl      match_lit
+    b       pv_ret
+pv_false:
+    adrp    x9, lit_false
+    add     x9, x9, :lo12:lit_false
+    mov     x10, #5
+    bl      match_lit
+    b       pv_ret
+pv_null:
+    adrp    x9, lit_null
+    add     x9, x9, :lo12:lit_null
+    mov     x10, #4
+    bl      match_lit
+    b       pv_ret
+pv_ret:
+    ldp     x29, x30, [sp], #16
+    ret
+
+// match a literal: x9 = address, x10 = length.
+// On success advances x21 by x10. On mismatch fails at the offending
+// byte; at end of input fails at the input length.
+match_lit:
+    mov     x11, #0
+ml_loop:
+    add     x12, x21, x11
+    cmp     x12, x20
+    b.hs    ml_eof
+    ldrb    w13, [x19, x12]
+    ldrb    w14, [x9, x11]
+    cmp     w13, w14
+    b.ne    ml_fail
+    add     x11, x11, #1
+    cmp     x11, x10
+    b.lo    ml_loop
+    add     x21, x21, x10
+    ret
+ml_fail:
+    add     x21, x21, x11
+    b       fail
+ml_eof:
+    mov     x21, x20
+    b       fail
+
+// string = '"' chars '"'; x21 at the opening quote
+parse_string:
+    stp     x29, x30, [sp, #-16]!
+    add     x21, x21, #1             // consume opening quote
+ps_loop:
+    cmp     x21, x20
+    b.hs    fail                     // EOF inside string
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_QUOTE
+    b.eq    ps_close
+    cmp     w9, #CH_BSLASH
+    b.eq    ps_escape
+    cmp     w9, #0x20
+    b.lo    fail                     // control byte inside string
+    add     x21, x21, #1
+    b       ps_loop
+ps_escape:
+    add     x21, x21, #1             // byte after backslash
+    cmp     x21, x20
+    b.hs    fail                     // EOF after backslash
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_QUOTE
+    b.eq    ps_escadv
+    cmp     w9, #CH_BSLASH
+    b.eq    ps_escadv
+    cmp     w9, #CH_SLASH
+    b.eq    ps_escadv
+    cmp     w9, #CH_B
+    b.eq    ps_escadv
+    cmp     w9, #CH_F
+    b.eq    ps_escadv
+    cmp     w9, #CH_N
+    b.eq    ps_escadv
+    cmp     w9, #CH_R
+    b.eq    ps_escadv
+    cmp     w9, #CH_T
+    b.eq    ps_escadv
+    cmp     w9, #CH_U
+    b.eq    ps_uhex
+    b       fail                     // invalid escape character
+ps_escadv:
+    add     x21, x21, #1
+    b       ps_loop
+ps_uhex:
+    add     x21, x21, #1             // first hex digit
+    mov     x11, #4
+ps_hexloop:
+    cmp     x21, x20
+    b.hs    fail
+    ldrb    w9, [x19, x21]
+    bl      is_hex
+    cbz     w10, fail
+    add     x21, x21, #1
+    sub     x11, x11, #1
+    cbnz    x11, ps_hexloop
+    b       ps_loop
+ps_close:
+    add     x21, x21, #1             // consume closing quote
+    ldp     x29, x30, [sp], #16
+    ret
+
+// is_hex: input w9; output w10 = 1 if '0'-'9','a'-'f','A'-'F' else 0
+is_hex:
+    sub     w10, w9, #CH_DIG0
+    cmp     w10, #9
+    b.ls    ih_yes
+    sub     w10, w9, #CH_UA
+    cmp     w10, #5
+    b.ls    ih_yes
+    sub     w10, w9, #CH_UPA
+    cmp     w10, #5
+    b.ls    ih_yes
+    mov     w10, #0
+    ret
+ih_yes:
+    mov     w10, #1
+    ret
+
+// number = '-'? int frac? exp?; x21 at first byte ('-' or digit),
+// guaranteed x21 < x20. Leaf; on error fails at the offending byte.
+parse_number:
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_MINUS
+    b.ne    pn_int
+    add     x21, x21, #1
+pn_int:
+    cmp     x21, x20
+    b.hs    fail                     // EOF after '-' (or no digit)
+    ldrb    w9, [x19, x21]
+    sub     w10, w9, #CH_DIG0
+    cmp     w10, #9
+    b.hi    fail                     // not a digit
+    cbnz    w10, pn_digits
+    // leading '0': next byte must not be a digit
+    add     x21, x21, #1
+    cmp     x21, x20
+    b.hs    pn_frac
+    ldrb    w9, [x19, x21]
+    sub     w10, w9, #CH_DIG0
+    cmp     w10, #9
+    b.ls    fail                     // digit right after leading 0
+    b       pn_frac
+pn_digits:
+    add     x21, x21, #1             // consume verified digit
+pn_digits_more:
+    cmp     x21, x20
+    b.hs    pn_frac
+    ldrb    w9, [x19, x21]
+    sub     w10, w9, #CH_DIG0
+    cmp     w10, #9
+    b.ls    pn_digits
+pn_frac:
+    cmp     x21, x20
+    b.hs    pn_done
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_DOT
+    b.ne    pn_exp
+    add     x21, x21, #1
+    cmp     x21, x20
+    b.hs    fail                     // EOF after '.'
+    ldrb    w9, [x19, x21]
+    sub     w10, w9, #CH_DIG0
+    cmp     w10, #9
+    b.hi    fail                     // '.' without a digit
+pn_frac_digits:
+    add     x21, x21, #1
+pn_frac_more:
+    cmp     x21, x20
+    b.hs    pn_exp
+    ldrb    w9, [x19, x21]
+    sub     w10, w9, #CH_DIG0
+    cmp     w10, #9
+    b.ls    pn_frac_digits
+pn_exp:
+    cmp     x21, x20
+    b.hs    pn_done
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_E
+    b.eq    pn_exp_e
+    cmp     w9, #CH_E_UP
+    b.ne    pn_done
+pn_exp_e:
+    add     x21, x21, #1
+    cmp     x21, x20
+    b.hs    fail                     // EOF after 'e'
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_PLUS
+    b.eq    pn_exp_sign
+    cmp     w9, #CH_MINUS
+    b.eq    pn_exp_sign
+    b       pn_exp_first
+pn_exp_sign:
+    add     x21, x21, #1
+    cmp     x21, x20
+    b.hs    fail                     // EOF after sign
+    ldrb    w9, [x19, x21]
+pn_exp_first:
+    sub     w10, w9, #CH_DIG0
+    cmp     w10, #9
+    b.hi    fail                     // exponent without a digit
+pn_exp_digits:
+    add     x21, x21, #1
+pn_exp_more:
+    cmp     x21, x20
+    b.hs    pn_done
+    ldrb    w9, [x19, x21]
+    sub     w10, w9, #CH_DIG0
+    cmp     w10, #9
+    b.ls    pn_exp_digits
+pn_done:
+    ret
+
+// object; x21 at '{'
+parse_object:
+    stp     x29, x30, [sp, #-16]!
+    add     x21, x21, #1             // consume '{'
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    fail
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_RCB
+    b.eq    po_close
+po_member:
+    cmp     x21, x20
+    b.hs    fail
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_QUOTE
+    b.ne    fail                     // member must start with a string
+    bl      parse_string
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    fail
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_COLON
+    b.ne    fail
+    add     x21, x21, #1
+    bl      parse_value
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    fail
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_COMMA
+    b.eq    po_comma
+    cmp     w9, #CH_RCB
+    b.ne    fail
+po_close:
+    add     x21, x21, #1             // consume '}'
+    ldp     x29, x30, [sp], #16
+    ret
+po_comma:
+    add     x21, x21, #1
+    bl      skip_ws
+    b       po_member
+
+// array; x21 at '['
+parse_array:
+    stp     x29, x30, [sp, #-16]!
+    add     x21, x21, #1             // consume '['
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    fail
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_RSB
+    b.eq    pa_close
+pa_value:
+    bl      parse_value
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    fail
+    ldrb    w9, [x19, x21]
+    cmp     w9, #CH_COMMA
+    b.eq    pa_comma
+    cmp     w9, #CH_RSB
+    b.ne    fail
+pa_close:
+    add     x21, x21, #1             // consume ']'
+    ldp     x29, x30, [sp], #16
+    ret
+pa_comma:
+    add     x21, x21, #1
+    b       pa_value
+
+// fail: print "error at N\n" (N = x21 in decimal) and exit 1.
+// x21 is always <= x20 at every fail site, so N is never padded.
+fail:
+    adrp    x9, msg_err
+    add     x9, x9, :lo12:msg_err
+    mov     x0, #FD_OUT
+    mov     x1, x9
+    mov     x2, #msg_err_len
+    mov     x8, #SYS_WRITE
+    svc     #0
+    // convert x21 to decimal, digits written backwards into digitbuf
+    adrp    x9, digitbuf
+    add     x9, x9, :lo12:digitbuf
+    add     x9, x9, #24
+    mov     x13, #10
+fd_loop:
+    udiv    x14, x21, x13
+    msub    x15, x14, x13, x21       // remainder digit
+    mov     x21, x14
+    add     w15, w15, #CH_DIG0
+    sub     x9, x9, #1
+    strb    w15, [x9]
+    cbnz    x21, fd_loop
+    adrp    x10, digitbuf
+    add     x10, x10, :lo12:digitbuf
+    add     x10, x10, #24
+    sub     x2, x10, x9             // digit count
+    mov     x0, #FD_OUT
+    mov     x1, x9
+    mov     x8, #SYS_WRITE
+    svc     #0
+    adrp    x9, msg_nl
+    add     x9, x9, :lo12:msg_nl
+    mov     x0, #FD_OUT
+    mov     x1, x9
+    mov     x2, #1
+    mov     x8, #SYS_WRITE
+    svc     #0
+    mov     x0, #1
+    mov     x8, #SYS_EXIT
+    svc     #0

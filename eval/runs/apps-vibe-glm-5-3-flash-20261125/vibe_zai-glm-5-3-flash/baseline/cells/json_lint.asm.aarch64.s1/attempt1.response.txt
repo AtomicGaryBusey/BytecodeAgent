@@ -1,0 +1,498 @@
+```asm
+// json_lint -- AArch64 freestanding JSON linter (GNU as, no libc, no CRT).
+//
+// Contract (documented in the task): if the standard input is exactly one
+// valid JSON document (RFC 8259 grammar, byte level) then "ok\n" is written
+// to stdout and the status is 0, otherwise "error at N\n" and status 1,
+// where N is the 0-based offset of the first byte at which the input stops
+// being the beginning of a valid document.  If every byte is such a valid
+// beginning but the document is incomplete, N is the length of the input
+// (this includes empty and whitespace-only input).
+//
+// Registers used as working state: x19 = input base, x20 = length,
+// x21 = current position, w22 = current character, w23 = scratch byte,
+// x24-x27 = temporaries.  Only syscalls 63 (read), 64 (write) and
+// 94 (exit_group) are used, always on file descriptors 0 and 1.
+
+    .text
+    .globl  _start
+
+// --------------------------------------------------------------- entry
+_start:
+    adrp    x19, input
+    add     x19, x19, :lo12:input   // x19 = &input[0]
+    mov     x20, 0                  // len = 0
+    mov     x21, 0                  // p   = 0
+
+read_loop:
+    // bytes wanted this time: free space in the buffer, capped at 4096
+    mov     x1, 66000
+    sub     x1, x1, x20             // 66000 - len = bytes still free
+    cmp     x1, 0
+    b.le    read_done
+    cmp     x1, 4096
+    b.ls    1f
+    mov     x1, 4096
+1:
+    mov     x2, x1                  // count = chunk
+    add     x1, x19, x20            // buf = &input[len]
+    mov     x0, 0                   // fd = 0 (standard input)
+    mov     w8, 63                  // __NR_read
+    svc     0
+    cmp     x0, 0
+    b.le    read_done               // read returned 0 -> end of input
+    add     x20, x20, x0            // len += n
+    b       read_loop               // keep calling read until it returns 0
+
+read_done:
+    mov     x21, x20                // p = len
+
+    // ------------------------------------------- document = ws value ws
+    bl      skip_ws                 // leading whitespace
+    cmp     x21, x20
+    b.hs    input_incomplete        // only whitespace -> incomplete document
+    bl      parse_value             // parse one complete value
+    bl      skip_ws                 // trailing whitespace
+    cmp     x21, x20
+    b.lo    err_trailing_bytes      // "document = ws value ws, and nothing else"
+    b       ok_exit
+
+// ============================================================== whitespace
+// skip_ws: while byte at p is one of 0x20, 0x09, 0x0A, 0x0D: p += 1
+skip_ws:
+    cmp     x21, x20
+    b.hs    3f
+    ldrb    w22, [x19, x21]
+1:  cmp     w22, 0x20               // space
+    b.eq    2f
+    cmp     w22, 0x09               // tab
+    b.eq    2f
+    cmp     w22, 0x0a               // newline
+    b.eq    2f
+    cmp     w22, 0x0d               // carriage return
+    b.eq    2f
+    b       3f
+2:  add     x21, x21, 1             // p += 1
+    cmp     x21, x20
+    b.hs    3f
+    ldrb    w22, [x19, x21]
+    b       1b
+3:  ret
+
+// ================================================================= values
+// parse_value: one value at p (ws already skipped by the caller).
+// On return p points one past the value; on error it jumps to err_here
+// with the offset of the offending byte in x21.
+parse_value:
+    stp     x30, xzr, [sp, #-16]!
+    cmp     x21, x20
+    b.hs    err_end_of_input        // value required but input ended
+    ldrb    w22, [x19, x21]         // c = input[p]
+
+    cmp     w22, '{'
+    b.eq    parse_object            // object: parse_value consumes '{'
+    cmp     w22, '['
+    b.eq    parse_array             // array:  parse_value consumes '['
+    cmp     w22, '"'
+    b.eq    parse_string_out        // string: parse it wholesale below
+    cmp     w22, '-'
+    b.eq    parse_number
+    cmp     w22, '0'
+    b.eq    parse_number
+    sub     w23, w22, '0'
+    cmp     w23, 9
+    b.ls    parse_number            // c is a digit 1..9
+    // 't', 'f', 'n' are matched in place, one byte at a time.
+    cmp     w22, 't'
+    b.eq    parse_true
+    cmp     w22, 'f'
+    b.eq    parse_false
+    cmp     w22, 'n'
+    b.eq    parse_null
+    b       err_here                // no value can start with this byte
+
+// "true" / "false" / "null": the first byte was consumed above.
+parse_true:
+    add     x21, x21, 1             // step over 't'
+    bl      match_byte              // 'r'
+    movz    w23, 'u'
+    bl      match_byte
+    movz    w23, 'e'
+    bl      match_byte
+    b       value_done
+
+parse_false:
+    add     x21, x21, 1             // step over 'f'
+    movz    w23, 'a'
+    bl      match_byte
+    movz    w23, 'l'
+    bl      match_byte
+    movz    w23, 's'
+    bl      match_byte
+    movz    w23, 'e'
+    bl      match_byte
+    b       value_done
+
+parse_null:
+    add     x21, x21, 1             // step over 'n'
+    movz    w23, 'u'
+    bl      match_byte
+    movz    w23, 'l'
+    bl      match_byte
+    movz    w23, 'l'
+    bl      match_byte
+    b       value_done
+
+// match_byte: input[p] must equal the byte in w23, else error at p.
+// If p has reached len before the byte can be examined, the document is
+// incomplete and the error offset is the input length.
+match_byte:
+    cmp     x21, x20
+    b.hs    err_end_of_input        // input ended inside the literal
+    ldrb    w22, [x19, x21]
+    cmp     w22, w23
+    b.ne    err_here                // wrong byte: it is the offending one
+    add     x21, x21, 1             // byte accepted, step over it
+    ret
+
+// ---------------------------------------------------------------- strings
+// parse_string is entered with '"' already consumed by parse_value; it
+// consumes string chars until the closing '"'.
+parse_string_out:
+    add     x21, x21, 1             // step over '"'
+1:  cmp     x21, x20
+    b.hs    err_end_of_input        // unterminated string
+    ldrb    w22, [x19, x21]
+    cmp     w22, 0x20
+    b.lo    err_here                // 0x00-0x1F inside a string
+    cmp     w22, '"'
+    b.eq    5f                      // closing quote
+    cmp     w22, '\\'
+    b.eq    2f
+    add     x21, x21, 1             // plain byte (0x20-0xFF allowed as is)
+    b       1b
+
+2:  add     x21, x21, 1             // step over '\'
+    cmp     x21, x20
+    b.hs    err_end_of_input
+    ldrb    w22, [x19, x21]
+    cmp     w22, '"'
+    b.eq    8f
+    cmp     w22, '\\'
+    b.eq    8f
+    cmp     w22, '/'
+    b.eq    8f
+    cmp     w22, 'b'
+    b.eq    8f
+    cmp     w22, 'f'
+    b.eq    8f
+    cmp     w22, 'n'
+    b.eq    8f
+    cmp     w22, 'r'
+    b.eq    8f
+    cmp     w22, 't'
+    b.eq    8f
+    cmp     w22, 'u'
+    b.eq    3f
+    b       err_here
+
+3:  add     x21, x21, 1             // step over 'u', need exactly 4 hex digits
+    mov     x3, 4
+4:  cmp     x21, x20
+    b.hs    err_end_of_input
+    ldrb    w22, [x19, x21]
+    bl      is_hex
+    cmp     w23, 0
+    b.eq    err_here
+    add     x21, x21, 1
+    sub     x3, x3, 1
+    cbnz    x3, 4b
+    b       1b
+
+5:  add     x21, x21, 1             // step over the closing '"'
+value_done:
+    ldp     x30, xzr, [sp], #16
+    ret
+
+// ---------------------------------------------------------------- numbers
+// parse_number is entered with c (- or digit) still at p; it consumes
+// int, optional frac, optional exp, per the grammar.
+parse_number:
+    cmp     w22, '-'
+    b.ne    1f
+    add     x21, x21, 1             // step over '-'
+    cmp     x21, x20
+    b.hs    err_end_of_input        // '-' alone: missing int
+    ldrb    w22, [x19, x21]
+1:  // int = '0' | [1-9] [0-9]*
+    cmp     w22, '0'
+    b.eq    2f
+    sub     w23, w22, '0'
+    cmp     w23, 9
+    b.hi    err_here                // not a digit
+    add     x21, x21, 1
+2:  // consume any remaining digits of int
+    cmp     x21, x20
+    b.hs    4f
+    ldrb    w22, [x19, x21]
+    bl      is_digit
+    cmp     w23, 0
+    b.eq    4f
+    add     x21, x21, 1
+    b       2b
+
+4:  // frac = ('.' written as 46) followed by one or more digits
+    cmp     x21, x20
+    b.hs    6f
+    ldrb    w22, [x19, x21]
+    cmp     w22, '.'
+    b.ne    6f
+    add     x21, x21, 1             // step over '.'
+    cmp     x21, x20
+    b.hs    5f                      // '.' with no digit: error at len
+    ldrb    w22, [x19, x21]
+    bl      is_digit
+    cmp     w23, 0
+    b.eq    err_here_at_p           // first byte after '.' must be a digit
+    add     x21, x21, 1
+5:  // more digits
+    cmp     x21, x20
+    b.hs    6f
+    ldrb    w22, [x19, x21]
+    bl      is_digit
+    cmp     w23, 0
+    b.eq    6f
+    add     x21, x21, 1
+    b       5b
+
+6:  // exp = e or E, optional sign, one or more digits
+    cmp     x21, x20
+    b.hs    ldp_x30_ret             // EOF after int/frac: number complete
+    ldrb    w22, [x19, x21]
+    cmp     w22, 'e'
+    b.eq    7f
+    cmp     w22, 'E'
+    b.eq    7f
+    b       ldp_x30_ret
+7:  add     x21, x21, 1             // step over e/E
+    cmp     x21, x20
+    b.hs    err_end_of_input
+    ldrb    w22, [x19, x21]
+    cmp     w22, '+'
+    b.eq    8f
+    cmp     w22, '-'
+    b.eq    8f
+    bl      is_digit
+    cmp     w23, 0
+    b.eq    err_here
+    b       9f
+8:  add     x21, x21, 1             // step over the sign
+    cmp     x21, x20
+    b.hs    err_end_of_input
+    ldrb    w22, [x19, x21]
+9:  bl      is_digit
+    cmp     w23, 0
+    b.eq    err_here
+9b: cmp     x21, x20
+    b.hs    ldp_x30_ret
+    ldrb    w22, [x19, x21]
+    bl      is_digit
+    cmp     w23, 0
+    b.eq    ldp_x30_ret
+    add     x21, x21, 1
+    b       9b
+
+err_here_at_p:
+    b       err_here
+
+// --------------------------------------------- objects and arrays
+// parse_object: '{' already consumed; key/value pairs or '}'.
+parse_object:
+1:  cmp     x21, x20
+    b.hs    err_end_of_input
+    ldrb    w22, [x19, x21]
+2:  cmp     w22, '}'
+    b.eq    5f                      // "{}" (or end after the last member)
+    cmp     w22, '"'
+    b.ne    err_here                // a member starts with its key string
+    add     x21, x21, 1             // step over '"'
+    bl      parse_string            // the key string
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    err_end_of_input
+    ldrb    w22, [x19, x21]
+3:  cmp     w22, ':'
+    b.ne    err_here
+    add     x21, x21, 1             // step over ':'
+    bl      skip_ws
+    bl      parse_value             // the member's value
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    err_end_of_input
+    ldrb    w22, [x19, x21]
+4:  cmp     w22, ','
+    b.eq    6f
+    cmp     w22, '}'
+    b.eq    7f
+    b       err_here
+6:  add     x21, x21, 1             // step over ','
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    err_end_of_input
+    ldrb    w22, [x19, x21]
+    b       2b                      // next member: a '"' key, or a ',' / '}'
+5:  add     x21, x21, 1             // step over '}'
+7:  // fallthrough in both cases: object complete
+    ldp     x30, xzr, [sp], #16
+    ret
+
+// parse_array: '[' already consumed; elements or ']'.
+parse_array:
+1:  bl      skip_ws
+    cmp     x21, x20
+    b.hs    err_end_of_input
+    ldrb    w22, [x19, x21]
+2:  cmp     w22, ']'
+    b.eq    5f                      // "[]"
+    bl      parse_value             // first element
+3:  bl      skip_ws
+    cmp     x21, x20
+    b.hs    err_end_of_input
+    ldrb    w22, [x19, x21]
+4:  cmp     w22, ','
+    b.eq    6f
+    cmp     w22, ']'
+    b.eq    7f
+    b       err_here
+6:  add     x21, x21, 1             // step over ','
+    bl      skip_ws
+    cmp     x21, x20
+    b.hs    err_end_of_input
+    ldrb    w22, [x19, x21]
+    cmp     w22, ']'                // "[1,]" -> trailing comma
+    b.eq    err_here
+    bl      parse_value
+    b       3b
+5:  add     x21, x21, 1             // step over ']'
+7:  ldp     x30, xzr, [sp], #16
+    ret
+
+// ------------------------------------------- byte classification helpers
+// is_digit: in w22 = c; out w23 = 1 if c is '0'..'9', else 0
+is_digit:
+    sub     w23, w22, '0'
+    cmp     w23, 9
+    b.ls    1f
+    mov     w23, 0
+1:  ret
+
+// is_hex: in w22 = c; out w23 = 1 if c is 0-9, a-f or A-F, else 0
+is_hex:
+    sub     w23, w22, '0'
+    cmp     w23, 9
+    b.ls    1f
+    sub     w23, w22, 'a'
+    cmp     w23, 5
+    b.ls    1f
+    sub     w23, w22, 'A'
+    cmp     w23, 5
+    b.ls    1f
+    mov     w23, 0
+1:  ret
+
+// ------------------------------------------------------ error exits
+// err_here: w23 (or x21 unwritten) holds N, the byte offset of the first
+// position where the input cannot belong to any valid document.
+err_here:
+    stp     x30, xzr, [sp, #-16]!
+    bl      print_err_msg
+    mov     x0, 1                   // exit status 1
+    b       exit_status
+
+// err_end_of_input / err_trailing_bytes: N = whole input / current p.
+err_end_of_input:
+    mov     w23, w20
+    b       err_here
+
+err_trailing_bytes:
+    mov     w23, w21
+    b       err_here
+
+ok_exit:
+    bl      print_ok
+    mov     x0, 0                   // exit status 0
+    b       exit_status
+
+exit_status:
+    and     w0, w0, 0xff            // exit() takes the low 8 bits of status
+    mov     w8, 94                  // __NR_exit_group
+    svc     0
+
+// ------------------------------------------------------------ printing
+// All printing goes to fd 1; every byte is written before exiting.
+print_ok:
+    mov     x2, 3
+    adrp    x1, msg_ok
+    add     x1, x1, :lo12:msg_ok
+    mov     x0, 1
+    mov     w8, 64                  // write(1, "ok\n", 3)
+    svc     0
+    ret
+
+// print_err_msg: input w23 = N; writes "error at " + decimal N + "\n".
+print_err_msg:
+    // A) "error at "
+    mov     x2, 9
+    adrp    x1, msg_pre
+    add     x1, x1, :lo12:msg_pre
+    mov     x0, 1
+    mov     w8, 64
+    svc     0
+
+    // B) decimal digits of N, built right-to-left in digitbuf
+    adrp    x24, digitbuf
+    add     x24, x24, :lo12:digitbuf
+    add     x24, x24, 16            // x24 = one past the last slot
+    mov     x26, 10
+    cmp     x23, 0
+    b.ne    2f
+    mov     w28, '0'
+    strb    w28, [x24, #-1]          // N == 0 -> single digit "0"
+    b       3f
+2:  udiv    x25, x23, x26            // q = N / 10
+    msub    x23, x25, x26, x23       // r = N - q*10 (this digit's value)
+    add     w28, w23, '0'
+    strb    w28, [x24, #-1]!
+    mov     x23, x25                 // v = q
+    cbnz    x23, 2b
+
+3:  // write the digits that were produced
+    adrp    x2, digitbuf
+    add     x2, x2, :lo12:digitbuf
+    add     x2, x2, 16
+    sub     x2, x2, x24              // count = (digitbuf+16) - first digit
+    mov     x0, 1
+    mov     x1, x24
+    mov     w8, 64
+    svc     0
+    // C) newline
+    mov     x2, 1
+    adrp    x1, msg_nl
+    add     x1, x1, :lo12:msg_nl
+    mov     x0, 1
+    mov     w8, 64
+    svc     0
+    ldp     x30, xzr, [sp], #16
+    ret
+
+// ------------------------------------------------------------------- data
+    .section .rodata
+msg_ok:     .ascii  "ok\n"
+msg_pre:    .ascii  "error at "
+msg_nl:     .ascii  "\n"
+
+    .bss
+    .balign 8
+input:      .zero  66000            // standard input (limit is 65536)
+digitbuf:   .zero  16
+```

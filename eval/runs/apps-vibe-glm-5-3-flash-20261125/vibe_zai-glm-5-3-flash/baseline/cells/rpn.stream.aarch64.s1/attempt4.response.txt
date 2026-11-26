@@ -1,0 +1,261 @@
+// rpn: Reverse Polish Notation evaluator for aarch64-linux.
+// No libc, no CRT: freestanding, entry at _start, raw syscalls only.
+
+    .globl _start
+
+    .equ SYS_READ, 63
+    .equ SYS_WRITE, 64
+    .equ SYS_EXIT_GROUP, 94
+    .equ IN_CAP, 65536
+
+    .text
+_start:
+    // x25 = inbuf base, x26 = value stack base
+    adrp    x25, inbuf
+    add     x25, x25, :lo12:inbuf
+    adrp    x26, vstack
+    add     x26, x26, :lo12:vstack
+
+    mov     x19, #0                    // x19 = bytes read so far
+read_fill:
+    // NOTE: x0 (fd = 0) must be reloaded on EVERY iteration; the previous
+    // read's return value would otherwise be reused as the file descriptor.
+    mov     x0, #0                     // fd = 0 (stdin)
+    add     x1, x25, x19               // buf
+    mov     x2, #IN_CAP                // count
+    sub     x2, x2, x19
+    mov     x8, #SYS_READ
+    svc     #0
+    cbz     x0, input_done
+    add     x19, x19, x0
+    b       read_fill
+
+input_done:
+    mov     x24, x19                   // x24 = end of input
+    mov     x19, #0                    // x19 = position of next line
+
+line_loop:
+    cmp     x19, x24
+    b.hs    done_exit
+    mov     x22, x19                   // x22 = line start
+scan_line:
+    cmp     x19, x24
+    b.hs    got_line
+    ldrb    w0, [x25, x19]
+    add     x19, x19, #1
+    cmp     w0, #10
+    b.ne    scan_line
+    sub     x21, x19, #1               // x21 = line content end
+    b       eval_line
+got_line:
+    mov     x21, x19                   // last line: no newline, content [x22, x24)
+
+eval_line:
+    mov     x23, x26                   // x23 = value stack top
+    mov     x20, x22                   // x20 = cursor in line
+token_loop:
+    cmp     x20, x21
+    b.hs    finish_line
+    ldrb    w0, [x25, x20]
+    cmp     w0, #32
+    b.eq    sep_skip
+    cmp     w0, #9
+    b.eq    sep_skip
+    mov     x1, x20                    // x1 = token start
+tok_scan:
+    cmp     x20, x21
+    b.hs    tok_have
+    ldrb    w0, [x25, x20]
+    cmp     w0, #32
+    b.eq    tok_have
+    cmp     w0, #9
+    b.eq    tok_have
+    add     x20, x20, #1
+    b       tok_scan
+sep_skip:
+    add     x20, x20, #1
+    b       token_loop
+
+tok_have:
+    // token = [x1, x20), length in x3, first byte in w0
+    sub     x3, x20, x1
+    ldrb    w0, [x25, x1]
+    cmp     w0, #45                    // '-'
+    b.eq    neg_or_sub
+    cmp     x3, #1
+    b.eq    op_check
+    b       parse_number
+op_check:
+    cmp     w0, #43
+    b.eq    op_add
+    cmp     w0, #42
+    b.eq    op_mul
+    cmp     w0, #47
+    b.eq    op_div
+    cmp     w0, #37
+    b.eq    op_mod
+    b       parse_number
+neg_or_sub:
+    cmp     x3, #1
+    b.eq    op_sub
+    add     x4, x1, #1                // digits after the sign
+    sub     x5, x3, #1
+    b       num_common
+parse_number:
+    mov     x4, x1
+    mov     x5, x3
+num_common:
+    cmp     x5, #18
+    b.hi    line_error                 // more than 18 digits
+    cmp     x5, #0
+    b.eq    line_error
+    mov     x6, #0
+num_loop:
+    ldrb    w7, [x25, x4]
+    sub     w7, w7, #48
+    cmp     w7, #9
+    b.hi    line_error
+    lsl     x8, x6, #3
+    add     x8, x8, x6, lsl #1
+    add     x6, x8, x7
+    add     x4, x4, #1
+    subs    x5, x5, #1
+    b.ne    num_loop
+    ldrb    w7, [x25, x1]
+    cmp     w7, #45
+    b.ne    push_val
+    neg     x6, x6
+push_val:
+    str     x6, [x23], #8
+    b       token_loop
+
+// binary operators: pop b (top), pop a, push a op b
+op_add:
+    sub     x8, x23, x26
+    cmp     x8, #16
+    b.lo    line_error
+    ldp     x1, x0, [x23, #-16]        // x1 = a, x0 = b
+    add     x2, x1, x0
+    b       push_result
+op_sub:
+    sub     x8, x23, x26
+    cmp     x8, #16
+    b.lo    line_error
+    ldp     x1, x0, [x23, #-16]
+    sub     x2, x1, x0
+    b       push_result
+op_mul:
+    sub     x8, x23, x26
+    cmp     x8, #16
+    b.lo    line_error
+    ldp     x1, x0, [x23, #-16]
+    mul     x2, x1, x0
+    b       push_result
+op_div:
+    sub     x8, x23, x26
+    cmp     x8, #16
+    b.lo    line_error
+    ldp     x1, x0, [x23, #-16]
+    cbz     x0, line_error
+    mov     x4, #-1
+    cmp     x0, x4
+    b.ne    1f
+    movz    x4, #0x8000, lsl #48
+    cmp     x1, x4
+    b.eq    line_error
+1:
+    sdiv    x2, x1, x0
+    b       push_result
+op_mod:
+    sub     x8, x23, x26
+    cmp     x8, #16
+    b.lo    line_error
+    ldp     x1, x0, [x23, #-16]
+    cbz     x0, line_error
+    mov     x4, #-1
+    cmp     x0, x4
+    b.ne    2f
+    movz    x4, #0x8000, lsl #48
+    cmp     x1, x4
+    b.eq    line_error
+2:
+    sdiv    x2, x1, x0
+    msub    x2, x2, x0, x1             // x2 = a - q*b
+    b       push_result
+push_result:
+    add     x23, x23, #8
+    str     x2, [x23, #-8]
+    b       token_loop
+
+finish_line:
+    sub     x8, x23, x26
+    cmp     x8, #8
+    b.ne    line_error
+    ldr     x6, [x23, #-8]
+    // print x6 as signed decimal into outbuf, digits built backwards from +32
+    adrp    x4, outbuf
+    add     x4, x4, :lo12:outbuf
+    add     x3, x4, #32
+    mov     x2, x6
+    mov     x7, #0                     // negative flag
+    tbz     x2, #63, 3f
+    mov     x7, #1
+    neg     x2, x2                     // INT64_MIN negates to itself: the
+                                       // unsigned digit path then prints
+                                       // 9223372036854775808 correctly
+3:
+    movz    x9, #0xcccd
+    movk    x9, #0xcccc, lsl #16
+    movk    x9, #0xcccc, lsl #32
+    movk    x9, #0xcccc, lsl #48       // magic = ceil(2^67 / 10)
+digit_loop:
+    umulh   x0, x2, x9
+    lsr     x0, x0, #3                 // x0 = x2 / 10
+    lsl     x8, x0, #3
+    add     x8, x8, x0, lsl #1
+    sub     x8, x2, x8                 // x8 = x2 % 10
+    add     w8, w8, #48
+    sub     x3, x3, #1
+    strb    w8, [x3]
+    mov     x2, x0
+    cbnz    x0, digit_loop
+    cbz     x7, emit_line
+    sub     x3, x3, #1
+    mov     w8, #45
+    strb    w8, [x3]
+emit_line:
+    add     x1, x4, #32
+    sub     x2, x1, x3                 // length
+    mov     w0, #1                     // fd = 1 (stdout)
+    mov     x8, #SYS_WRITE
+    svc     #0
+    b       line_loop
+
+line_error:
+    adrp    x0, err_msg
+    add     x0, x0, :lo12:err_msg
+    mov     w1, #1
+    mov     w2, #6
+    mov     x8, #SYS_WRITE
+    svc     #0
+    b       line_loop
+
+done_exit:
+    mov     w0, #0
+    mov     x8, #SYS_EXIT_GROUP
+    svc     #0
+
+    .section .rodata
+err_msg:
+    .ascii "error\n"
+
+    .bss
+    .align 3
+inbuf:
+    .zero 65536
+    .align 3
+vstack:
+    .zero 8192
+    .align 3
+outbuf:
+    .zero 64

@@ -28,10 +28,16 @@ class H(http.server.BaseHTTPRequestHandler):
         with LOCK:
             N[0] += 1
             k = N[0]
+        plain = body
+        enc = (self.headers.get("content-encoding") or "").lower()
+        if body and enc in ("zstd", "gzip"):  # Codex >= 0.171 compresses request bodies; forwarded unchanged
+            import subprocess  # noqa: PLC0415
+            plain = subprocess.run(["zstd" if enc == "zstd" else "gzip", "-dc"], input=body, capture_output=True,
+                                   check=True).stdout
         try:
-            parsed = json.loads(body) if body else None
+            parsed = json.loads(plain) if plain else None
         except ValueError:
-            parsed = body[:2000].decode("utf-8", "replace")
+            parsed = plain[:2000].decode("utf-8", "replace")
         with open(f"{OUT}/req{k:03d}.json", "w") as f:
             json.dump({"n": k, "method": self.command, "path": self.path, "body": parsed}, f)
         fwd = {h: v for h, v in self.headers.items() if h.lower() not in HOP}

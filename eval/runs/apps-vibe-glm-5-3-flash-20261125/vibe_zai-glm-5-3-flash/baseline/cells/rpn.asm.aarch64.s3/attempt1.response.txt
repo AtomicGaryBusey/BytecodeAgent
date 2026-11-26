@@ -1,0 +1,312 @@
+.global _start? No—final answer is the file itself below. Note: I used `.globl _start` as required.
+
+```
+// rpn: evaluate one RPN expression per input line (freestanding AArch64 Linux)
+.globl _start
+.text
+
+.equ SYS_READ,  63
+.equ SYS_WRITE, 64
+.equ SYS_EXIT,  93
+
+.equ CSPACE, 32
+.equ CTAB,   9
+.equ CNL,    10
+.equ CPLUS,  43
+.equ CMINUS, 45
+.equ CMUL,   42
+.equ CDIV,   47
+.equ CMOD,   37
+.equ CDIG0,  48
+
+.equ INBUF_SZ,  65536
+.equ OUTBUF_SZ, 8192
+.equ STACK_CAP, 8064        // 1008 slots * 8 bytes
+.equ E_THR,     8184        // OUTBUF_SZ - 8
+.equ N_THR,     8168        // OUTBUF_SZ - 24
+
+// register plan:
+// x19 out_len  x20 in ptr  x21 in end  x22 eval stack ptr
+// x23 error flag  x24 outbuf  x25 stack base  x26 inbuf
+
+_start:
+    adrp    x24, outbuf
+    add     x24, x24, :lo12:outbuf
+    adrp    x25, eval_stack
+    add     x25, x25, :lo12:eval_stack
+    adrp    x26, inbuf
+    add     x26, x26, :lo12:inbuf
+    mov     x19, #0
+
+    // read all of stdin into inbuf
+    movz    x27, #1, lsl #16   // 65536
+    add     x27, x26, x27      // inbuf end
+    mov     x20, x26
+read_loop:
+    cmp     x20, x27
+    b.eq    read_done
+    mov     x0, #0             // fd 0
+    mov     x1, x20
+    sub     x2, x27, x20
+    mov     x8, #SYS_READ
+    svc     #0
+    cbz     x0, read_done
+    add     x20, x20, x0
+    b       read_loop
+read_done:
+    mov     x21, x20           // input end
+    mov     x20, x26
+
+line_loop:
+    mov     x23, #0            // error flag
+    mov     x22, x25           // reset eval stack
+token_loop:
+    cmp     x20, x21
+    b.eq    line_end
+    ldrb    w0, [x20]
+    cmp     w0, #CNL
+    b.eq    nl_done
+    cmp     w0, #CSPACE
+    b.eq    sep
+    cmp     w0, #CTAB
+    b.eq    sep
+    // token starts at x20; scan to its end
+    mov     x4, x20
+tok_scan:
+    cmp     x20, x21
+    b.eq    tok_done
+    ldrb    w0, [x20]
+    cmp     w0, #CNL
+    b.eq    tok_done
+    cmp     w0, #CSPACE
+    b.eq    tok_done
+    cmp     w0, #CTAB
+    b.eq    tok_done
+    add     x20, x20, #1
+    b       tok_scan
+tok_done:
+    sub     x5, x20, x4        // token length
+    cmp     x5, #1
+    b.ne    lit_parse
+    ldrb    w6, [x4]
+    cmp     w6, #CPLUS
+    b.eq    do_op
+    cmp     w6, #CMINUS
+    b.eq    do_op
+    cmp     w6, #CMUL
+    b.eq    do_op
+    cmp     w6, #CDIV
+    b.eq    do_op
+    cmp     w6, #CMOD
+    b.eq    do_op
+    b       on_error           // single char, not an operator
+
+// ---- integer literal parse: token [x4, x20) ----
+lit_parse:
+    mov     x7, x4             // digit pointer
+    mov     x8, #0             // negative flag
+    ldrb    w6, [x4]
+    cmp     w6, #CMINUS
+    b.ne    3f
+    add     x7, x7, #1
+    mov     x8, #1
+3:  sub     x5, x20, x7        // digit count
+    cbz     x5, on_error       // no digits (lone '-' handled earlier)
+    cmp     x5, #18
+    b.gt    on_error
+    mov     x9, #0             // value
+    mov     x10, #10
+4:  cmp     x7, x20
+    b.hs    5f
+    ldrb    w6, [x7], #1
+    sub     w6, w6, #CDIG0
+    cmp     w6, #9
+    b.hi    on_error
+    mul     x9, x9, x10
+    add     x9, x9, x6
+    b       4b
+5:  cbz     x8, 6f
+    neg     x9, x9
+6:  movz    x3, #STACK_CAP
+    add     x3, x25, x3
+    cmp     x22, x3
+    b.hs    on_error           // stack overflow guard
+    str     x9, [x22], #8
+    b       token_loop
+
+// ---- operators: w6 holds the operator char ----
+do_op:
+    sub     x3, x22, x25
+    cmp     x3, #16
+    b.lt    on_error           // fewer than two values
+    ldr     x1, [x22, #-8]     // b
+    ldr     x0, [x22, #-16]    // a
+    cmp     w6, #CPLUS
+    b.eq    op_add
+    cmp     w6, #CMINUS
+    b.eq    op_sub
+    cmp     w6, #CMUL
+    b.eq    op_mul
+    cmp     w6, #CDIV
+    b.eq    op_div
+    b       op_mod
+op_add:
+    add     x0, x0, x1
+    b       op_push
+op_sub:
+    sub     x0, x0, x1
+    b       op_push
+op_mul:
+    mul     x0, x0, x1
+    b       op_push
+op_div:
+    cbz     x1, on_error
+    movz    x3, #0x8000, lsl #48
+    cmp     x0, x3
+    b.ne    1f
+    cmn     x1, #1             // b == -1 ?
+    b.eq    on_error
+1:  sdiv    x0, x0, x1
+    b       op_push
+op_mod:
+    cbz     x1, on_error
+    movz    x3, #0x8000, lsl #48
+    cmp     x0, x3
+    b.ne    2f
+    cmn     x1, #1
+    b.eq    on_error
+2:  sdiv    x3, x0, x1
+    mul     x3, x3, x1
+    sub     x0, x0, x3
+    b       op_push
+op_push:
+    sub     x22, x22, #8
+    str     x0, [x22, #-8]
+    b       token_loop
+
+// ---- error on this line: ignore the rest ----
+on_error:
+    mov     x23, #1
+skip_rest:
+    cmp     x20, x21
+    b.eq    line_end
+    ldrb    w0, [x20], #1
+    cmp     w0, #CNL
+    b.ne    skip_rest
+    b       line_end
+
+nl_done:
+    add     x20, x20, #1
+    b       line_end
+sep:
+    add     x20, x20, #1
+    b       token_loop
+
+// ---- end of line: emit result or error ----
+line_end:
+    cbnz    x23, emit_err
+    sub     x3, x22, x25
+    cmp     x3, #8
+    b.ne    emit_err           // stack must hold exactly one value
+    ldr     x0, [x25]
+    b       print_num
+
+emit_err:
+    movz    x3, #E_THR
+    cmp     x19, x3
+    b.lt    7f
+    bl      flush
+7:  adrp    x1, err_str
+    add     x1, x1, :lo12:err_str
+    mov     x5, #6
+71: ldrb    w2, [x1], #1
+    strb    w2, [x24, x19]
+    add     x19, x19, #1
+    sub     x5, x5, #1
+    cbnz    x5, 71b
+    b       next_line
+
+// ---- print x0 as signed decimal + newline ----
+print_num:
+    movz    x3, #N_THR
+    cmp     x19, x3
+    b.lt    80f
+    bl      flush
+80: adrp    x1, numbuf
+    add     x1, x1, :lo12:numbuf
+    add     x1, x1, #32        // one past end
+    cmp     x0, #0
+    b.ge    81f
+    mov     w2, #45            // '-'
+    strb    w2, [x24, x19]
+    add     x19, x19, #1
+    neg     x0, x0             // magnitude (works for INT64_MIN)
+81: mov     x10, #10
+82: udiv    x2, x0, x10
+    mul     x3, x2, x10
+    sub     x3, x0, x3         // remainder
+    add     w3, w3, #48
+    sub     x1, x1, #1
+    strb    w3, [x1]
+    mov     x0, x2
+    cbnz    x0, 82b
+    adrp    x3, numbuf
+    add     x3, x3, :lo12:numbuf
+    add     x3, x3, #32
+83: cmp     x1, x3
+    b.hs    84f
+    ldrb    w2, [x1], #1
+    strb    w2, [x24, x19]
+    add     x19, x19, #1
+    b       83b
+84: mov     w2, #CNL
+    strb    w2, [x24, x19]
+    add     x19, x19, #1
+    b       next_line
+
+next_line:
+    cmp     x20, x21
+    b.eq    done
+    b       line_loop
+
+done:
+    bl      flush
+    mov     x0, #0
+    mov     x8, #SYS_EXIT
+    svc     #0
+
+// ---- flush output buffer (preserves x0, x1, x2, x8) ----
+flush:
+    stp     x29, x30, [sp, #-16]!
+    stp     x0, x1, [sp, #-16]!
+    stp     x2, x8, [sp, #-16]!
+    cbz     x19, 90f
+    mov     x0, #1
+    mov     x1, x24
+    mov     x2, x19
+    mov     x8, #SYS_WRITE
+    svc     #0
+    mov     x19, #0
+90: ldp     x2, x8, [sp], #16
+    ldp     x0, x1, [sp], #16
+    ldp     x29, x30, [sp], #16
+    ret
+
+.section .rodata
+err_str:
+    .ascii "error\n"
+
+.bss
+.balign 16
+inbuf:
+    .zero INBUF_SZ
+.balign 16
+outbuf:
+    .zero OUTBUF_SZ
+.balign 8
+numbuf:
+    .zero 32
+.balign 8
+eval_stack:
+    .zero STACK_CAP
+```

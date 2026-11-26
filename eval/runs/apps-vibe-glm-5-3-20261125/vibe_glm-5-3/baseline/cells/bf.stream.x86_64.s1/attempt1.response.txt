@@ -1,0 +1,274 @@
+# bf - Brainfuck interpreter, x86-64 Linux, no libc
+# stdin layout: <program> '!' <input>;  with no '!' the whole stdin is the program and the input is empty
+
+.equ INBUF, 65536        # read buffer (max stdin size)
+.equ EPSZ, 524352        # encoded program: 65544 entries * 8 bytes
+.equ BRSSZ, 9600         # bracket stack: 1200 slots * 8 bytes
+
+.text
+.globl _start
+
+_start:
+    # ---------- read all of standard input into readbuf ----------
+    lea rsi, [rip + readbuf]
+    mov r8, rsi
+    add r8, INBUF
+    xor edi, edi                  # fd 0
+Lread:
+    cmp rsi, r8
+    jae Lendread
+    mov rdx, r8
+    sub rdx, rsi                  # room left
+    xor eax, eax                  # read = 0
+    syscall
+    test rax, rax
+    jle Lendread                  # 0 (or impossible negative) = end of input
+    add rsi, rax
+    jmp Lread
+Lendread:
+    # rsi = one past last byte read
+    mov r14, rsi                  # input end
+    mov r13, rsi                  # input pos (empty input by default)
+    mov r9, rsi                   # program end (no '!' by default)
+    # ---------- find the first '!' (33) ----------
+    lea rdi, [rip + readbuf]
+Lscan:
+    cmp rdi, r9
+    jae Lscanend
+    cmp byte ptr [rdi], 33
+    jne 1f
+    mov r9, rdi                   # program ends at '!'
+    lea r13, [rdi + 1]            # program input starts after '!'
+    jmp Lscanend
+1:
+    inc rdi
+    jmp Lscan
+Lscanend:
+    # r9 = prog end; r13 = input pos; r14 = input end
+
+    # ---------- preprocess program into entries ----------
+    # entry: byte opcode, dword at +4 = target entry index
+    rsi ... 
+    lea rsi, [rip + readbuf]
+    lea r15, [rip + entries]
+    mov rbx, r15                  # entries write ptr
+    lea r10, [rip + brstack]
+    mov r11, r10                  # bracket stack base; r10 = top
+Lpre:
+    cmp rsi, r9
+    jae Lpreend
+    movzx eax, byte ptr [rsi]
+    inc rsi
+    cmp al, 62                    # '>'
+    je P_gt
+    cmp al, 60                    # '<'
+    je P_lt
+    cmp al, 43                    # '+'
+    je P_plus
+    cmp al, 45                    # '-'
+    je P_minus
+    cmp al, 46                    # '.'
+    je P_dot
+    cmp al, 44                    # ','
+    je P_comma
+    cmp al, 91                    # '['
+    je P_lbr
+    cmp al, 93                    # ']'
+    je P_rbr
+    jmp Lpre                       # comment byte: ignored
+P_gt:
+    mov byte ptr [rbx], 62
+    add rbx, 8
+    jmp Lpre
+P_lt:
+    mov byte ptr [rbx], 60
+    add rbx, 8
+    jmp Lpre
+P_plus:
+    mov byte ptr [rbx], 43
+    add rbx, 8
+    jmp Lpre
+P_minus:
+    mov byte ptr [rbx], 45
+    add rbx, 8
+    jmp Lpre
+P_dot:
+    mov byte ptr [rbx], 46
+    add rbx, 8
+    jmp Lpre
+P_comma:
+    mov byte ptr [rbx], 44
+    add rbx, 8
+    jmp Lpre
+P_lbr:
+    mov rax, r11
+    add rax, BRSSZ
+    cmp r10, rax
+    jae Lbad                       # too deep (cannot happen with valid input)
+    mov byte ptr [rbx], 91
+    mov qword ptr [r10], rbx       # remember entry of this '['
+    add r10, 8
+    add rbx, 8
+    jmp Lpre
+P_rbr:
+    cmp r10, r11
+    je Lbad                        # ']' with no matching '['
+    mov byte ptr [rbx], 93
+    sub r10, 8
+    mov r8, qword ptr [r10]        # entry of the matching '['
+    # target of '['  = entry after this ']' (jump past it when cell == 0)
+    mov rax, rbx
+    sub rax, r15
+    shr rax, 3
+    inc rax
+    mov dword ptr [r8 + 4], eax
+    # target of ']' = entry after the '['        (jump back when cell != 0)
+    mov rax, r8
+    sub rax, r15
+    shr rax, 3
+    inc rax
+    mov dword ptr [rbx + 4], eax
+    add rbx, 8
+    jmp Lpre
+Lpreend:
+    cmp r10, r11
+    jne Lbad                       # unclosed '[' remains
+    mov byte ptr [rbx], 5          # halt sentinel entry (filled at loop end)
+
+    # ---------- run ----------
+    # rbx  = current entry ptr
+    # r12  = tape pointer
+    # r13  = input read ptr, r14 = input end
+    # r15  = entries base
+    lea r12, [rip + tape]
+    mov rbx, r15
+    lea rbp, [rip + jumptab]
+Run:
+    movzx eax, byte ptr [rbx]
+    cmp eax, 50
+    ja Lbad
+    jmp qword ptr [rbp + rax*8]
+
+H_plus:
+    inc byte ptr [r12]
+    add rbx, 8
+    jmp Run
+H_minus:
+    dec byte ptr [r12]
+    add rbx, 8
+    jmp Run
+H_gt:
+    inc r12
+    add rbx, 8
+    jmp Run
+H_lt:
+    dec r12
+    add rbx, 8
+    jmp Run
+H_dot:
+    mov eax, 1                     # write
+    mov edi, 1                     # fd 1
+    mov rsi, r12
+    mov edx, 1
+    syscall
+    add rbx, 8
+    jmp Run
+H_comma:
+    xor eax, eax
+    cmp r13, r14
+    jae Hc_store
+    movzx eax, byte ptr [r13]
+    inc r13
+Hc_store:
+    mov byte ptr [r12], al
+    add rbx, 8
+    jmp Run
+H_lbr:
+    cmp byte ptr [r12], 0
+    jne Hl_next
+    mov eax, dword ptr [rbx + 4]
+    lea rbx, [r15 + rax*8]
+    jmp Run
+Hl_next:
+    add rbx, 8
+    jmp Run
+H_rbr:
+    cmp byte ptr [r12], 0
+    je Hr_next
+    mov eax, dword ptr [rbx + 4]
+    lea rbx, [r15 + rax*8]
+    jmp Run
+Hr_next:
+    add rbx, 8
+    jmp Run
+H_done:
+    xor edi, edi                    # status 0
+    jmp Lexit
+Lbad:
+    mov edi, 1                     # status 1, nothing printed
+Lexit:
+    mov eax, 60                     # exit
+    syscall
+
+.section .rodata
+.align 8
+jumptab:
+    .quad H_plus                    #  0 '+'  (43)
+    .quad H_comma                   #  1 ','  (44)
+    .quad H_minus                   #  2 '-'  (45)
+    .quad H_dot                     #  3 '.'  (46)
+    .quad Lbad                      #  4
+    .quad H_done                    #  5 halt sentinel
+    .quad Lbad                      #  6
+    .quad Lbad                      #  7
+    .quad Lbad                      #  8
+    .quad Lbad                      #  9
+    .quad Lbad                      # 10
+    .quad Lbad                      # 11
+    .quad Lbad                      # 12
+    .quad Lbad                      # 13
+    .quad Lbad                      # 14
+    .quad Lbad                      # 15
+    .quad Lbad                      # 16
+    .quad H_lt                       # 17 '<'  (60)
+    .quad Lbad                      # 18
+    .quad H_gt                       # 19 '>'  (62)
+    .quad Lbad                      # 20
+    .quad Lbad                      # 21
+    .quad Lbad                      # 22
+    .quad Lbad                      # 23
+    .quad Lbad                      # 24
+    .quad Lbad                      # 25
+    .quad Lbad                      # 26
+    .quad Lbad                      # 27
+    .quad Lbad                      # 28
+    .quad Lbad                      # 29
+    .quad Lbad                      # 30
+    .quad Lbad                      # 31
+    .quad Lbad                      # 32
+    .quad Lbad                      # 33
+    .quad Lbad                      # 34
+    .quad Lbad                      # 35
+    .quad Lbad                      # 36
+    .quad Lbad                      # 37
+    .quad Lbad                      # 38
+    .quad Lbad                      # 39
+    .quad Lbad                      # 40
+    .quad Lbad                      # 41
+    .quad Lbad                      # 42
+    .quad Lbad                      # 43
+    .quad Lbad                      # 44
+    .quad Lbad                      # 45
+    .quad Lbad                      # 46
+    .quad Lbad                      # 47
+    .quad H_lbr                     # 48 '['  (91)
+    .quad Lbad                      # 49
+    .quad H_rbr                     # 50 ']'  (93)
+
+.bss
+.align 8
+readbuf: .space INBUF
+entries: .space EPSZ
+.align 8
+tape: .space 30000
+brstack: .space BRSSZ

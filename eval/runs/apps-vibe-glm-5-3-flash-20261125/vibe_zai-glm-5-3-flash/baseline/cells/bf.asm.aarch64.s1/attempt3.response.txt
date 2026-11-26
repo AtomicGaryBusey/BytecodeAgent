@@ -1,0 +1,215 @@
+.globl _start
+
+.equ TAPE_SIZE, 30000
+.equ INPUT_MAX, 65536
+.equ OUTBUF_SIZE, 65536
+.equ MATCH_SIZE, 262144          // 4 * INPUT_MAX bytes
+.equ BSTACK_SIZE, 4000           // 4 * 1000 bytes
+.equ SYS_EXIT, 93
+.equ SYS_READ, 63
+.equ SYS_WRITE, 64
+
+.text
+_start:
+    // ---- read all of stdin into inbuf ----
+    adrp    x19, inbuf
+    add     x19, x19, :lo12:inbuf
+    mov     x20, #0                      // bytes read so far
+read_loop:
+    cmp     x20, #INPUT_MAX
+    b.eq    read_done
+    mov     w0, #0                       // fd 0
+    add     x1, x19, x20
+    sub     x2, x20, #0                  // (kept simple below)
+    mov     x2, #INPUT_MAX
+    sub     x2, x2, x20
+    mov     x8, #SYS_READ
+    svc     #0
+    cbz     x0, read_done
+    add     x20, x20, x0
+    b       read_loop
+read_done:
+    mov     x9, x20                      // total input bytes
+
+    // ---- split program / program input at first '!' ----
+    mov     x21, x9                      // program length (default: whole input)
+    add     x22, x19, x9                 // input ptr (default: end, exhausted)
+    mov     x23, x22                     // input end
+    mov     x3, #0
+find_loop:
+    cmp     x3, x9
+    b.ge    find_done
+    ldrb    w0, [x19, x3]
+    cmp     w0, #0x21                    // '!'
+    b.eq    find_hit
+    add     x3, x3, #1
+    b       find_loop
+find_hit:
+    mov     x21, x3                      // program length = index of '!'
+    add     x22, x19, x3
+    add     x22, x22, #1                 // first byte of program input
+    add     x23, x19, x9                 // end of program input
+find_done:
+
+    // ---- bracket check / precompute matching pair table ----
+    adrp    x27, match
+    add     x27, x27, :lo12:match
+    adrp    x1, bstack
+    add     x1, x1, :lo12:bstack
+    mov     x2, #0                       // stack depth
+    mov     x3, #0                       // program index
+brk_loop:
+    cmp     x3, x21
+    b.ge    brk_check
+    ldrb    w4, [x19, x3]
+    cmp     w4, #0x5B                    // '['
+    b.eq    brk_open
+    cmp     w4, #0x5D                    // ']'
+    b.eq    brk_close
+    b       brk_next
+brk_open:
+    str     w3, [x1, x2, lsl #2]
+    add     x2, x2, #1
+    b       brk_next
+brk_close:
+    cbz     x2, brk_error
+    sub     x2, x2, #1
+    ldr     w5, [x1, x2, lsl #2]
+    str     w3, [x27, x5, lsl #2]        // match['['] = index of ']'
+    str     w5, [x27, x3, lsl #2]        // match[']'] = index of '['
+brk_next:
+    add     x3, x3, #1
+    b       brk_loop
+brk_check:
+    cbnz    x2, brk_error
+    b       run_setup
+brk_error:
+    mov     x0, #1
+    mov     x8, #SYS_EXIT
+    svc     #0
+    b       brk_error
+
+    // ---- interpreter ----
+run_setup:
+    adrp    x25, tape
+    add     x25, x25, :lo12:tape
+    adrp    x26, outbuf
+    add     x26, x26, :lo12:outbuf
+    mov     x20, #0                      // pc
+    mov     x24, #0                      // data pointer (index)
+    mov     x28, #0                      // bytes in output buffer
+    mov     x7, #OUTBUF_SIZE
+run_loop:
+    cmp     x20, x21
+    b.ge    run_done
+    ldrb    w0, [x19, x20]
+    cmp     w0, #0x3E                    // '>'
+    b.eq    h_gt
+    cmp     w0, #0x3C                    // '<'
+    b.eq    h_lt
+    cmp     w0, #0x2B                    // '+'
+    b.eq    h_plus
+    cmp     w0, #0x2D                    // '-'
+    b.eq    h_minus
+    cmp     w0, #0x2E                    // '.'
+    b.eq    h_dot
+    cmp     w0, #0x2C                    // ','
+    b.eq    h_comma
+    cmp     w0, #0x5B                    // '['
+    b.eq    h_open
+    cmp     w0, #0x5D                    // ']'
+    b.eq    h_close
+    b       h_next                       // comment byte
+h_gt:
+    add     x24, x24, #1
+    b       h_next
+h_lt:
+    sub     x24, x24, #1
+    b       h_next
+h_plus:
+    ldrb    w2, [x25, x24]
+    add     w2, w2, #1
+    strb    w2, [x25, x24]
+    b       h_next
+h_minus:
+    ldrb    w2, [x25, x24]
+    sub     w2, w2, #1
+    strb    w2, [x25, x24]
+    b       h_next
+h_dot:
+    ldrb    w2, [x25, x24]
+    add     x3, x26, x28
+    strb    w2, [x3]
+    add     x28, x28, #1
+    cmp     x28, x7
+    b.eq    h_flush
+    b       h_next
+h_flush:
+    bl      do_flush
+    b       h_next
+h_comma:
+    cmp     x22, x23
+    b.ge    h_comma_eof
+    ldrb    w2, [x22], #1
+    strb    w2, [x25, x24]
+    b       h_next
+h_comma_eof:
+    strb    wzr, [x25, x24]
+    b       h_next
+h_open:
+    ldrb    w2, [x25, x24]
+    cbnz    w2, h_next                   // cell != 0: fall through
+    ldr     w3, [x27, x20, lsl #2]       // absolute index of matching ']'
+    add     x20, x3, #1                  // continue just after ']'
+    b       run_loop
+h_close:
+    ldrb    w2, [x25, x24]
+    cbz     w2, h_next                   // cell == 0: fall through
+    ldr     w3, [x27, x20, lsl #2]       // absolute index of matching '['
+    add     x20, x3, #1                  // continue just after '['
+    b       run_loop
+h_next:
+    add     x20, x20, #1
+    b       run_loop
+run_done:
+    bl      do_flush
+exit_zero:
+    mov     x0, #0
+    mov     x8, #SYS_EXIT
+    svc     #0
+    b       exit_zero
+
+// do_flush: writes outbuf[0 .. x28-1] to stdout, then resets x28 to 0.
+// Clobbers x0, x1, x2, x8, x30 (via bl/ret at the single call site).
+do_flush:
+    adrp    x1, outbuf
+    add     x1, x1, :lo12:outbuf
+    mov     x2, x28
+flush_w:
+    cbz     x2, flush_end
+    mov     w0, #1                       // fd 1
+    mov     x8, #SYS_WRITE
+    svc     #0
+    add     x1, x1, x0
+    sub     x2, x2, x0
+    b       flush_w
+flush_end:
+    mov     x28, #0
+    ret
+
+.bss
+.balign 16
+tape:
+    .zero TAPE_SIZE
+.balign 16
+inbuf:
+    .zero INPUT_MAX
+.balign 16
+outbuf:
+    .zero OUTBUF_SIZE
+.balign 16
+match:
+    .zero MATCH_SIZE
+.balign 16
+bstack:
+    .zero BSTACK_SIZE

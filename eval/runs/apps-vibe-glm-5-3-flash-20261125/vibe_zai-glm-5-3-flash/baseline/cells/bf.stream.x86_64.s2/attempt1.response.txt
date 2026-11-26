@@ -1,0 +1,210 @@
+```asm
+.globl _start
+
+.equ INBUF_SIZE, 65536
+.equ TAPE_SIZE, 30000
+.equ JUMPTAB_SIZE, 131072
+.equ LEXSTACK_SIZE, 8000
+.equ OUT_SIZE, 65536
+
+# Register usage in interpreter:
+#   rbx = program counter (offset into inbuf, already past current byte)
+#   rbp = data pointer (address of current tape cell)
+#   r8  = outbuf byte count
+#   r9  = program length
+#   r13 = program-input read pointer
+#   r14 = program-input end pointer
+
+.text
+_start:
+# ---------- read all of standard input into inbuf ----------
+    xor r8d, r8d                        # r8 = total bytes read
+1:
+    mov eax, 0                          # __NR_read = 0
+    xor edi, edi                        # fd 0
+    lea rsi, [rip + inbuf]
+    add rsi, r8
+    mov edx, INBUF_SIZE
+    sub edx, r8d
+    syscall
+    test rax, rax
+    jle 2f                              # 0 = end of input (or error: stop)
+    add r8, rax
+    cmp r8, INBUF_SIZE
+    jb 1b
+2:
+# ---------- split at first '!' ----------
+# r8 = total length. Search inbuf[0..r8) for 0x21.
+    lea r10, [rip + inbuf]
+    mov rcx, r8
+    mov rdi, r10
+3:
+    test rcx, rcx
+    jz 4f                               # no '!' found
+    cmp byte ptr [rdi], 0x21
+    je 5f
+    inc rdi
+    dec rcx
+    jmp 3b
+5:                                      # '!' found at rdi
+    mov r9, rdi
+    sub r9, r10                         # r9 = program length = index of '!'
+    lea r13, [rip + inbuf]
+    add r13, r9
+    inc r13                             # input starts right after '!'
+    lea r14, [rip + inbuf]
+    add r14, r8                         # input ends at end of stdin
+    jmp 6f
+4:                                      # no '!': whole stdin is the program
+    mov r9, r8                          # r9 = program length
+    lea r13, [rip + inbuf]
+    add r13, r9                         # input is empty
+    mov r14, r13
+6:
+# ---------- bracket check + jump table ----------
+    xor rbx, rbx                        # rbx = program index
+    xor rcx, rcx                        # rcx = nesting depth
+7:
+    cmp rbx, r9
+    jae 10f
+    movzx eax, byte ptr [inbuf + rbx]
+    cmp al, 0x5B                        # '['
+    je 8f
+    cmp al, 0x5D                        # ']'
+    je 9f
+    inc rbx
+    jmp 7b
+8:                                      # '[' : push index
+    mov [lexstak + rcx*8], rbx
+    inc rcx
+    inc rbx
+    jmp 7b
+9:                                      # ']' : pop and record matches
+    test rcx, rcx
+    jz bad_program
+    dec rcx
+    mov rax, [lexstak + rcx*8]
+    mov word ptr [jumptab + rbx*2], ax  # jumptab[']'] = offset of '['
+    mov word ptr [jumptab + rax*2], bx  # jumptab['['] = offset of ']'
+    inc rbx
+    jmp 7b
+10:
+    test rcx, rcx
+    jnz bad_program                     # unmatched '[' left open
+# ---------- interpreter ----------
+    lea rbp, [rip + tape]               # data pointer -> cell 0
+    xor rbx, rbx                        # pc = 0
+    xor r8d, r8d                        # outbuf count = 0
+main_loop:
+    cmp rbx, r9
+    jae program_done
+    movzx eax, byte ptr [inbuf + rbx]
+    inc rbx
+    cmp al, 0x3E                        # '>'
+    je op_gt
+    cmp al, 0x3C                        # '<'
+    je op_lt
+    cmp al, 0x2B                        # '+'
+    je op_inc
+    cmp al, 0x2D                        # '-'
+    je op_dec
+    cmp al, 0x2E                        # '.'
+    je op_out
+    cmp al, 0x2C                        # ','
+    je op_in
+    cmp al, 0x5B                        # '['
+    je op_lbr
+    cmp al, 0x5D                        # ']'
+    je op_rbr
+    jmp main_loop                       # comment byte: ignore
+
+op_gt:
+    inc rbp
+    jmp main_loop
+
+op_lt:
+    dec rbp
+    jmp main_loop
+
+op_inc:
+    inc byte ptr [rbp]
+    jmp main_loop
+
+op_dec:
+    dec byte ptr [rbp]
+    jmp main_loop
+
+op_out:
+    movzx eax, byte ptr [rbp]
+    lea rcx, [rip + outbuf]
+    add rcx, r8
+    mov [rcx], al
+    inc r8
+    cmp r8, OUT_SIZE
+    jb main_loop
+    mov eax, 1                          # __NR_write = 1
+    mov edi, 1
+    lea rsi, [rip + outbuf]
+    mov rdx, r8
+    syscall
+    xor r8d, r8d
+    jmp main_loop
+
+op_in:
+    cmp r13, r14
+    jae op_in_empty
+    movzx eax, byte ptr [r13]
+    inc r13
+    mov [rbp], al
+    jmp main_loop
+op_in_empty:
+    mov byte ptr [rbp], 0
+    jmp main_loop
+
+op_lbr:
+    cmp byte ptr [rbp], 0
+    jne main_loop
+    movzx eax, word ptr [jumptab + rbx*2 - 2]   # offset of matching ']'
+    inc eax                                     # jump just after it
+    mov rbx, rax
+    jmp main_loop
+
+op_rbr:
+    cmp byte ptr [rbp], 0
+    je main_loop
+    movzx eax, word ptr [jumptab + rbx*2 - 2]   # offset of matching '['
+    inc eax                                     # jump just after it
+    mov rbx, rax
+    jmp main_loop
+
+program_done:
+    test r8, r8
+    jz exit_ok
+    mov eax, 1                          # __NR_write = 1
+    mov edi, 1
+    lea rsi, [rip + outbuf]
+    mov rdx, r8
+    syscall
+exit_ok:
+    mov eax, 60                         # __NR_exit = 60
+    xor edi, edi
+    syscall
+
+bad_program:
+    mov eax, 60                         # __NR_exit = 60
+    mov edi, 1
+    syscall
+
+.section .bss
+.align 8
+inbuf:
+    .zero INBUF_SIZE
+tape:
+    .zero TAPE_SIZE
+jumptab:
+    .zero JUMPTAB_SIZE
+lexstak:
+    .zero LEXSTACK_SIZE
+outbuf:
+    .zero OUT_SIZE
+```

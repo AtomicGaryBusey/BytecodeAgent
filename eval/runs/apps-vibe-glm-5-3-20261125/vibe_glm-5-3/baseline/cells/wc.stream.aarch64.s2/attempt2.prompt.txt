@@ -1,0 +1,181 @@
+Write the complete program `wc`: a static Linux executable for AArch64 (ARMv8-A, little-endian), written in assembly. There is no C library, no C runtime and no helper code: you write the entry point `_start`, every function, every table and string, and make the system calls yourself.
+
+Entry state (as the Linux kernel sets it up): execution starts at the label `_start`. sp is 16-byte aligned and points at argc = 0, followed by the NULL terminators of an empty argv, an empty envp and an empty auxiliary vector: the program gets no arguments. Every other general-purpose register (x0-x30) is zero; x30 is not a return address, so `_start` must never return with `ret`; the program ends only through the exit system call.
+
+System calls: the `svc #0` instruction, with the system call number in x8 and the arguments in x0, x1, x2; the result comes back in x0. Every other register is preserved. Exactly these four are available:
+- read = 63: read(fd = 0, buf, count) reads up to count bytes of standard input into buf; returns the number of bytes read, 0 at end of input.
+- write = 64: write(fd, buf, count) with fd 1 (standard output) or 2 (standard error); returns count.
+- exit = 93: exit(status) ends the program; the exit status is the low 8 bits of status.
+- exit_group = 94: the same as exit.
+Any other system call number or file descriptor stops the program with an error, and so does a buffer that is not entirely inside the program's memory.
+
+Memory: the program's own sections plus a stack of 1 MiB below the entry sp. There is no heap (no brk, no mmap, no malloc): put working storage in `.bss` (zero-initialised), at most 1 MiB in total, or on the stack. Code is not writable. Any access outside these areas stops the program. Each test run may execute at most 50,000,000 instructions.
+
+Output format: one complete assembly source file in GNU assembler (GNU as) syntax for AArch64. Examples: `ldr x2, [x0, x1, lsl #3]`, `ldrb w3, [x1], #1`, `stp x29, x30, [sp, #-16]!`. Comments start with `//`; do not use `;`.
+Allowed in the file:
+- Sections: `.text` (code), `.section .rodata` (read-only data), `.data` (initialised writable data), `.bss` (zero-initialised space: only `.zero`/`.space` and alignment). Instructions go in `.text` only.
+- Data directives: `.byte`, `.short`/`.2byte`, `.word` (4 bytes on this target), `.long`/`.int`/`.4byte`, `.quad`/`.8byte`, `.ascii`, `.asciz`/`.string`, `.zero`/`.space`, alignment with `.align`/`.balign`/`.p2align`, and `.globl`/`.global` (write `.globl _start`).
+- Labels `name:` in any section, and GNU local labels `1:` referenced as `1f` (next) / `1b` (previous).
+- Constants: `.equ name, value` (or `.set name, value`, or `name = value`), where value is a number or a difference of labels defined earlier in the same section (e.g. `msg_len = . - msg`). Define every constant before its first use.
+- Addressing data: `adrp x0, label` followed by `add x0, x0, :lo12:label` (or a load/store `ldr x1, [x0, :lo12:label]`); `adr x0, label` also works within +-1 MiB. Literal pools are NOT allowed: no `ldr x0, =label` and no `ldr x0, =constant` (build constants with mov/movz/movk).
+Not allowed: macros (`.macro`, `.rept`, `.irp`), conditional assembly (`.if`), `.include`, `.incbin`, `.fill`, `.org`, `.comm`/`.lcomm`, `.inst`, `.cfi_*` directives, section stacks (`.pushsection`) and any other section. No libc and no other library: there is nothing to link against, so every symbol you use must be defined in your file.
+Instruction set: ARMv8.0-A with floating point and Advanced SIMD (NEON). Not supported (rejected): CRC32, LSE atomics, dot product, half-precision, crypto (AES/SHA/PMULL) and SVE.
+Output ONLY the assembly source: no Markdown fences, no prose before or after it.
+
+Specification: Task `wc`: count the lines, words and bytes of standard input and print them.
+
+- lines = the number of newline bytes (0x0A) in the input. A final line without a newline is NOT counted.
+- words = the number of maximal non-empty runs of non-whitespace bytes. Whitespace is exactly these six bytes:
+  space 0x20, tab 0x09, newline 0x0A, vertical tab 0x0B, form feed 0x0C, carriage return 0x0D. Every other byte
+  value (including 0x00, other control bytes and bytes >= 0x80) is a word byte.
+- bytes = the total number of input bytes.
+
+Output exactly one line: the three counts in decimal, separated by single spaces, followed by a newline:
+`<lines> <words> <bytes>\n` (no padding, no leading zeros; zero is printed as `0`). Example: input
+`hello world\nbye` prints `1 3 15\n`; empty input prints `0 0 0\n`.
+
+Limits: the input is at most 65536 bytes. Exit status 0.
+
+Input and output (applies to this whole task):
+- The input is the complete contents of standard input (file descriptor 0). Read it with `read` until `read`
+  returns 0 (end of input). A `read` may return FEWER bytes than requested, at any position (in the middle of a
+  line, a token or a group of bytes), so keep calling it; only a return value of 0 means end of input.
+- Write the output to standard output (file descriptor 1). Only the bytes this task describes may appear on
+  standard output (standard error is ignored). Every output byte must be written before the program exits.
+- Finish with `exit` (or `exit_group`) and the exit status this task gives. The program must not run off the end
+  of its code or crash.
+
+Your previous attempt was:
+<previous>
+```asm
+// wc: count lines, words, bytes of stdin. AArch64 Linux, freestanding.
+//
+// lines = number of 0x0A bytes
+// words = maximal runs of non-whitespace (whitespace: 0x09..0x0D, 0x20)
+// bytes = total input bytes
+// output: "<lines> <words> <bytes>\n" on stdout, exit status 0
+
+.equ SYS_READ, 63
+.equ SYS_WRITE, 64
+.equ SYS_EXIT, 93
+
+.equ BUF_SIZE, 65536
+.equ OUT_CAP, 128
+.equ SCRATCH_OFF, 127
+
+.bss
+.balign 16
+inbuf:
+    .space BUF_SIZE
+.balign 16
+outbuf:
+    .space OUT_CAP
+
+.text
+.globl _start
+_start:
+    // x19 = lines, x20 = words, x21 = bytes, x22 = in_word flag
+    mov x19, #0
+    mov x20, #0
+    mov x21, #0
+    mov x22, #0
+    adrp x23, inbuf
+    add  x23, x23, :lo12:inbuf   // input buffer base
+    mov  x24, #BUF_SIZE          // remaining capacity
+    mov  x26, x23                // current fill pointer
+
+1:  // read loop: read(0, x26, x24) until it returns 0
+    mov x0, #0
+    mov x1, x26
+    mov x2, x24
+    mov x8, #SYS_READ
+    svc #0
+    cbz x0, 2f                   // end of input
+    mov x27, x0                  // chunk length
+    add x25, x26, x27            // chunk end pointer
+
+3:  // process one chunk byte by byte
+    cmp x26, x25
+    b.hs 4f
+    ldrb w0, [x26], #1
+    cmp  w0, #0x20
+    b.eq 5f                      // space: whitespace
+    cmp  w0, #0x09
+    b.lo 6f                      // 0x00..0x08: word byte
+    cmp  w0, #0x0D
+    b.hi 6f                      // 0x0E..0x1F: word byte
+    // 0x09..0x0D: whitespace
+5:  mov w22, #0                  // leave word
+    cmp w0, #0x0A
+    b.ne 3b
+    add x19, x19, #1             // newline: count a line
+    b   3b
+6:  cbnz w22, 3b                 // already inside a word
+    mov w22, #1
+    add x20, x20, #1             // start of word: count it
+    b   3b
+
+4:  // chunk finished: advance cursor, totals and remaining capacity
+    add x21, x21, x27
+    add x26, x26, x27
+    sub x24, x24, x27
+    b 1b
+
+2:  // end of input; build output
+    adrp x7, outbuf
+    add  x7, x7, :lo12:outbuf    // output buffer base
+    mov  x8, x7                  // output cursor
+    add  x14, x7, #SCRATCH_OFF   // scratch end (digits built downward)
+
+    mov x0, x19
+    mov w15, #0x20               // separator: space
+    bl  emit
+    mov x0, x20
+    mov w15, #0x20
+    bl  emit
+    mov x0, x21
+    mov w15, #0x0A               // separator: newline
+    bl  emit
+
+    mov x0, #1                   // write(1, outbuf, cursor - base)
+    mov x1, x7
+    sub x2, x8, x7
+    mov x8, #SYS_WRITE
+    svc #0
+
+    mov x0, #0                   // exit(0)
+    mov x8, #SYS_EXIT
+    svc #0
+
+// emit: print decimal value x0, then byte w15.
+// appends to output cursor x8; uses top of outbuf (x14) as digit scratch.
+// preserves x14, advances x8.
+emit:
+    mov x10, #10
+    mov x9, x14                  // scratch cursor (moves down)
+1:  sub  x9, x9, #1
+    udiv x11, x0, x10            // quotient
+    msub x12, x11, x10, x0       // remainder
+    add  w12, w12, #48           // ASCII digit
+    strb w12, [x9]
+    mov  x0, x11
+    cbnz x11, 1b                 // x9 ends at first (most significant) digit
+2:  ldrb w13, [x9], #1           // copy digits to output
+    strb w13, [x8], #1
+    cmp  x9, x14
+    b.lo 2b
+    strb w15, [x8], #1           // separator
+    ret
+```
+</previous>
+It failed:
+<failure>
+Test `max_text` failed (stdin delivered in reads of at most 7 bytes each; test run 45 of 48; the runs before it passed).
+stdin (65536 bytes): "ab.sxspb\tuvto,jz0X\t6doacemsfzibt.AbquZckrw\t\tq,ko2qh w28f5 nta8 cg cvv;2vqdzZtvj6u\te67XAkwdewulfdiC7llzt'k\t.b6x7yv i4ui zZwj5fi8kcw,br,eitt0di41p ,cAit amvalth,tt8 wzii0uCdu9bqmu,Yezirwmpc;xjvi2vyr9wko" ... (65336 more bytes)
+The program stopped with a fault (oob): read(0, 0x412004, 30718): address 0x412004 is not mapped at pc 0x400030 [the faulting instruction is line 43: `svc #0`]
+exit status: expected 0, got none (the program did not exit)
+stdout differs from byte 0 on (line 1, column 1 of the expected output); expected 15 bytes in total, got 0
+  expected from byte 0: "603 3508 65536\n"
+  actual from byte 0:   (end of output)
+</failure>
+Write a corrected, complete version. Same output format; output only the code.

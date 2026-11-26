@@ -94,7 +94,8 @@ def test_effort_is_the_thinking_level_within_the_catalog(fake):
         fake(effort="max")  # Mistral Large 4: low / medium / high
     with pytest.raises(ValueError, match="unknown model alias"):
         VibeSubject("devstral-2", binary="vibe")
-    assert set(MODELS) == {"mistral-large-4-0-3", "glm-5-3", "zai-glm-5-3-flash", "mistral-medium-3.5"}
+    assert set(MODELS) == {"mistral-large-4-0-3", "glm-5-3", "zai-glm-5-3-flash", "deepseek-v4-1-flash-1017",
+                           "mistral-medium-3.5"}
 
 
 def test_the_harness_catalog_lookup_is_recorded_not_fatal(fake):

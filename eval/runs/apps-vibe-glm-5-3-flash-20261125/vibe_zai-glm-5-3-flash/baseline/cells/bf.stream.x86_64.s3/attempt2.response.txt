@@ -1,0 +1,221 @@
+Looking at my previous attempt, I found the bug: in `cmd_lbr`/`cmd_rbr`, the code computed the jump target with `lea rbx, [rax + 1]` and then fell through to `next_cmd`, which does `inc rbx` — so every bracket jump landed one byte too far, skipping the first instruction after the target bracket. On hello world this corrupts the `[<]` scan loop (it jumps back onto the `]` itself, skipping the `<`, and never terminates/produces output). I also spotted a latent register-clobber issue (a `write` syscall would destroy the input cursor if it lived in `rsi`), and rewrote the interpreter from scratch with jump targets stored as precomputed offsets (`jumptab[idx] = offset to continue at`) and a non-incrementing dispatch for bracket jumps:
+
+```
+# bf: Brainfuck interpreter for x86-64 Linux. Freestanding assembly, no libc.
+# stdin = program bytes, then a '!' (0x21), then the program's input.
+# If there is no '!', the whole stdin is the program and its input is empty.
+#
+# Exit 0 after running the program (its '.' bytes were written to stdout),
+# exit 1 with no output at all if brackets are unbalanced.
+
+.equ SYS_read, 0
+.equ SYS_write, 1
+.equ SYS_exit, 60
+.equ IN_CAP, 65536
+.equ OUT_CAP, 65536
+.equ TAPE_SIZE, 30000
+.equ TAB_SIZE, 262144        # 65536 program bytes * 4-byte jump offsets
+.equ BRSTACK_SIZE, 131072    # 32768 entries * 4 bytes (max '[' count)
+
+.section .bss
+.balign 8
+inbuf:
+    .zero IN_CAP
+inbuf_end:
+.balign 8
+outbuf:
+    .zero OUT_CAP
+outbuf_end:
+.balign 4
+tape:
+    .zero TAPE_SIZE
+.balign 4
+jumptab:
+    .zero TAB_SIZE
+.balign 4
+brstack:
+    .zero BRSTACK_SIZE
+
+.section .text
+.globl _start
+_start:
+    # ---------------- read all of stdin into inbuf ----------------
+    lea rsi, [rip + inbuf]
+    lea r10, [rip + inbuf_end]      # r10 = one past the buffer capacity
+read_loop:
+    mov rdx, r10
+    sub rdx, rsi                    # remaining capacity
+    jz input_done                   # buffer full (input fits by spec)
+    xor eax, eax                    # SYS_read
+    xor edi, edi                    # fd 0
+    syscall
+    test rax, rax
+    jz input_done                   # 0 = end of input
+    add rsi, rax
+    jmp read_loop
+
+input_done:
+    # rsi = one past the last input byte
+
+    # ---------------- find the first '!' ----------------
+    lea r11, [rip + inbuf]
+    lea r13, [rip + inbuf]          # r13 = program base (holds forever)
+scan_bang:
+    cmp r11, rsi
+    jae no_bang
+    cmp byte ptr [r11], 33          # '!'
+    je have_bang
+    inc r11
+    jmp scan_bang
+
+have_bang:
+    mov r14, rsi                    # r14 = input end
+    lea r15, [r11 + 1]              # r15 = input cursor (after '!')
+    sub r11, r13                    # offset of '!'
+    mov r9, r11                     # r9 = program end offset
+    jmp bracket_pass
+
+no_bang:
+    mov r14, rsi                    # input end
+                                    # r15 = rsi already: input cursor == end (empty input)
+    mov r9, rsi
+    sub r9, r13                     # program end offset = whole input
+    # fall through
+
+    # ---------------- bracket check + jump table ----------------
+    # jumptab[i] = offset of the instruction this bracket continues at:
+    #   for '[' at i (matching ']' at j): j+1
+    #   for ']' at i (matching '[' at k): k+1
+bracket_pass:
+    lea r11, [rip + brstack]        # r11 = bracket stack base
+    mov r12, r11                    # r12 = bracket stack top
+    xor ecx, ecx                    # rcx = current program offset
+bscan:
+    cmp rcx, r9
+    jae bdone
+    movzx edx, byte ptr [r13 + rcx]
+    cmp dl, 91                      # '['
+    je b_open
+    cmp dl, 93                      # ']'
+    je b_close
+    inc rcx
+    jmp bscan
+b_open:
+    mov dword ptr [r12], ecx        # push '[' offset
+    add r12, 4
+    inc rcx
+    jmp bscan
+b_close:
+    cmp r12, r11
+    je unbalanced                   # ']' with no open '['
+    sub r12, 4
+    mov eax, dword ptr [r12]        # offset of matching '['
+    lea edi, [rcx + 1]
+    mov dword ptr [jumptab + rax*4], edi    # '[' continues after ']'
+    lea edi, [rax + 1]
+    mov dword ptr [jumptab + rcx*4], edi    # ']' continues after '['
+    inc rcx
+    jmp bscan
+bdone:
+    cmp r12, r11
+    jne unbalanced                  # unclosed '[' remains
+    # fall through
+
+    # ---------------- run the program ----------------
+    # rbx = pc offset, r13 = program base, r9 = program end offset
+    # rbp = pointer to current tape cell, r12 = output cursor,
+    # r10 = output end, r15/r14 = input cursor/end
+    lea rbp, [rip + tape]
+    lea r12, [rip + outbuf]
+    lea r10, [rip + outbuf_end]
+    xor ebx, ebx
+run_loop:
+    cmp rbx, r9
+    jae run_done
+    movzx edx, byte ptr [r13 + rbx]
+    inc rbx                         # pc advances past this command
+    cmp dl, 62                      # '>'
+    je cmd_gt
+    cmp dl, 60                      # '<'
+    je cmd_lt
+    cmp dl, 43                      # '+'
+    je cmd_plus
+    cmp dl, 45                      # '-'
+    je cmd_minus
+    cmp dl, 46                      # '.'
+    je cmd_dot
+    cmp dl, 44                      # ','
+    je cmd_comma
+    cmp dl, 91                      # '['
+    je cmd_lbr
+    cmp dl, 93                      # ']'
+    je cmd_rbr
+next_cmd:
+    jmp run_loop                    # any other byte: comment
+
+cmd_gt:
+    inc rbp
+    jmp next_cmd
+cmd_lt:
+    dec rbp
+    jmp next_cmd
+cmd_plus:
+    inc byte ptr [rbp]
+    jmp next_cmd
+cmd_minus:
+    dec byte ptr [rbp]
+    jmp next_cmd
+cmd_dot:
+    movzx eax, byte ptr [rbp]
+    mov [r12], al
+    inc r12
+    cmp r12, r10
+    jb next_cmd
+    # output buffer full: flush it
+    mov eax, SYS_write
+    mov edi, 1
+    lea rsi, [rip + outbuf]
+    mov rdx, OUT_CAP
+    syscall
+    lea r12, [rip + outbuf]
+    jmp next_cmd
+cmd_comma:
+    cmp r15, r14
+    jae cmd_comma_zero              # program input exhausted
+    movzx eax, byte ptr [r15]
+    inc r15
+    mov [rbp], al
+    jmp next_cmd
+cmd_comma_zero:
+    mov byte ptr [rbp], 0
+    jmp next_cmd
+cmd_lbr:
+    cmp byte ptr [rbp], 0
+    jne next_cmd                    # fall into the loop
+    # rbx was the ']' index + 1 when fetched, so base index = rbx - 1
+    mov ebx, dword ptr [jumptab + rbx*4 - 4]
+    jmp run_loop
+cmd_rbr:
+    cmp byte ptr [rbp], 0
+    je next_cmd                     # loop finished
+    mov ebx, dword ptr [jumptab + rbx*4 - 4]
+    jmp run_loop                    # repeat loop body (after its '[')
+
+run_done:
+    lea rsi, [rip + outbuf]
+    mov rdx, r12
+    sub rdx, rsi                    # bytes not yet flushed
+    jz exit_ok
+    mov eax, SYS_write
+    mov edi, 1
+    syscall
+exit_ok:
+    xor edi, edi                    # status 0
+    mov eax, SYS_exit
+    syscall
+
+unbalanced:
+    mov edi, 1                      # status 1, nothing printed
+    mov eax, SYS_exit
+    syscall
+```

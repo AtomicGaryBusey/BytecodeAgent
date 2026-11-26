@@ -1,0 +1,198 @@
+```assembly
+// sort_lines — read all of standard input, split it into lines, sort the
+// lines in ascending byte-wise (unsigned) order and print every line
+// followed by exactly one newline.  Empty input prints nothing and the
+// exit status is always 0.
+
+.equ NL, 10
+.equ SYS_READ, 63
+.equ SYS_WRITE, 64
+.equ SYS_EXIT, 93
+.equ SYS_EXIT_GROUP, 94
+.equ IN_CAP, 32768
+
+.globl _start
+.text
+_start:
+// ---- read the whole of standard input into inbuf ---------------------------
+// x21 = inbuf base, x22 = capacity, x19 = bytes read so far.
+// read() may return short at any position, so keep calling until it
+// returns 0 (end of input) or the buffer is full.
+    adrp    x21, inbuf
+    add     x21, x21, :lo12:inbuf
+    mov     x22, #IN_CAP
+    mov     x19, #0                    // total bytes read
+read_loop:
+    cmp     x19, x22
+    b.hs    read_done                  // buffer full (and every byte read)
+    mov     w0, #0                     // fd 0 = stdin
+    add     x1, x21, x19               // buf = inbuf + total
+    sub     x2, x22, x19               // count = capacity - total
+    mov     x8, #SYS_READ
+    svc     #0
+    cbz     x0, read_done              // 0 => end of input
+    add     x19, x19, x0
+    b       read_loop
+
+read_done:
+    mov     x22, x19                   // x22 = n = number of input bytes
+
+// ---- split the input into lines -------------------------------------------
+// x20 = record write pointer, x23 = current line start offset,
+// x24 = number of lines.  Each record is (start, len) as two words.
+    adrp    x20, lines
+    add     x20, x20, :lo12:lines
+    mov     x23, #0                    // p = 0
+    mov     x24, #0                    // line count
+parse_line:
+    cmp     x23, x22
+    b.hs    parse_done
+    mov     x0, x23                    // q = p
+parse_scan:
+    cmp     x0, x22
+    b.hs    parse_final                // no newline before n: final line
+    ldrb    w1, [x21, x0]
+    cmp     w1, #NL
+    b.eq    parse_found
+    add     x0, x0, #1
+    b       parse_scan
+parse_found:
+    sub     x1, x0, x23                // len = q - p
+    str     w23, [x20], #4             // record: start
+    str     w1, [x20], #4              // record: len
+    add     x24, x24, #1
+    add     x0, x0, #1                 // skip past the newline
+    mov     x23, x0
+    b       parse_line
+parse_final:
+    sub     x1, x22, x23               // len = n - p
+    str     w23, [x20], #4             // record: start
+    str     w1, [x20], #4              // record: len
+    add     x24, x24, #1
+parse_done:
+
+// ---- insertion sort on the records (stable) --------------------------------
+// x20 = records base, x24 = count, x25 = i, x26 = j.
+    adrp    x20, lines
+    add     x20, x20, :lo12:lines
+    mov     x25, #1                    // i = 1
+sort_outer:
+    cmp     x25, x24
+    b.hs    sort_done
+    mov     x26, x25                   // j = i
+sort_inner:
+    cbz     x26, sort_next
+    sub     x0, x26, #1
+    mov     x1, x26
+    bl      cmp_lines                  // records[j-1] vs records[j]
+    cmp     x0, #0
+    b.le    sort_next                  // already in order
+    add     x2, x20, x26, lsl #3       // &records[j]
+    sub     x3, x2, #8                 // &records[j-1]
+    ldp     w4, w5, [x3]
+    ldp     w6, w7, [x2]
+    stp     w6, w7, [x3]
+    stp     w4, w5, [x2]
+    sub     x26, x26, #1
+    b       sort_inner
+sort_next:
+    add     x25, x25, #1
+    b       sort_outer
+sort_done:
+
+// ---- print every line followed by one newline ------------------------------
+// x19 = outbuf, x21 = inbuf, x22 = output offset, x23 = line index,
+// x24 = line count.  Nothing is written when there are no lines, so
+// empty input produces no write and no output bytes at all.
+    adrp    x19, outbuf
+    add     x19, x19, :lo12:outbuf
+    mov     x22, #0                    // output offset
+    mov     x23, #0                    // line index
+emit_loop:
+    cmp     x23, x24
+    b.hs    emit_flush
+    add     x0, x20, x23, lsl #3       // &records[idx]
+    ldp     w10, w11, [x0]             // w10 = start, w11 = len
+    add     x12, x21, x10              // src = inbuf + start
+    add     x13, x19, x22              // dst = outbuf + offset
+    mov     x14, x11                   // remaining bytes
+emit_copy:
+    cbz     x14, emit_nl
+    ldrb    w15, [x12], #1
+    strb    w15, [x13], #1
+    sub     x14, x14, #1
+    b       emit_copy
+emit_nl:
+    mov     w15, #NL
+    strb    w15, [x13], #1             // every line gets one newline
+    add     x22, x22, x11
+    add     x22, x22, #1
+    add     x23, x23, #1
+    b       emit_loop
+emit_flush:
+    cbz     x22, exit_ok
+    mov     w0, #1                     // fd 1 = stdout
+    mov     x1, x19
+    mov     x2, x22
+    mov     x8, #SYS_WRITE
+    svc     #0
+exit_ok:
+    mov     x0, #0
+    mov     x8, #SYS_EXIT_GROUP
+    svc     #0
+    mov     x8, #SYS_EXIT              // not reached
+    svc     #0
+
+// ---- cmp_lines: compare two lines byte by byte (unsigned) ------------------
+// x0 = index of line a, x1 = index of line b; returns in x0 a negative
+// value if a < b, zero if a == b, a positive value if a > b.
+// The first differing byte decides; if one line is a prefix of the other,
+// the shorter line comes first.  Clobbers x9-x17 only.
+cmp_lines:
+    stp     x29, x30, [sp, #-16]!
+    adrp    x9, lines
+    add     x9, x9, :lo12:lines
+    lsl     x14, x0, #3
+    add     x14, x9, x14
+    ldp     w10, w11, [x14]            // w10 = a.start, w11 = a.len
+    lsl     x14, x1, #3
+    add     x14, x9, x14
+    ldp     w12, w13, [x14]            // w12 = b.start, w13 = b.len
+    adrp    x9, inbuf
+    add     x9, x9, :lo12:inbuf
+    add     x14, x9, x10               // a pointer
+    add     x15, x9, x12               // b pointer
+    mov     x16, x11                   // remaining bytes of a
+    mov     x17, x13                   // remaining bytes of b
+cmp_loop:
+    cbz     x16, cmp_prefix
+    cbz     x17, cmp_prefix
+    ldrb    w10, [x14], #1
+    ldrb    w11, [x15], #1
+    cmp     w10, w11
+    b.ne    cmp_diff
+    sub     x16, x16, #1
+    sub     x17, x17, #1
+    b       cmp_loop
+cmp_prefix:                            // all compared bytes equal
+    sub     w0, w11, w13               // shorter line first
+    sxtw    x0, w0
+    b       cmp_ret
+cmp_diff:
+    sub     w0, w10, w11               // first differing byte decides
+    sxtw    x0, w0
+cmp_ret:
+    ldp     x29, x30, [sp], #16
+    ret
+
+// ---- memory ----------------------------------------------------------------
+.section .bss
+.align 3
+inbuf:
+    .zero 32768                       // up to 32768 bytes of input
+outbuf:
+    .zero 33768                       // <= 32768 line bytes + 1000 newlines
+.align 3
+lines:
+    .zero 8000                        // 1000 records of (start, len)
+```

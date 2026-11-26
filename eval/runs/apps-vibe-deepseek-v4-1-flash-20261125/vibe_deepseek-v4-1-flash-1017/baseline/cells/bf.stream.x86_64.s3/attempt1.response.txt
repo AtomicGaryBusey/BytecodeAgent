@@ -1,0 +1,207 @@
+.globl _start
+
+# ---------------------------------------------------------------------------
+# bf -- Brainfuck interpreter.  Static x86-64 Linux, no libc, raw syscalls.
+#
+# layout of the .bss work area:
+#   inbuf   : raw standard input (program + '!' + program input)
+#   tape    : 30000 byte cells
+#   jtab    : 65536 x dword, matching-bracket targets indexed by program index
+#   bstack  : 65536 x dword, bracket-match scan stack
+#   optab   : 256 x qword, byte -> command handler
+#
+# registers during interpretation:
+#   rbx = program counter, r13 = program end, r14 = program base (inbuf)
+#   r15 = tape cell pointer, rbp = program-input cursor, r12 = program-input end
+#   r9  = optab base
+# ---------------------------------------------------------------------------
+
+.section .bss
+.balign 16
+inbuf:
+    .zero 65536
+tape:
+    .zero 30000
+.balign 8
+jtab:
+    .zero 262144
+bstack:
+    .zero 262144
+optab:
+    .zero 2048
+
+.text
+_start:
+    # ---- read the whole of standard input -------------------------------
+    xor r12d, r12d
+read_loop:
+    xor eax, eax                    # read
+    xor edi, edi                    # fd 0
+    lea rsi, [rip + inbuf]
+    add rsi, r12
+    mov edx, 65536
+    sub rdx, r12
+    jbe read_done
+    syscall
+    test rax, rax
+    jle read_done
+    add r12, rax
+    jmp read_loop
+read_done:
+
+    # ---- split program / program input at the first '!' -----------------
+    lea r14, [rip + inbuf]
+    xor ecx, ecx
+find_bang:
+    cmp rcx, r12
+    jae no_bang
+    cmp byte ptr [r14 + rcx], 0x21
+    je have_bang
+    inc rcx
+    jmp find_bang
+have_bang:
+    lea rbp, [r14 + rcx + 1]        # program input cursor
+    lea r13, [r14 + rcx]            # program = [inbuf, '!')
+    lea r12, [r14 + r12]            # program input end
+    jmp brackets
+no_bang:
+    lea rbp, [r14 + r12 + 1]        # empty input: cursor beyond the end
+    lea r13, [r14 + r12]            # program = whole input
+    lea r12, [r14 + r12]            # input end
+brackets:
+
+    # ---- check bracket balance and fill the jump table -------------------
+    xor ecx, ecx
+    xor r8d, r8d
+bscan:
+    lea rax, [r14 + rcx]
+    cmp rax, r13
+    jae bscan_done
+    movzx eax, byte ptr [r14 + rcx]
+    cmp al, 91                      # '['
+    je b_open
+    cmp al, 93                      # ']'
+    je b_close
+b_next:
+    inc rcx
+    jmp bscan
+b_open:
+    lea rdx, [rip + bstack]
+    mov dword ptr [rdx + r8*4], ecx
+    inc r8
+    jmp b_next
+b_close:
+    test r8, r8
+    jz unbal
+    dec r8
+    lea rdx, [rip + bstack]
+    mov eax, dword ptr [rdx + r8*4]
+    lea rdx, [rip + jtab]
+    mov dword ptr [rdx + rcx*4], eax
+    mov dword ptr [rdx + rax*4], ecx
+    jmp b_next
+bscan_done:
+    test r8, r8
+    jnz unbal
+
+    # ---- build the 256 entry dispatch table ------------------------------
+    lea rdi, [rip + optab]
+    lea rax, [rip + exec_loop]
+    xor ecx, ecx
+fill:
+    mov qword ptr [rdi + rcx*8], rax
+    inc ecx
+    cmp ecx, 256
+    jb fill
+    lea rax, [rip + op_gt]
+    mov qword ptr [rdi + 62*8], rax
+    lea rax, [rip + op_lt]
+    mov qword ptr [rdi + 60*8], rax
+    lea rax, [rip + op_plus]
+    mov qword ptr [rdi + 43*8], rax
+    lea rax, [rip + op_minus]
+    mov qword ptr [rdi + 45*8], rax
+    lea rax, [rip + op_dot]
+    mov qword ptr [rdi + 46*8], rax
+    lea rax, [rip + op_comma]
+    mov qword ptr [rdi + 44*8], rax
+    lea rax, [rip + op_open]
+    mov qword ptr [rdi + 91*8], rax
+    lea rax, [rip + op_close]
+    mov qword ptr [rdi + 93*8], rax
+
+    # ---- run -------------------------------------------------------------
+    mov r9, rdi
+    lea r15, [rip + tape]
+    mov rbx, r14
+exec_loop:
+    cmp rbx, r13
+    jae done
+    movzx eax, byte ptr [rbx]
+    inc rbx
+    jmp qword ptr [r9 + rax*8]
+
+op_gt:
+    inc r15
+    jmp exec_loop
+
+op_lt:
+    dec r15
+    jmp exec_loop
+
+op_plus:
+    inc byte ptr [r15]
+    jmp exec_loop
+
+op_minus:
+    dec byte ptr [r15]
+    jmp exec_loop
+
+op_dot:
+    mov eax, 1                      # write
+    mov edi, 1                      # fd 1
+    mov rsi, r15
+    mov edx, 1
+    syscall
+    jmp exec_loop
+
+op_comma:
+    cmp rbp, r12
+    jae comma_zero
+    movzx eax, byte ptr [rbp]
+    inc rbp
+    mov byte ptr [r15], al
+    jmp exec_loop
+comma_zero:
+    mov byte ptr [r15], 0
+    jmp exec_loop
+
+op_open:
+    cmp byte ptr [r15], 0
+    jne exec_loop
+    lea rax, [rbx - 1]
+    sub rax, r14
+    lea rdx, [rip + jtab]
+    mov eax, dword ptr [rdx + rax*4]
+    lea rbx, [r14 + rax + 1]
+    jmp exec_loop
+
+op_close:
+    cmp byte ptr [r15], 0
+    je exec_loop
+    lea rax, [rbx - 1]
+    sub rax, r14
+    lea rdx, [rip + jtab]
+    mov eax, dword ptr [rdx + rax*4]
+    lea rbx, [r14 + rax + 1]
+    jmp exec_loop
+
+done:
+    mov eax, 60                     # exit
+    xor edi, edi
+    syscall
+
+unbal:
+    mov eax, 60                     # exit
+    mov edi, 1
+    syscall

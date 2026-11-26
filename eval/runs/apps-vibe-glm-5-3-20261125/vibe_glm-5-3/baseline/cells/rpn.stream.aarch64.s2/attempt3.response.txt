@@ -1,0 +1,303 @@
+```asm
+// rpn: RPN calculator, AArch64 Linux, freestanding (no libc)
+// Reads all of stdin, evaluates one expression per line, prints result or error.
+//
+// Fix over previous attempt: print_num did not initialise the sign flag (x26)
+// before its zero / positive fast paths, so leftover non-zero values from the
+// evaluator made 0 print as "-0". The sign flag is now cleared on entry.
+
+.text
+.globl _start
+
+_start:
+    adrp x24, vals
+    add  x24, x24, :lo12:vals    // x24 = value stack base
+    adrp x19, inbuf
+    add  x19, x19, :lo12:inbuf   // x19 = input buffer base
+    mov  x25, #0                 // x25 = bytes read so far
+
+read_loop:
+    cmp  x25, #65536
+    b.eq read_done
+    mov  x2, #65536
+    sub  x2, x2, x25             // remaining capacity
+    add  x1, x19, x25            // destination
+    mov  x0, #0                  // fd 0
+    mov  x8, #63                 // read
+    svc  #0
+    cmp  x0, #0
+    b.le read_done               // 0 (or unexpected <=0) = end of input
+    add  x25, x25, x0
+    b    read_loop
+read_done:
+    add  x20, x19, x25           // x20 = input end
+    // x19 = input cursor
+
+main_loop:
+    cmp  x19, x20
+    b.eq prog_exit
+
+    mov  x25, x19                // scan for newline
+nl_scan:
+    cmp  x25, x20
+    b.eq nl_absent
+    ldrb w0, [x25]
+    cmp  w0, #10
+    b.eq nl_present
+    add  x25, x25, #1
+    b    nl_scan
+nl_present:
+    mov  x23, x25                // line end
+    add  x22, x25, #1            // next line start
+    b    eval_line
+nl_absent:
+    mov  x23, x20                // final line without newline
+    mov  x22, x20
+
+eval_line:
+    mov  x21, #0                 // x21 = stack depth
+    mov  x28, x19               // x28 = token cursor
+tok_skip:
+    cmp  x28, x23
+    b.eq tok_done_all
+    ldrb w0, [x28]
+    cmp  w0, #0x20
+    b.eq tok_skip_adv
+    cmp  w0, #0x09
+    b.eq tok_skip_adv
+    b    token_start
+tok_skip_adv:
+    add  x28, x28, #1
+    b    tok_skip
+token_start:
+    mov  x26, x28                // find token end
+tok_end_scan:
+    cmp  x26, x23
+    b.eq classify
+    ldrb w0, [x26]
+    cmp  w0, #0x20
+    b.eq classify
+    cmp  w0, #0x09
+    b.eq classify
+    add  x26, x26, #1
+    b    tok_end_scan
+
+classify:
+    sub  x27, x26, x28           // token length
+    cmp  x27, #1
+    b.ne multi_char
+    ldrb w0, [x28]
+    cmp  w0, #0x2B               // '+'
+    b.eq op_add
+    cmp  w0, #0x2A               // '*'
+    b.eq op_mul
+    cmp  w0, #0x2F               // '/'
+    b.eq op_div
+    cmp  w0, #0x25               // '%'
+    b.eq op_mod
+    cmp  w0, #0x2D               // '-'
+    b.eq op_sub
+    sub  w0, w0, #0x30           // digit?
+    cmp  w0, #9
+    b.hi line_error
+    b    push_val                // single digit literal (x0 = 0..9)
+
+multi_char:
+    cmp  x27, #19
+    b.hi line_error              // >19 chars: cannot be a valid literal
+    ldrb w0, [x28]
+    mov  x25, #0                 // sign flag
+    cmp  w0, #0x2D
+    b.ne no_sign
+    mov  x25, #1
+no_sign:
+    cmp  x27, #18
+    b.ls parse_lit
+    cbz  x25, line_error         // 19 chars but no '-': too many digits
+parse_lit:
+    add  x27, x28, x25           // first digit position
+    mov  x0, #0                  // accumulator
+lit_loop:
+    cmp  x27, x26
+    b.eq lit_done
+    ldrb w1, [x27]
+    sub  w1, w1, #0x30
+    cmp  w1, #9
+    b.hi line_error
+    mov  x2, #10
+    mul  x0, x0, x2
+    add  x0, x0, x1
+    add  x27, x27, #1
+    b    lit_loop
+lit_done:
+    cbz  x25, push_val
+    neg  x0, x0
+push_val:
+    str  x0, [x24, x21, lsl #3]
+    add  x21, x21, #1
+next_tok:
+    mov  x28, x26
+    b    tok_skip
+
+op_add:
+    cmp  x21, #2
+    b.lo line_error
+    sub  x21, x21, #2
+    add  x27, x21, #1
+    ldr  x1, [x24, x21, lsl #3]   // a
+    ldr  x2, [x24, x27, lsl #3]   // b
+    add  x0, x1, x2
+    b    op_result
+op_sub:
+    cmp  x21, #2
+    b.lo line_error
+    sub  x21, x21, #2
+    add  x27, x21, #1
+    ldr  x1, [x24, x21, lsl #3]
+    ldr  x2, [x24, x27, lsl #3]
+    sub  x0, x1, x2
+    b    op_result
+op_mul:
+    cmp  x21, #2
+    b.lo line_error
+    sub  x21, x21, #2
+    add  x27, x21, #1
+    ldr  x1, [x24, x21, lsl #3]
+    ldr  x2, [x24, x27, lsl #3]
+    mul  x0, x1, x2
+    b    op_result
+op_div:
+    cmp  x21, #2
+    b.lo line_error
+    sub  x21, x21, #2
+    add  x27, x21, #1
+    ldr  x1, [x24, x21, lsl #3]
+    ldr  x2, [x24, x27, lsl #3]
+    cbz  x2, line_error
+    movn x27, #0                  // -1
+    cmp  x2, x27
+    b.ne do_div
+    movz x27, #0x8000, lsl #48    // INT64_MIN
+    cmp  x1, x27
+    b.eq line_error
+do_div:
+    sdiv x0, x1, x2
+    b    op_result
+op_mod:
+    cmp  x21, #2
+    b.lo line_error
+    sub  x21, x21, #2
+    add  x27, x21, #1
+    ldr  x1, [x24, x21, lsl #3]
+    ldr  x2, [x24, x27, lsl #3]
+    cbz  x2, line_error
+    movn x27, #0
+    cmp  x2, x27
+    b.ne do_mod
+    movz x27, #0x8000, lsl #48
+    cmp  x1, x27
+    b.eq line_error
+do_mod:
+    sdiv x3, x1, x2
+    msub x0, x3, x2, x1           // a - (a/b)*b
+    b    op_result
+op_result:
+    str  x0, [x24, x21, lsl #3]
+    add  x21, x21, #1
+    b    next_tok
+
+tok_done_all:
+    cmp  x21, #1
+    b.ne line_error
+    ldr  x0, [x24]
+    bl   print_num
+    b    line_next
+line_error:
+    adrp x1, errmsg
+    add  x1, x1, :lo12:errmsg
+    mov  x2, #6
+    bl   wr
+line_next:
+    mov  x19, x22
+    b    main_loop
+
+prog_exit:
+    mov  x0, #0
+    mov  x8, #93                 // exit
+    svc  #0
+
+// wr: write all x2 bytes from x1 to stdout; clobbers x0,x1,x2,x8
+wr:
+1:  cmp  x2, #0
+    b.eq 2f
+    mov  x0, #1
+    mov  x8, #64                 // write
+    svc  #0
+    cmp  x0, #0
+    b.le 2f
+    add  x1, x1, x0
+    sub  x2, x2, x0
+    b    1b
+2:  ret
+
+// print_num: print x0 in decimal followed by newline.
+// The sign flag (x26) is cleared FIRST, so a zero result never
+// inherits a stale non-zero flag from the evaluator.
+// x30 is saved/restored because bl wr clobbers it.
+// Clobbers x1, x2, x3, x25, x26, x27 (none live across a line's output).
+print_num:
+    stp  x30, xzr, [sp, #-16]!
+    mov  x26, #0                  // sign flag = 0
+    adrp x25, outbuf_end
+    add  x25, x25, :lo12:outbuf_end
+    cbz  x0, pn_zero
+    tbz  x0, #63, pn_digits
+    mov  x26, #1
+    neg  x0, x0                   // INT64_MIN wraps to itself; unsigned loop still works
+    b    pn_digits
+pn_zero:
+    sub  x25, x25, #1
+    mov  w3, #0x30
+    strb w3, [x25]
+    b    pn_sign
+pn_digits:
+    mov  x27, #10
+pn_dl:
+    udiv x2, x0, x27
+    msub x3, x2, x27, x0
+    mov  x0, x2
+    add  w3, w3, #0x30
+    sub  x25, x25, #1
+    strb w3, [x25]
+    cbnz x0, pn_dl
+pn_sign:
+    cbz  x26, pn_emit
+    sub  x25, x25, #1
+    mov  w3, #0x2D
+    strb w3, [x25]
+pn_emit:
+    adrp x27, outbuf_end
+    add  x27, x27, :lo12:outbuf_end
+    sub  x2, x27, x25             // length
+    mov  x1, x25
+    bl   wr
+    adrp x1, nlb
+    add  x1, x1, :lo12:nlb
+    mov  x2, #1
+    bl   wr
+    ldp  x30, xzr, [sp], #16
+    ret
+
+.section .rodata
+errmsg: .ascii "error\n"
+nlb:    .byte 10
+
+.bss
+.balign 8
+inbuf:      .space 65536
+.balign 8
+vals:       .space 524288
+.balign 8
+outbuf:     .space 32
+outbuf_end:
+```

@@ -30,6 +30,19 @@ Release notes 0.160.1-0.167.0 read: `cli_daybreak` (automatic Cyber routing) and
 `api_key_cyber_access_programs` are on by default since 0.163.0 and are disabled here like every other
 default-on feature (enabled_features); the 1 MiB model_catalog_json limit is gone (0.166.0).
 
+Re-audited on codex 0.171.0 (2026-11-22; gpt-6.2-sol, added to the catalog in 0.171.0) with the request
+recorder (eval/audits/codex-0.171.0-20261122): no `tools` field, `tool_choice: auto`, `parallel_tool_calls:
+false`; for GPT-6.2 there is NO top-level `instructions` field: SYSTEM_PROMPT is the first input item, a
+`developer` message (byte-identical), followed by the prompt as the only `user` message (66 input tokens). This
+matters because from GPT-6.2 the API treats `instructions` as a turn-scoped developer message appended AFTER the
+input (OpenAI's "keep the prefix unchanged" guide); Codex does not use it, so our system prompt still leads.
+New request fields: `reasoning.context: "all_turns"` and `text.verbosity: "low"` (the catalog default). The
+response names the served model `gpt-6.2-sol`, `input_transformations` is empty (no reasoning item dropped),
+and a new `response.metadata` event carries only moderation flags. 0.171.0 compresses request bodies (zstd) and
+prefers a WebSocket transport (the recorder captured the HTTPS fallback; the per-call input-token bound guards
+the WebSocket path). Release notes 0.168.0-0.171.0 read: new default-on features are tool features, all off
+here (enabled_features), and no tool reached the request.
+
 The model's catalog entry is taken from the CLI itself (`codex debug models`: the live catalog the
 CLI would use), stripped of every tool-bearing field and passed back as an authoritative
 `model_catalog_json`, so reasoning effort, verbosity, service tier and wire format stay the CLI's own
@@ -195,7 +208,8 @@ CODEX_PINNED_EFFORT = {"gpt-6-astra": "low", "gpt-daybreak-blue-latest": "low", 
                        "gpt-6-sol": "medium", "gpt-5.5": "medium",
                        "gpt-5.6-luna": "medium", "gpt-5.6-terra": "medium",
                        "gpt-6.1-terra": "low", "gpt-6.1-sol": "low",
-                       "gpt-5.6-sol": "low"}  # live catalog default_reasoning_level, read 2026-11-11
+                       "gpt-5.6-sol": "low",  # live catalog default_reasoning_level, read 2026-11-11
+                       "gpt-6.2-sol": "low", "gpt-6.2-astra": "low"}  # the same, read 2026-11-22 (codex 0.171.0)
 
 
 class CodexSubject(CliSubject):
@@ -206,7 +220,7 @@ class CodexSubject(CliSubject):
     binary_name = "codex"
     stdin_prompt = True  # an oversized prompt goes on stdin (CliSubject.prompt_on_stdin)
     efforts = ("low", "medium", "high", "xhigh", "max", "ultra")  # models_cache.json; luna has no ultra
-    audited_versions = ("0.157.1", "0.160.0", "0.167.0")
+    audited_versions = ("0.157.1", "0.160.0", "0.167.0", "0.171.0")
     streams_text = False
     home_files = ("auth.json",)
     home_required = ("auth.json",)

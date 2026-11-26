@@ -1,5 +1,5 @@
-"""Paired same-model comparisons on the 224 function cells: one model at two reasoning efforts, or served two ways
-(host, serving tier). Each pair is the same cells, first attempt, exact McNemar. The `effort-study` run directories
+"""Paired same-model comparisons, mostly on the 224 function cells: one model at two reasoning efforts, or served two
+ways (host, serving tier); the GPT-6.2 effort ladder pairs the 96 app cells and the 16 hex-program cells instead. Each pair is the same cells, first attempt, exact McNemar. The `effort-study` run directories
 are excluded from every other table. Run from the repo root: .venv/bin/python eval/effort_tables.py"""
 import glob
 import json
@@ -25,7 +25,20 @@ PAIRS = [  # (group, label A, run dir A, label B, run dir B)
      "the same, 2026-11-13", "long-s2-grok-4.7-20261113"),
     ("Second sample (long battery)", "Grok 4.6, 2026-09-29", "grok-r3-20260929-164507/grok_grok-4.6",
      "the same, 2026-11-13", "long-s2-grok-4.6-20261113"),
+    ("Second sample (long battery)", "Codex GPT-6 Astra, 2026-09-29", "vendors-r2-20260929-080743/codex_gpt-6-astra",
+     "the same, 2026-11-21", "long-s2-gpt-6-astra-20261121"),
+    ("Second sample (long battery)", "Codex GPT-6 Sol, 2026-09-29", "codex-r3-20260929-164507/codex_gpt-6-sol",
+     "the same, 2026-11-21", "long-s2-gpt-6-sol-20261121"),
 ]
+# GPT-6.2 effort ladder (user 2026-11-23): `low` (the pinned catalog default, the main-table rows) against `medium`
+# and `high`, on hex programs (16 cells) and apps (96 cells), where `low` leaves room; at `low` both already pass
+# 52-53 of the 54 long-battery cells, so the function batteries were not re-run.
+for _m in ("Sol", "Astra"):
+    for _b, _bl in (("apps-hex", "hex programs"), ("apps", "apps")):
+        for _e in ("medium", "high"):
+            PAIRS.append((f"Effort ({_bl})", f"Codex GPT-6.2 {_m}, `low` (default)",
+                          f"{_b}-codex-gpt-6.2-{_m.lower()}-20261122", f"the same, `{_e}`, {_bl}",
+                          f"{_b}-effort-study-gpt-6.2-{_m.lower()}-{_e}-20261123"))
 
 
 def load(rd):
@@ -68,13 +81,15 @@ for group, la, da, lb, db in PAIRS:
     by = {}
     for k in ks:
         if bool(ca[k]["pass_at_1"]) != bool(cb[k]["pass_at_1"]):
-            b = ca[k]["battery"]; by.setdefault(b, [0, 0]); by[b][0 if ca[k]["pass_at_1"] else 1] += 1
+            b = ca[k]["battery"]
+            b = "hexprog" if b == "apps" and ".hex." in k else b
+            by.setdefault(b, [0, 0]); by[b][0 if ca[k]["pass_at_1"] else 1] += 1
     detail.append((la, lb, by, sa[3], sb[3]))
 print()
 print("Where the disagreeing cells fall (only A passed / only B passed, by battery) and the effort each run recorded:")
 print()
-print("| A | B | Round 1 | Round 2 | Long | Adversarial | Recorded effort A | Recorded effort B |")
-print("|---|---|---|---|---|---|---|---|")
+print("| A | B | Round 1 | Round 2 | Long | Adversarial | Apps | Hex programs | Recorded effort A | Recorded effort B |")
+print("|---|---|---|---|---|---|---|---|---|---|")
 for la, lb, by, ea, eb in detail:
-    print(f"| {la} | {lb} | " + " | ".join(f"{by.get(b, [0, 0])[0]} / {by.get(b, [0, 0])[1]}" for b in ("round1", "round2", "long", "adversarial"))
+    print(f"| {la} | {lb} | " + " | ".join(f"{by.get(b, [0, 0])[0]} / {by.get(b, [0, 0])[1]}" for b in ("round1", "round2", "long", "adversarial", "apps", "hexprog"))
           + f" | {ea} | {eb} |")

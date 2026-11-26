@@ -1,0 +1,269 @@
+```asm
+// sort_lines: read stdin, print lines sorted byte-wise ascending, exit 0.
+// AArch64 (ARMv8-A, little-endian), freestanding, Linux syscalls only.
+
+.equ INBUFSZ, 32768          // maximum input size
+.equ MAXLINES, 1000          // maximum number of lines
+
+.text
+.globl _start
+
+_start:
+    // ---------------- read all of standard input into inbuf ----------------
+    adrp   x20, inbuf
+    add    x20, x20, :lo12:inbuf
+    mov    x19, #0                       // total bytes read so far
+read_loop:
+    mov    x2, #INBUFSZ
+    sub    x2, x2, x19                   // bytes still free in inbuf
+    cbz    x2, read_done                 // buffer full: nothing more to do
+    mov    x0, #0                       // fd 0
+    add    x1, x20, x19                  // next free position
+    mov    x8, #63                       // read
+    svc    #0
+    cbz    x0, read_done                 // 0 = end of input
+    add    x19, x19, x0
+    b      read_loop
+read_done:
+
+    // ---------------- split input into lines ----------------
+    adrp   x21, lines
+    add    x21, x21, :lo12:lines
+    mov    x22, #0                       // number of lines
+    mov    x23, #0                       // scan index
+    mov    x24, #0                       // start offset of current line
+scan_loop:
+    cmp    x23, x19
+    b.hs   scan_done
+    ldrb   w0, [x20, x23]
+    add    x23, x23, #1
+    cmp    w0, #10
+    b.ne   scan_loop
+    // newline at x23-1: line is [x24, x23-1)
+    sub    x1, x23, #1
+    sub    x1, x1, x24                   // length
+    add    x2, x21, x22, lsl #3          // &lines[count]
+    str    w24, [x2]                     // offset
+    str    w1, [x2, #4]                  // length
+    add    x22, x22, #1
+    mov    x24, x23                      // next line starts here
+    b      scan_loop
+scan_done:
+    cmp    x24, x19
+    b.eq   no_final                      // no unterminated remainder
+    sub    x1, x19, x24                  // length of final line
+    add    x2, x21, x22, lsl #3
+    str    w24, [x2]
+    str    w1, [x2, #4]
+    add    x22, x22, #1
+no_final:
+    mov    x19, x22                      // x19 = line count
+
+    // ---------------- build index array idx[i] = i ----------------
+    adrp   x22, idx
+    add    x22, x22, :lo12:idx
+    adrp   x23, tmp
+    add    x23, x23, :lo12:tmp
+    mov    x26, #0
+init_idx_loop:
+    cmp    x26, x19
+    b.hs   init_idx_done
+    str    w26, [x22, x26, lsl #2]
+    add    x26, x26, #1
+    b      init_idx_loop
+init_idx_done:
+
+    // ---------------- bottom-up merge sort of idx ----------------
+    mov    x24, #1                       // width
+width_loop:
+    cmp    x24, x19
+    b.hs   width_done
+    mov    x25, #0                       // lo
+chunk_loop:
+    cmp    x25, x19
+    b.hs   chunk_done
+    add    x26, x25, x24                 // mid = lo + width
+    cmp    x26, x19
+    b.lo   have_mid
+    mov    x26, x19
+have_mid:
+    lsl    x27, x24, #1
+    add    x27, x27, x25                 // hi = lo + 2*width
+    cmp    x27, x19
+    b.lo   have_hi
+    mov    x27, x19
+have_hi:
+    mov    w0, w25
+    mov    w1, w26
+    mov    w2, w27
+    bl     merge_range
+    mov    x25, x27                      // lo = hi
+    b      chunk_loop
+chunk_done:
+    lsl    x24, x24, #1
+    b      width_loop
+width_done:
+
+    // ---------------- print sorted lines, each followed by newline ----------------
+    adrp   x24, nl
+    add    x24, x24, :lo12:nl
+    mov    x26, #0
+out_loop:
+    cmp    x26, x19
+    b.hs   out_done
+    ldr    w27, [x22, x26, lsl #2]       // line index
+    add    x28, x21, x27, lsl #3         // &lines[idx]
+    ldr    w3, [x28]                     // offset
+    ldr    w4, [x28, #4]                 // length
+    add    x1, x20, x3                   // pointer to line bytes
+    mov    x0, #1                        // fd 1
+    mov    x2, x4                        // length
+    bl     wr_all
+    mov    x0, #1                        // fd 1
+    mov    x1, x24                       // newline byte
+    mov    x2, #1
+    bl     wr_all
+    add    x26, x26, #1
+    b      out_loop
+out_done:
+    mov    x0, #0                        // exit status 0
+    mov    x8, #93                       // exit
+    svc    #0
+
+// wr_all(fd=x0, buf=x1, len=x2): write all bytes of buf to fd.
+// Clobbers x0-x3, x8.
+wr_all:
+wr_loop:
+    cbz    x2, wr_end
+    mov    x3, x0                        // keep fd
+    mov    x8, #64                       // write
+    svc    #0
+    cbz    x0, wr_end                    // nothing written: give up (defensive)
+    add    x1, x1, x0
+    sub    x2, x2, x0
+    mov    x0, x3
+    b      wr_loop
+wr_end:
+    ret
+
+// linecmp(x0 = &rec_a, x1 = &rec_b), rec = {u32 offset, u32 length}.
+// Compares the two lines byte-wise as unsigned values; a shorter prefix
+// sorts first. Returns x0 < 0, 0 or > 0. Clobbers x0-x7.
+linecmp:
+    ldr    w2, [x0]                      // offset a
+    ldr    w3, [x0, #4]                  // length a
+    ldr    w4, [x1]                      // offset b
+    ldr    w5, [x1, #4]                  // length b
+    cmp    w3, w5
+    csel   w6, w3, w5, ls                // w6 = min(length a, length b)
+    adrp   x7, inbuf
+    add    x7, x7, :lo12:inbuf
+    add    x0, x7, x2                    // pointer a (x2 zero-extended)
+    add    x1, x7, x4                    // pointer b (x4 zero-extended)
+    mov    x7, #0
+lc_loop:
+    cmp    x7, x6
+    b.hs   lc_tail                       // common prefix exhausted
+    ldrb   w4, [x0, x7]
+    ldrb   w2, [x1, x7]
+    add    x7, x7, #1
+    cmp    w4, w2
+    b.eq   lc_loop
+    sub    w0, w4, w2                    // first differing byte decides
+    ret
+lc_tail:
+    sub    w0, w3, w5                    // shorter prefix sorts first
+    ret
+
+// merge_range(lo=w0, mid=w1, hi=w2): merge sorted idx[lo..mid) and
+// idx[mid..hi) into tmp, then copy back to idx. Clobbers x0-x8, saves
+// x19-x28.
+merge_range:
+    stp    x29, x30, [sp, #-96]!
+    stp    x19, x20, [sp, #16]
+    stp    x21, x22, [sp, #32]
+    stp    x23, x24, [sp, #48]
+    stp    x25, x26, [sp, #64]
+    stp    x27, x28, [sp, #80]
+    uxtw   x22, w1                       // mid
+    uxtw   x23, w2                       // hi
+    uxtw   x19, w0                       // i = lo
+    uxtw   x20, w1                       // j = mid
+    uxtw   x21, w0                       // k = lo
+    uxtw   x27, w0                       // lo
+    adrp   x24, idx
+    add    x24, x24, :lo12:idx
+    adrp   x25, tmp
+    add    x25, x25, :lo12:tmp
+    adrp   x26, lines
+    add    x26, x26, :lo12:lines
+mr_loop:
+    cmp    x19, x22
+    b.hs   mr_drain_j                    // left half exhausted
+    cmp    x20, x23
+    b.hs   mr_drain_i                    // right half exhausted
+    ldr    w3, [x24, x19, lsl #2]        // idx[i]
+    ldr    w4, [x24, x20, lsl #2]        // idx[j]
+    add    x0, x26, x3, lsl #3           // &lines[idx[i]] (x3 zero-extended)
+    add    x1, x26, x4, lsl #3           // &lines[idx[j]] (x4 zero-extended)
+    bl     linecmp
+    cmp    x0, #0
+    b.le   mr_take_i
+    ldr    w3, [x24, x20, lsl #2]        // take j
+    str    w3, [x25, x21, lsl #2]
+    add    x20, x20, #1
+    b      mr_next
+mr_take_i:
+    ldr    w3, [x24, x19, lsl #2]         // take i
+    str    w3, [x25, x21, lsl #2]
+    add    x19, x19, #1
+mr_next:
+    add    x21, x21, #1
+    b      mr_loop
+mr_drain_i:
+    ldr    w3, [x24, x19, lsl #2]
+    str    w3, [x25, x21, lsl #2]
+    add    x19, x19, #1
+    add    x21, x21, #1
+    cmp    x19, x22
+    b.lo   mr_drain_i
+    b      mr_copy
+mr_drain_j:
+    ldr    w3, [x24, x20, lsl #2]
+    str    w3, [x25, x21, lsl #2]
+    add    x20, x20, #1
+    add    x21, x21, #1
+    cmp    x20, x23
+    b.lo   mr_drain_j
+mr_copy:
+    cmp    x27, x23
+    b.hs   mr_end
+    ldr    w3, [x25, x27, lsl #2]
+    str    w3, [x24, x27, lsl #2]
+    add    x27, x27, #1
+    b      mr_copy
+mr_end:
+    ldp    x19, x20, [sp, #16]
+    ldp    x21, x22, [sp, #32]
+    ldp    x23, x24, [sp, #48]
+    ldp    x25, x26, [sp, #64]
+    ldp    x27, x28, [sp, #80]
+    ldp    x29, x30, [sp], #96
+    ret
+
+.section .rodata
+nl:
+    .byte 10                             // newline
+
+.bss
+    .balign 16
+inbuf:
+    .space 32768                         // input buffer (INBUFSZ)
+    .balign 8
+lines:
+    .space 8000                          // MAXLINES * {u32 offset, u32 length}
+idx:
+    .space 4000                          // MAXLINES * u32 line indices
+tmp:
+    .space 4000                          // merge scratch, MAXLINES * u32
+```

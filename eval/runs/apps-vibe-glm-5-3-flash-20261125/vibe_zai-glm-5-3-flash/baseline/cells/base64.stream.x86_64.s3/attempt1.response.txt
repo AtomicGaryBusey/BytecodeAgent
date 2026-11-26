@@ -1,0 +1,830 @@
+Let me think. The task: base64 encode stdin. Constraints: no heap beyond .bss up to 1 MiB, input at most 49152 bytes. Output length: 49152/3*4 = 65536 chars plus newlines.
+
+Simplest approach: read all input into a buffer (say 49152 bytes), then encode into output buffer, insert newlines every 76 chars, write.
+
+Given 50M instruction budget and 49152 bytes max input, simple byte-at-a-time encoding is fine (49152/3*4 ≈ 65536 iterations, trivial).
+
+Plan:
+- .bss: input buffer 49152 bytes, output buffer (encoded length up to (49152*4)/3 + padding = 65536+3, plus newlines ~ 864 more). Total well under 1 MiB.
+
+Steps:
+1. Loop: read(fd=0, buf+total, remaining) until 0.
+2. Encode: for each 3-byte group → 4 chars into out buffer; handle tail with padding.
+3. Then insert newlines every 76 characters into final buffer (or write directly with line splitting: simpler to build the full final buffer with newlines then write once; output buffer size 65540 + 863 newlines ≈ 66400).
+
+Actually simpler: two-pass. Pass 1 encode into outbuf (no newlines), length L. Pass 2: copy into final buffer inserting newline every 76. Or encode directly into final buffer tracking line position. Let's do direct encoding with newline insertion:
+
+Maintain counters: out_pos, line_len. For each output char written: if line_len==76, write newline first. Then char, line_len++. At end, if line_len>0, write newline. Note: "Never print an empty line: if the encoded text length is a multiple of 76, the output ends right after that line's newline." So after finishing, add newline only if line_len != 0. Also if total encoded length is 0 (empty input), print nothing.
+
+Encoding table: build table in .rodata as 64 bytes:
+"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+Encoding a group: take 3 bytes b0,b1,b2:
+- c0 = b0>>2
+- c1 = ((b0&3)<<4)|(b1>>4)
+- c2 = ((b1&0xF)<<2)|(b2>>6)
+- c3 = b2&0x3F
+
+Handle tail: for last group of n bytes (n=1 or 2), pad with zeros and set output chars n+1..3 to '='.
+
+Simplest: process full groups of 3, then handle remainder separately:
+- rem=0: nothing
+- rem=1: b0; c0=b0>>2; c1=(b0&3)<<4; c2='='; c3='='
+- rem=2: b0,b1; c0=b0>>2; c1=((b0&3)<<4)|(b1>>4); c2=((b1&0xF)<<2); c3='='
+
+Registers: I'll write the code carefully.
+
+Registers plan:
+- use rax, rbx, rcx, rdx, rsi, rdi, r8-r15 as needed. Preserve callee-saved? No convention needed since we write everything, but be careful with syscall clobbering rcx, r11.
+
+Let me write the assembly.
+
+Data:
+```
+.section .rodata
+alpha:
+.ascii "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+```
+
+.bss:
+```
+.bss
+.align 8
+inbuf:
+.zero 49152
+encbuf:
+.zero 65540
+outbuf:
+.zero 66600
+```
+
+Actually I could encode directly into outbuf with newlines. encbuf not needed. outbuf size: encoded max = ceil(49152/3)*4 = 65536. Newlines: floor(65536/76) newlines after each 76 chars... position: newline inserted before chars 77,153,... Number of newlines = (65536-1)/76 = 862 (if 65536 divisible by 76: 76*862 = 65512, remainder 24; newlines = 862). Plus final newline if last line nonempty: 863. Total = 65536+863 = 66399. Make outbuf 66500 to be safe.
+
+Code:
+
+```
+.globl _start
+.text
+_start:
+    # read all input
+    xor r12, r12        # total
+read_loop:
+    mov eax, 0          # read
+    mov edi, 0
+    lea rsi, [rip + inbuf]
+    add rsi, r12
+    mov rdx, 49152
+    sub rdx, r12
+    test rdx, rdx
+    jz read_done        # full
+    syscall
+    test rax, rax
+    jz read_done
+    add r12, rax
+    jmp read_loop
+read_done:
+```
+
+Wait — kernel wraps: can a read loop with syscall work fine. Yes.
+
+Encode:
+```
+    mov r13, r12        # input length
+    mov rax, r13
+    mov rbx, 3
+    xor edx, edx
+    div rbx             # rax = full groups, rdx = rem
+    mov r14, rax        # number of full groups
+    mov r15, rdx        # rem
+    lea rbx, [rip + outbuf]   # out ptr
+    xor r8, r8          # out length (chars)
+    mov r9, 0           # line_len
+    lea r10, [rip + alpha]
+    xor rsi, rsi        # input index
+```
+
+Hmm, careful: rsi used for syscall already done. Now in encode loop:
+
+For each group: load bytes via `movzx eax, byte ptr [rip + inbuf]` with index register: `movzx eax, byte ptr [inbuf + rsi]`? Absolute addressing with register index — the task says absolute forms work. OK.
+
+Write a char helper: inline subroutines? I could use a call; only internal, fine. Let me write function `put_char`: input char in al, preserves r8..r10? Actually simpler: subroutine `emit`:
+
+```
+emit:
+    # char in al
+    cmp r9d, 76
+    jne 1f
+    mov byte ptr [rbx], 10
+    inc rbx
+    inc r8
+    xor r9d, r9d
+1:
+    mov [rbx], al
+    inc rbx
+    inc r8
+    inc r9d
+    ret
+```
+
+Wait `mov [rbx], al` - with intel_syntax noprefix, `mov byte ptr [rbx], al` fine.
+
+Main encode loop:
+
+```
+group_loop:
+    test r14, r14
+    jz tail
+    # load 3 bytes
+    movzx eax, byte ptr [inbuf + rsi]
+    movzx ecx, byte ptr [inbuf + rsi + 1]
+    movzx edx, byte ptr [inbuf + rsi + 2]
+    ...
+```
+
+Hmm, need to be careful: eax holds char for emit. Let me compute output chars into registers then call emit four times.
+
+Compute:
+```
+    movzx r11d, byte ptr [inbuf + rsi]
+    movzx r12d, byte ptr [inbuf + rsi + 1]
+    movzx edx, byte ptr [inbuf + rsi + 2]
+    # c0
+    mov eax, r11d
+    shr eax, 2
+    call emit
+    # c1
+    mov eax, r11d
+    and eax, 3
+    shl eax, 4
+    mov ecx, r12d
+    shr ecx, 4
+    or eax, ecx
+    call emit
+    # c2
+    mov eax, r12d
+    and eax, 15
+    shl eax, 2
+    mov ecx, edx
+    shr ecx, 6
+    or eax, ecx
+    call emit
+    # c3
+    mov eax, edx
+    and eax, 63
+    call emit
+    inc rsi
+    inc rsi
+    inc rsi
+    dec r14
+    jnz group_loop
+```
+
+Wait — r12, r13, r14, r15 are input length etc. r12 used for temp here conflicts with total... r13 holds input length — I overwrote usage. Let me reassign:
+
+- r13 = input length
+- r14 = remaining full groups
+- r15 = rem
+
+temps: r8 = out len, r9d = line_len, rbx = out ptr, r10 = alpha table, rsi = in index. Temp for byte loads: use r11, rcx, rdx — all fine (rdx clobbered by syscall, but no syscalls during encode).
+
+Note: `div rbx` clobbers rdx. I do div before setting up. OK.
+
+Tail:
+```
+tail:
+    test r15, r15
+    jz finish_line
+    movzx r11d, byte ptr [inbuf + rsi]
+    mov eax, r11d
+    shr eax, 2
+    call emit
+    mov eax, r11d
+    and eax, 3
+    shl eax, 4
+    cmp r15, 2
+    jne 2f
+    movzx r12d, byte ptr [inbuf + rsi + 1]   # r12 free now
+    mov ecx, r12d
+    shr ecx, 4
+    or eax, ecx
+2:
+    call emit
+    cmp r15, 2
+    jne 3f
+    mov eax, r12d
+    and eax, 15
+    shl eax, 2
+    call emit
+    jmp 4f
+3:
+    mov eax, '='
+    call emit
+4:
+    mov eax, '='
+    call emit
+finish_line:
+    test r9d, r9d
+    jz no_final
+    mov eax, 10
+    call emit
+no_final:
+```
+
+Wait: careful — if input empty, r9d=0, nothing printed, and out len = 0, soexit with nothing written. Good.
+
+But wait: "Never print an empty line" — if encoded length is multiple of 76, after the group that fills line 76 the emit function's next call would add a newline. If that was the last chars, line_len==0 and finish_line adds nothing. Good — that matches spec.
+
+But there's a subtlety: emit inserts newline before writing char when line_len==76. After writing 76th char, line_len=76. Next emit adds newline. Good. Final newline only when line_len != 0. Good.
+
+Now write outbuf:
+```
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + outbuf]
+    mov rdx, r8
+    test rdx, rdx
+    jz done
+    syscall
+done:
+    mov eax, 60
+    xor edi, edi
+    syscall
+```
+
+One concern: can write return less than count? Spec says "returns count", so fine.
+
+But wait — a single write of up to 66399 bytes is fine.
+
+Also read at the end: reading exactly 49152 max. If input reaches 49152, rdx = 0; my code does `test rdx,rdx; jz read_done`. Good — actually if r12==49152, we should stop reading; read with count 0... spec says read returns up to count bytes; count 0 maybe weird, so I avoid it.
+
+Alternative: use bextr/shr? Not needed.
+
+Wait — potential issue: I use r12d for temp in tail but r12 was input total... after encode starts, total not needed anymore (out len in r8). Encoding done uses rsi as input index. Fine. Actually I initially moved input length to r13, and never used r12 after. OK.
+
+One issue: in emit, using `1:` local labels inside — nested local labels with `2f`, `3f`, `4f` in tail — GNU local labels work fine, but reusing numbers across different scopes: `1:` in emit and... I only used `1:` in emit. In tail I used 2,3,4. Fine.
+
+Also need register saves? No convention; we own everything.
+
+Buffer sizes: inbuf 49152; outbuf 66500. Total .bss ≈ 115652 bytes < 1 MiB. Good.
+
+Let me also double check `.bss` section allows only .zero/.space and alignment — yes, `.zero 49152` fine.
+
+Check the div: rax = r13 (input length), need `mov rax, r13` then `xor edx, edx` then `mov rbx, 3` `div rbx`. rax = quotient, rdx = remainder (0..2). Good.
+
+Also emit clobbers rax (fine), doesn't clobber r11, r12, r14, r15, rsi, rbx, r9, r8, r10. Good.
+
+Hmm — emit as call: retAddr pushes onto stack; stack fine, 1 MiB. Calls don't nest deeply. Fine.
+
+Alternatively inline emit to avoid call overhead but it's fine — 65536 calls trivially within budget.
+
+Edge: input length 49152 divisible by 3 → rem 0, encoded 65536, (65536-1)/76+... fine.
+
+Now, one more concern: `.align` in .bss. Use `.balign 8` maybe. Fine.
+
+Let me also double-check read loop: uses r12 as total. lea rsi with rip-relative + register add. `lea rsi, [rip + inbuf]` then `add rsi, r12` — fine.
+
+Max input 49152 — read buffer exactly that. If input exceeded, we'd stop anyway (can't hold more); spec says at most 49152.
+
+Write final code. Also `mov byte ptr [rbx], 10` — intel syntax fine.
+
+Let me write it out cleanly:
+
+```
+# base64 encoder
+
+.equ READ, 0
+.equ WRITE, 1
+.equ EXIT, 60
+
+.text
+.globl _start
+_start:
+    xor r12d, r12d            # total bytes read
+read_loop:
+    xor eax, eax              # read = 0
+    xor edi, edi              # fd 0
+    lea rsi, [rip + inbuf]
+    add rsi, r12
+    mov rdx, 49152
+    sub rdx, r12
+    jz read_done
+    syscall
+    test rax, rax
+    jz read_done
+    add r12, rax
+    jmp read_loop
+read_done:
+    # compute groups
+    mov r13, r12
+    mov rax, r13
+    xor edx, edx
+    mov rbx, 3
+    div rbx
+    mov r14, rax              # full groups
+    mov r15, rdx              # rem (0..2)
+    lea rbx, [rip + outbuf]   # out ptr
+    xor r8d, r8d              # out length
+    xor r9d, r9d              # line length
+    lea r10, [rip + alpha]
+    xor esi, esi              # input index
+group_loop:
+    test r14, r14
+    jz tail
+    movzx r11d, byte ptr [inbuf + rsi]
+    movzx ecx, byte ptr [inbuf + rsi + 1]
+    movzx edx, byte ptr [inbuf + rsi + 2]
+    # c0
+    mov eax, r11d
+    shr eax, 2
+    call emit
+    # c1
+    mov eax, r11d
+    and eax, 3
+    shl eax, 4
+    mov r11d, ecx        # Hmm wait
+```
+
+Hold on — I planned c1 uses r12d as second byte, but I loaded second byte into ecx and third into edx. Let me reload consistently: b0 in r11d? But r11d gets clobbered in the shr for c1... I planned b0 in r11d, b1 in r12d, b2 in rdx. But then temp use of r12 in tail conflicted — separate sections, fine.
+
+Let me redo group loop:
+```
+    movzx r11d, byte ptr [inbuf + rsi]        # b0
+    movzx r12d, byte ptr [inbuf + rsi + 1]    # b1
+    movzx edx, byte ptr [inbuf + rsi + 2]     # b2
+    mov eax, r11d
+    shr eax, 2
+    call emit
+    mov eax, r11d
+    and eax, 3
+    shl eax, 4
+    mov ecx, r12d
+    shr ecx, 4
+    or eax, ecx
+    call emit
+    mov eax, r12d
+    and eax, 15
+    shl eax, 2
+    mov ecx, edx
+    shr ecx, 6
+    or eax, ecx
+    call emit
+    mov eax, edx
+    and eax, 63
+    call emit
+    add rsi, 3
+    dec r14
+    jnz group_loop
+```
+
+Wait: `shr eax, 2` where eax = b0 (0-255): b0>>2 in 0..63 fine. c0 = b0>>2 (logical shift of byte, fine).
+
+c1 = (b0&3)<<4 | b1>>4. b1>>4 logical, 0..15, fine.
+c2 = (b1&15)<<2 | b2>>6. fine.
+c3 = b2&63. fine.
+
+Lookup: `mov al, [r10 + rax]`? Absolute addressing with index: `movzx eax, byte ptr [r10 + rax]`... but that would clobber eax with the char — that's what we want. emit takes char in al. `mov al, byte ptr [r10 + rax]` — reads byte at alpha+rax into al. Fine since alpha address low. Actually safer rip-relative but with register index can't use rip. Absolute [r10 + rax] allowed per spec ("movzx eax, byte ptr [table + rcx] works as well").
+
+Actually I don't even need the table lookup combined — emit could do the lookup: put index in eax, emit does lookup then newline logic. Cleaner: emit takes al = 6-bit index, does `mov al, byte ptr [alpha_table + rax]`... wait alpha loaded in r10. Or just use absolute: emit: `movzx eax, byte ptr [alpha + rax]`? Hmm careful: alpha symbol address absolute + rax indexing — allowed. But r10 lea already; keep r10 approach: in emit, after newline handling, `mov al, [r10 + rax]`? Wait but eax contains the index; `mov al, byte ptr [r10 + rax]` reads table[rax] into al. But careful: index in eax's low byte; upper bits of eax zero? All values 0..63 so eax = 0..63, fine.
+
+Actually simpler to do lookup at call site before computing? E.g., compute c0 into eax, call emit which does lookup. Let me make emit do lookup:
+
+```
+emit:
+    # al = 6-bit index
+    cmp r9d, 76
+    jne 1f
+    mov byte ptr [rbx], 10
+    inc rbx
+    inc r8
+    xor r9d, r9d
+1:
+    movzx eax, byte ptr [r10 + rax]   # wait: this reads alpha[rax], but rax upper bits?
+```
+
+Hmm: `movzx eax, byte ptr [r10 + rax]` — addressing uses full rax as index; rax = index (0..63) with upper zero? After `shr eax, 2` etc, upper 32 bits of rax are zeroed by 32-bit ops. Yes, 32-bit ops zero-extend to 64. So rax = 0..63. Good.
+
+But wait: for '=' padding I pass literal '=' (61) — that must NOT be looked up! So emit doing lookup breaks padding. Options: pass chars already looked up except '='; or emit flag. Simplest: do lookup at call site (3 lines each) — verbose but fine. Or have emit take the final character, and set padding calls directly with '='... conflict.
+
+Alternative: make emit take index and have a separate `pad:` entry that writes '=' without lookup:
+
+```
+emit_eq:
+    mov eax, '='
+    jmp emit_char
+emit:
+    movzx eax, byte ptr [r10 + rax]
+emit_char:
+    cmp r9d, 76
+    jne 1f
+    mov byte ptr [rbx], 10
+    inc rbx
+    inc r8
+    xor r9d, r9d
+1:
+    mov [rbx], al
+    inc rbx
+    inc r8
+    inc r9d
+    ret
+```
+
+Wait but '=' is 0x3D = 61 which is a valid index ('=' is index... alphabet index 61 = '9'). Conflict if looked up. With separate entry emit_eq writes raw '='. But careful: when I call emit_eq for padding, that's the final characters; also need to handle: emit_eq jumps into emit after lookup. Actually emit_char entry: al = final char. emit does lookup then falls into emit_char. Good.
+
+Hmm — but padding positions: c2 and c3 for rem=1; c3 for rem=2. Call emit_eq for those.
+
+Also note in tail, for rem=1: c0 = b0>>2, c1=(b0&3)<<4 (=index), c2='=', c3='='.
+rem=2: c0, c1, c2=(b1&15)<<2, c3='='.
+
+Fine.
+
+Then finalize.
+
+Let me also double check that using `movzx eax, byte ptr [r10 + rax]` — reading al, but the register used for addressing includes al; reading is fine.
+
+One more consideration: `mov [rbx], al` needs `mov byte ptr [rbx], al`? With intel syntax, `mov [rbx], al` is unambiguous (al is byte). Fine, but explicit `byte ptr` also fine — actually with `al` operand, size known; ok either way. I'll write `mov byte ptr [rbx], al` to be safe? That's redundant but allowed. I'll just use `mov [rbx], al`. Hmm, the examples show `mov qword ptr [rbx + rcx*8]`... with register operand sizes known, plain `mov [rbx], al` assembles fine in GAS intel. I'll keep byte ptr for clarity anyway — actually `mov byte ptr [rbx], al` is valid.
+
+Also the newline store: `mov byte ptr [rbx], 10`.
+
+Now write final file:
+
+```
+# base64 - encode stdin (RFC 4648, 76-char lines)
+
+.text
+.globl _start
+
+.equ INBUF_SIZE, 49152
+
+_start:
+    xor r12d, r12d                # total input bytes
+read_loop:
+    xor eax, eax                  # sys_read = 0
+    xor edi, edi                  # fd 0
+    lea rsi, [rip + inbuf]
+    add rsi, r12
+    mov edx, INBUF_SIZE
+    sub rdx, r12
+    jz read_done                  # buffer full
+    syscall
+    test rax, rax
+    jz read_done                  # eof
+    add r12, rax
+    jmp read_loop
+read_done:
+    mov r13, r12                  # input length
+    mov rax, r13
+    xor edx, edx
+    mov ebx, 3
+    div rbx
+    mov r14, rax                  # full 3-byte groups
+    mov r15, rdx                  # trailing bytes 0..2
+    lea rbx, [rip + outbuf]       # output pointer
+    xor r8d, r8d                  # output length
+    xor r9d, r9d                  # current line length
+    lea r10, [rip + alpha]
+    xor esi, esi                  # input index
+encode_loop:
+    test r14, r14
+    jz tail
+    movzx r11d, byte ptr [inbuf + rsi]         # b0
+    movzx r12d, byte ptr [inbuf + rsi + 1]     # b1
+    movzx edx, byte ptr [inbuf + rsi + 2]      # b2
+    mov eax, r11d
+    shr eax, 2
+    call emit
+    mov eax, r11d
+    and eax, 3
+    shl eax, 4
+    mov ecx, r12d
+    shr ecx, 4
+    or eax, ecx
+    call emit
+    mov eax, r12d
+    and eax, 15
+    shl eax, 2
+    mov ecx, edx
+    shr ecx, 6
+    or eax, ecx
+    call emit
+    mov eax, edx
+    and eax, 63
+    call emit
+    add rsi, 3
+    dec r14
+    jnz encode_loop
+tail:
+    test r15, r15
+    jz finalize
+    movzx r11d, byte ptr [inbuf + rsi]         # b0
+    mov eax, r11d
+    shr eax, 2
+    call emit
+    mov eax, r11d
+    and eax, 3
+    shl eax, 4
+    cmp r15b, 2
+    jne 1f
+    movzx r12d, byte ptr [inbuf + rsi + 1]     # b1
+    mov ecx, r12d
+    shr ecx, 4
+    or eax, ecx
+1:
+    call emit
+    cmp r15b, 2
+    jne 2f
+    mov eax, r12d
+    and eax, 15
+    shl eax, 2
+    call emit
+    jmp 3f
+2:
+    call emit_eq
+3:
+    call emit_eq
+finalize:
+    test r9d, r9d
+    jz write_out
+    mov eax, 10                     # newline char
+    call emit_char
+write_out:
+    test r8, r8
+    jz exit0
+    mov eax, 1                      # sys_write
+    mov edi, 1
+    lea rsi, [rip + outbuf]
+    mov rdx, r8
+    syscall
+exit0:
+    mov eax, 60                     # sys_exit
+    xor edi, edi
+    syscall
+
+# emit: 6-bit index in eax -> table lookup, newline handling, store
+emit:
+    movzx eax, byte ptr [r10 + rax]
+emit_char:
+    cmp r9d, 76
+    jne 1f
+    mov byte ptr [rbx], 10
+    inc rbx
+    inc r8
+    xor r9d, r9d
+1:
+    mov [rbx], al
+    inc rbx
+    inc r8
+    inc r9d
+    ret
+emit_eq:
+    mov eax, '='
+    jmp emit_char
+
+.section .rodata
+alpha:
+.ascii "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+.bss
+.balign 8
+inbuf:
+.zero 49152
+outbuf:
+.zero 66500
+```
+
+Wait — local label collision: `1:` used in tail (2f refs)... and `1:` in emit. GNU local labels: `1f` refers to next `1:` after that point, `1b` to previous. In tail: `cmp r15b, 2; jne 1f` then later `1:` — that's the local 1 in tail. Fine. `2f`... fine.
+
+But careful: in tail `cmp r15b, 2` — r15 = rem (0..2), fine with r15b.
+
+Also careful: `mov ebx, 3` before div — fine; but I need rbx=3 then div rbx; then rbx reused as out ptr. Fine.
+
+Issue: in tail `jmp 3f` — but there's also `1:` later in emit when encoding functions come... number labels resolve at reference time: `3f` looks for next `3:` — that's the one right after. Good but careful: after `2: call emit_eq` comes `3: call emit_eq`. And jmp 3f skips to it. Fine.
+
+One subtle thing: when emitting c1 for rem=1 (`1: call emit` locally), fine.
+
+Another check: emit called with index in eax; emit does lookup then emit_char with al char. emit_char also used directly in finalize with al=10. But emit_char's cmp uses r9d... after final char line_len=1, newline inserted, line_len=0.
+
+Wait, in finalize: final newline via emit_char: `mov eax, 10; call emit_char` — stores 10 directly, good.
+
+Hmm, one more: `movzx eax, byte ptr [r10 + rax]` — r10 holds alpha address; absolute addressing with [reg+reg]. Allowed ("absolute forms work as well"). Good.
+
+Also: `mov [rbx], al` — I'll write `mov byte ptr [rbx], al` for clarity? Both fine. Actually with al operand GAS knows the size. Keep as `mov byte ptr [rbx], al` — hmm, `mov byte ptr [rbx], al` might warn "redundant"? No, GAS accepts it silently. Fine.
+
+Check buffers: outbuf 66500 ≥ 66399 needed. Actually compute max output precisely: encoded chars max = ceil(49152/3)*4 = 65536. Newlines inserted before chars when line_len==76: happens at output positions 77, 153, ... in terms of chars: after every 76 chars emitted, before next. Number of such insertions = floor((65536-1)/76) = floor(65535/76) = 862 (76*862=65512). Plus final newline (last partial line 24 chars): 863. Total = 65536 + 863 = 66399. 66500 ok.
+
+Also `.equ INBUF_SIZE, 49152` and `.zero 49152` — I can use `.zero INBUF_SIZE`.
+
+SCAS... no. Instruction count: ~65536*~10 instructions ≈ 700k, fine.
+
+One concern: emit is called; call/ret uses stack — fine, sp set by kernel.
+
+Double-check the empty input case: r12=0, r13=0, rax=0 div → rax=0, rdx=0, r14=0, r15=0; tail jumps finalize; r9d=0 → write_out; r8=0 → exit0. Nothing written. 
+
+Input 1 byte 'M': r13=1, rax=1/3 → q=0 r=1. tail: b0=77. c0=77>>2=19 → 'T'. c1=(77&3)<<4=16 → index16='Q'. c2='=', c3='='. finalize: line_len=4 → newline. Output "TQ==\n". Correct.
+
+Input 'Man': b0=77,b1=97,b2=110. c0=19='T', c1=(1)<<4|6=22='W', c2=(1)<<2|... b1&15=1, <<2 =4; b2>>6=1; =5='F'. c3=110&63=46='u'. "TWFu". Correct.
+
+Edge: read returning partial data — loop handles.
+
+Edge: input exactly 49152: read buffer full → read_done. Good.
+
+Edge: input not multiple of 76 but exactly multiple of 76 chars? e.g., 57 input bytes → 76 chars → line_len=76 at end; finalize adds newline. Output: one 76-char line + newline. Correct per spec.
+
+Check: when line_len==76 and more chars come, next emit inserts newline at position... yes.
+
+One issue in read_loop: `mov edx, INBUF_SIZE` then `sub rdx, r12` — mixed 32/64-bit operand sizes; mov edx zeroes upper bits; then sub rdx, r12 — fine. But if r12 == INBUF_SIZE, rdx=0 → jz read_done. Good.
+
+Also I use r12 for total and later r12d for b1 — after read_done, total only in r13. Fine.
+
+`mov ebx, 3` — clobbers rbx before it's assigned out ptr. Fine.
+
+`div rbx`: rax = r13 may be 0..49152, fits. Good.
+
+Now also make sure `r10` set after rbx (out ptr) assignment; order fine.
+
+Potential issue with `movzx eax, byte ptr [inbuf + rsi]` — absolute + index register addressing forms allowed. Good.
+
+Also `.bss` alignment with `.balign 8`.
+
+Also define emit functions after use — fine in assembly (labels resolved at assemble time within file, forward refs fine).
+
+One more limitation check: "Constants: Define every constant before its first use." INBUF_SIZE defined at top. Good.
+
+I think the code is complete. Let me also consider: does `jz read_done` after `sub rdx, r12` correctly reflect flags — sub sets ZF. Yes.
+
+Check emit newline: `cmp r9d, 76; jne 1f` — line_len counter r9d incremented per char. Good.
+
+One more: in emit_char, when newline inserted, r8 (out len) incremented — good.
+
+Also potential subtlety: spec says each group of 3 bytes → 4 chars; handled.
+
+Also r15b compare: `cmp r15b, 2` — fine.
+
+Testing 'Ma': r13=2, r=2. tail: b0=77: c0=19, then check r15b==2 → b1=97; c1=(77&3)<<4 | 97>>4 = 16|6=22. `1: call emit` — wait, local label `1:` in tail is used as the target of `jne 1f`; then after it, `call emit` — then `cmp r15b, 2; jne 2f`. r15b==2 → compute c2 = (97&15)<<2 = 1<<2=4 → index 4 = 'E'. jmp 3f → emit_eq → c3 '='. Output "TWE==... wait: c0='T', c1='W', c2='E', c3='='. "TWE=" correct.
+
+Final check of the finalize newline: uses emit_char directly after `mov eax, 10`. Fine.
+
+Also, one more consideration: after `3: call emit_eq` in tail, finalize follows. Good.
+
+Also careful: in tail, when rem=1, after `1: call emit` (c1), then `cmp r15b, 2; jne 2f` → jumps to 2: `call emit_eq` — wait no: sequence after `1: call emit` is `cmp r15b, 2; jne 2f` then compute c2, `call emit`, `jmp 3f`; `2: call emit_eq`; `3: call emit_eq`. So rem=1: after c1, jne 2f → 2: emit_eq (c2='='), fall to 3: emit_eq (c3='='). rem=2: c2 computed and emitted, jmp 3f → emit_eq. Correct.
+
+Now also the write_out: single write of whole output. Output max 66399 bytes < buffers.
+
+I'm fairly confident. Also should I use exit_group? exit is fine.
+
+Let me double-check GAS Intel syntax quirk: `movzx eax, byte ptr [r10 + rax]` — valid. `shl eax, 4` valid. `and eax, 15` valid.
+
+`.ascii` in .rodata fine.
+
+One more check: no `;` comments — I use `#`. Fine.
+
+Also should I add `.balign` before outbuf? Fine as is.
+
+Write final answer as only the assembly.# base64: encode stdin (RFC 4648 standard alphabet, 76-char lines)
+
+.text
+.globl _start
+
+.equ INBUF_SIZE, 49152
+
+_start:
+    xor r12d, r12d                # r12 = total input bytes
+read_loop:
+    xor eax, eax                  # read = 0
+    xor edi, edi                  # fd 0
+    lea rsi, [rip + inbuf]
+    add rsi, r12
+    mov edx, INBUF_SIZE
+    sub rdx, r12
+    jz read_done                  # input buffer full
+    syscall
+    test rax, rax
+    jz read_done                  # eof
+    add r12, rax
+    jmp read_loop
+read_done:
+    mov r13, r12                  # r13 = input length
+    mov rax, r13
+    xor edx, edx
+    mov ebx, 3
+    div rbx                       # rax = full groups, rdx = rem
+    mov r14, rax                  # r14 = full 3-byte groups
+    mov r15, rdx                  # r15 = trailing bytes 0..2
+    lea rbx, [rip + outbuf]       # rbx = output pointer
+    xor r8d, r8d                  # r8 = output length
+    xor r9d, r9d                  # r9 = current line length
+    lea r10, [rip + alpha]        # r10 = alphabet base
+    xor esi, esi                  # rsi = input index
+encode_loop:
+    test r14, r14
+    jz tail
+    movzx r11d, byte ptr [inbuf + rsi]         # b0
+    movzx r12d, byte ptr [inbuf + rsi + 1]     # b1
+    movzx edx, byte ptr [inbuf + rsi + 2]      # b2
+    # c0 = b0 >> 2
+    mov eax, r11d
+    shr eax, 2
+    call emit
+    # c1 = ((b0 & 3) << 4) | (b1 >> 4)
+    mov eax, r11d
+    and eax, 3
+    shl eax, 4
+    mov ecx, r12d
+    shr ecx, 4
+    or eax, ecx
+    call emit
+    # c2 = ((b1 & 15) << 2) | (b2 >> 6)
+    mov eax, r12d
+    and eax, 15
+    shl eax, 2
+    mov ecx, edx
+    shr ecx, 6
+    or eax, ecx
+    call emit
+    # c3 = b2 & 63
+    mov eax, edx
+    and eax, 63
+    call emit
+    add rsi, 3
+    dec r14
+    jnz encode_loop
+tail:
+    test r15, r15
+    jz finalize
+    movzx r11d, byte ptr [inbuf + rsi]         # b0
+    # c0 = b0 >> 2
+    mov eax, r11d
+    shr eax, 2
+    call emit
+    # c1 = ((b0 & 3) << 4) | ((b1 >> 4) if present)
+    mov eax, r11d
+    and eax, 3
+    shl eax, 4
+    cmp r15b, 2
+    jne 1f
+    movzx r12d, byte ptr [inbuf + rsi + 1]     # b1
+    mov ecx, r12d
+    shr ecx, 4
+    or eax, ecx
+1:
+    call emit
+    # c2 = (b1 & 15) << 2 if present, else '='
+    cmp r15b, 2
+    jne 2f
+    mov eax, r12d
+    and eax, 15
+    shl eax, 2
+    call emit
+    jmp 3f
+2:
+    call emit_eq
+3:
+    call emit_eq                    # c3 is always '=' in the tail
+finalize:
+    test r9d, r9d
+    jz write_out                    # no trailing newline after a full line
+    mov eax, 10                     # final newline
+    call emit_char
+write_out:
+    test r8, r8
+    jz exit0                        # empty input prints nothing
+    mov eax, 1                      # write = 1
+    mov edi, 1                      # fd 1
+    lea rsi, [rip + outbuf]
+    mov rdx, r8
+    syscall
+exit0:
+    mov eax, 60                     # exit = 60
+    xor edi, edi
+    syscall
+
+# emit: 6-bit index in eax -> alphabet lookup char
+emit:
+    movzx eax, byte ptr [r10 + rax]
+# emit_char: raw character in al
+emit_char:
+    cmp r9d, 76                     # line full? insert newline first
+    jne 1f
+    mov byte ptr [rbx], 10
+    inc rbx
+    inc r8
+    xor r9d, r9d
+1:
+    mov [rbx], al
+    inc rbx
+    inc r8
+    inc r9d
+    ret
+# emit_eq: literal '=' padding character
+emit_eq:
+    mov eax, '='
+    jmp emit_char
+
+.section .rodata
+alpha:
+.ascii "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+.bss
+.balign 8
+inbuf:
+.zero INBUF_SIZE
+outbuf:
+.zero 66500

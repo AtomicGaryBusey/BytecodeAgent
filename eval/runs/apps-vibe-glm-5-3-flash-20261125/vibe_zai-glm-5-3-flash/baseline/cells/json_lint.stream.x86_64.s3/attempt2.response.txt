@@ -1,0 +1,416 @@
+.text
+.globl _start
+
+# register roles:
+#   rbx = input buffer base
+#   r12 = current offset
+#   r13 = input length
+#   r14 = error offset
+
+_start:
+    lea rbx, [rip + inbuf]
+    xor r15d, r15d          # total bytes read
+rdloop:
+    xor eax, eax            # read = 0
+    xor edi, edi            # fd 0
+    lea rsi, [rbx + r15]
+    mov edx, 65536
+    sub edx, r15d
+    syscall
+    cmp rax, 0
+    jle rddone
+    add r15, rax
+    jmp rdloop
+rddone:
+    mov r13, r15            # input length
+    xor r12, r12            # pos = 0
+    call parse_document
+    # valid document: print ok
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + okmsg]
+    mov edx, 3
+    syscall
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+# --- document = ws value ws, nothing else ---
+parse_document:
+    call parse_value
+    call skip_ws
+    cmp r12, r13
+    jae okout
+    jmp fail                # trailing garbage at r12
+okout:
+    ret
+
+# r14 = r12, report error, exit 1 (never returns)
+fail:
+    mov r14, r12
+
+print_error:
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + errpfx]
+    mov edx, 9
+    syscall
+    # convert r14 to decimal
+    mov rax, r14
+    lea rsi, [rip + numend]
+    mov ecx, 10
+1:  xor edx, edx
+    div rcx
+    add dl, 48
+    dec rsi
+    mov byte ptr [rsi], dl
+    test rax, rax
+    jnz 1b
+    mov eax, 1
+    mov edi, 1
+    lea rdx, [rip + numend]
+    sub rdx, rsi
+    syscall
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + nlmsg]
+    mov edx, 1
+    syscall
+    mov eax, 60
+    mov edi, 1
+    syscall
+
+# --- skip whitespace: 0x20 0x09 0x0A 0x0D ---
+skip_ws:
+    cmp r12, r13
+    jae swdone
+    movzx eax, byte ptr [rbx + r12]
+    cmp eax, 32
+    je swadv
+    cmp eax, 9
+    je swadv
+    cmp eax, 10
+    je swadv
+    cmp eax, 13
+    je swadv
+    ret
+swadv:
+    inc r12
+    jmp skip_ws
+swdone:
+    ret
+
+# --- value ---
+parse_value:
+    call skip_ws
+    cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    cmp eax, 123            # '{'
+    je pvobj
+    cmp eax, 91             # '['
+    je pvarr
+    cmp eax, 34             # '"'
+    je pvstr
+    cmp eax, 116            # 't'
+    je pvtrue
+    cmp eax, 102            # 'f'
+    je pvfalse
+    cmp eax, 110            # 'n'
+    je pvnull
+    cmp eax, 45             # '-'
+    je pvnum
+    sub eax, 48
+    cmp eax, 9
+    ja fail
+pvnum:
+    jmp parse_number
+pvobj:
+    call parse_object
+    ret
+pvarr:
+    call parse_array
+    ret
+pvstr:
+    jmp parse_string
+pvtrue:
+    lea rsi, [rip + littrue]
+    mov ecx, 4
+    jmp match_lit
+pvfalse:
+    lea rsi, [rip + litfalse]
+    mov ecx, 5
+    jmp match_lit
+pvnull:
+    lea rsi, [rip + litnull]
+    mov ecx, 4
+    jmp match_lit
+
+# --- match literal: rsi = text, ecx = len; advances r12 on full match ---
+match_lit:
+    cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    cmp al, byte ptr [rsi]
+    jne fail
+    inc r12
+    inc rsi
+    dec ecx
+    jnz match_lit
+    ret
+
+# --- string ---
+parse_string:
+    inc r12                 # opening quote
+psloop:
+    cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    cmp eax, 34             # closing quote
+    je psdone
+    cmp eax, 92             # backslash
+    je psesc
+    cmp eax, 32
+    jb fail                 # control byte in string
+    inc r12
+    jmp psloop
+psdone:
+    inc r12
+    ret
+psesc:
+    inc r12
+    cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    cmp eax, 34             # '"'
+    je psescok
+    cmp eax, 92             # '\'
+    je psescok
+    cmp eax, 47             # '/'
+    je psescok
+    cmp eax, 98             # 'b'
+    je psescok
+    cmp eax, 102            # 'f'
+    je psescok
+    cmp eax, 110            # 'n'
+    je psescok
+    cmp eax, 114            # 'r'
+    je psescok
+    cmp eax, 116            # 't'
+    je psescok
+    cmp eax, 117            # 'u'
+    je psuni
+    jmp fail
+psescok:
+    inc r12
+    jmp psloop
+psuni:
+    inc r12                 # 4 hex digits
+    mov r15d, 4
+1:  cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    call is_hex
+    jne fail
+    inc r12
+    dec r15d
+    jnz 1b
+    jmp psloop
+
+# --- hex digit test: al in, ZF=1 if hex, ZF=0 if not; clobbers eax, ecx ---
+is_hex:
+    movzx ecx, al
+    sub ecx, 48
+    cmp ecx, 9
+    jbe ihyes
+    or al, 32
+    sub al, 97
+    cmp al, 5
+    ja ihno
+ihyes:
+    xor eax, eax
+    ret
+ihno:
+    or eax, 1
+    ret
+
+# --- object ---
+parse_object:
+    inc r12                 # '{'
+    call skip_ws
+    cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    cmp eax, 125            # '}'
+    je poend
+pomember:
+    cmp eax, 34             # member starts with '"'
+    jne fail
+    call parse_string
+    call skip_ws
+    cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    cmp eax, 58             # ':'
+    jne fail
+    inc r12
+    call parse_value
+    call skip_ws
+    cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    cmp eax, 44             # ','
+    je ponext
+    cmp eax, 125            # '}'
+    jne fail
+poend:
+    inc r12
+    ret
+ponext:
+    inc r12
+    call skip_ws
+    cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    jmp pomember
+
+# --- array ---
+parse_array:
+    inc r12                 # '['
+    call skip_ws
+    cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    cmp eax, 93             # ']'
+    je paend
+pavalue:
+    call parse_value
+    call skip_ws
+    cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    cmp eax, 44             # ','
+    je panext
+    cmp eax, 93             # ']'
+    jne fail
+paend:
+    inc r12
+    ret
+panext:
+    inc r12
+    jmp pavalue
+
+# --- number: '-'? int frac? exp? ---
+parse_number:
+    movzx eax, byte ptr [rbx + r12]
+    cmp eax, 45             # '-'
+    jne pnint
+    inc r12
+    cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    sub eax, 48
+    cmp eax, 9
+    ja fail
+pnint:
+    movzx eax, byte ptr [rbx + r12]
+    cmp eax, 48             # '0' -> single digit
+    jne pnmulti
+    inc r12
+    jmp pnfrac
+pnmulti:
+    sub eax, 48
+    cmp eax, 9
+    ja fail                 # first digit 1-9
+    inc r12
+pnmloop:
+    cmp r12, r13
+    jae pnfrac
+    movzx eax, byte ptr [rbx + r12]
+    sub eax, 48
+    cmp eax, 9
+    ja pnfrac
+    inc r12
+    jmp pnmloop
+pnfrac:
+    cmp r12, r13
+    jae pnexp
+    movzx eax, byte ptr [rbx + r12]
+    cmp eax, 46             # '.'
+    jne pnexp
+    inc r12
+    cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    sub eax, 48
+    cmp eax, 9
+    ja fail
+    inc r12
+pnfloop:
+    cmp r12, r13
+    jae pnexp
+    movzx eax, byte ptr [rbx + r12]
+    sub eax, 48
+    cmp eax, 9
+    ja pnexp
+    inc r12
+    jmp pnfloop
+pnexp:
+    cmp r12, r13
+    jae pndone
+    movzx eax, byte ptr [rbx + r12]
+    or eax, 32
+    cmp eax, 101            # 'e'
+    jne pndone
+    inc r12
+    cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    cmp eax, 43             # '+'
+    je pnsign
+    cmp eax, 45             # '-'
+    je pnsign
+    jmp pndigit
+pnsign:
+    inc r12
+pndigit:
+    cmp r12, r13
+    jae fail
+    movzx eax, byte ptr [rbx + r12]
+    sub eax, 48
+    cmp eax, 9
+    ja fail
+    inc r12
+pneloop:
+    cmp r12, r13
+    jae pndone
+    movzx eax, byte ptr [rbx + r12]
+    sub eax, 48
+    cmp eax, 9
+    ja pndone
+    inc r12
+    jmp pneloop
+pndone:
+    ret
+
+    .section .rodata
+okmsg:
+    .ascii "ok\n"
+errpfx:
+    .ascii "error at "
+nlmsg:
+    .byte 10
+littrue:
+    .ascii "true"
+litfalse:
+    .ascii "false"
+litnull:
+    .ascii "null"
+
+    .bss
+    .align 8
+inbuf:
+    .space 65536
+numbuf:
+    .space 20
+numend:

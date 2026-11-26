@@ -1,0 +1,190 @@
+```asm
+.globl _start
+
+# ---------------------------------------------------------------
+# hexdump - canonical hex + ASCII dump of stdin, no libc.
+#
+# register usage in the main flow:
+#   r12 = total number of input bytes read
+#   r13 = byte offset of the row currently being emitted
+# ---------------------------------------------------------------
+
+.text
+_start:
+    # ---- read all of stdin into inbuf until read returns 0 ----
+    xor r12d, r12d            # total = 0
+read_loop:
+    xor eax, eax              # SYS_read = 0
+    xor edi, edi              # fd = 0 (stdin)
+    lea rsi, [rip + inbuf]
+    add rsi, r12              # append at inbuf + total
+    mov edx, 65536
+    sub rdx, r12              # never run past the end of inbuf
+    syscall
+    test rax, rax
+    jz read_done
+    add r12, rax              # total += bytes read (short reads are kept going)
+    jmp read_loop
+read_done:
+
+    # ---- emit one row per 16 input bytes ----
+    xor r13d, r13d            # off = 0
+row_loop:
+    cmp r13, r12
+    jae rows_done
+    call emit_row
+    add r13, 16
+    jmp row_loop
+rows_done:
+
+    # ---- final offset line: total length as 8 hex digits + newline ----
+    lea r8, [rip + linebuf]
+    mov rax, r12
+    call hex8
+    mov byte ptr [r8], 10
+    inc r8
+    # write the line
+    mov rdx, r8
+    lea rax, [rip + linebuf]
+    sub rdx, rax              # length
+    mov eax, 1                # SYS_write = 1
+    mov edi, 1                # fd = 1 (stdout)
+    lea rsi, [rip + linebuf]
+    syscall
+
+    # ---- exit(0) ----
+    xor edi, edi              # status = 0
+    mov eax, 60               # SYS_exit = 60
+    syscall
+
+# ---------------------------------------------------------------
+# hex8: write the 8 lowercase hex digits of rax at [r8],
+#       advance r8 by 8.
+#       clobbers: rdx, r9, r10 (rax is restored by the rotations)
+# ---------------------------------------------------------------
+hex8:
+    mov edx, 8                # digit counter
+hex8_loop:
+    rol eax, 4                # bring the top nibble to the bottom
+    movzx r9d, al
+    and r9d, 0xf
+    movzx r10d, byte ptr [hexd + r9]
+    mov [r8], r10b
+    inc r8
+    dec edx
+    jnz hex8_loop
+    ret
+
+# ---------------------------------------------------------------
+# emit_row: print the row starting at byte offset r13.
+#           r12 = total input length, r13 = offset.
+#           clobbers: rax, rbx, rcx, rdx, r8, r9, r10, r14, r15
+# ---------------------------------------------------------------
+emit_row:
+    lea r15, [rip + linebuf]  # r15 = line buffer base
+    # n = min(16, total - off)
+    mov rbx, r12
+    sub rbx, r13
+    cmp rbx, 16
+    jbe er_have_n
+    mov ebx, 16
+er_have_n:
+    # r14 = inbuf + off
+    lea r14, [rip + inbuf]
+    add r14, r13
+
+    # 1) offset as 8 hex digits
+    mov r8, r15
+    mov rax, r13
+    call hex8
+
+    # two spaces after the offset field
+    mov word ptr [r8], 0x2020
+    add r8, 2
+
+    # 2) sixteen 3-character slots (2 hex digits + space, or 3 spaces),
+    #    plus one extra space after position 7
+    xor ecx, ecx
+er_slot:
+    cmp rcx, rbx              # i < n ?
+    jae er_pad3
+    movzx eax, byte ptr [r14 + rcx]
+    mov r9d, eax
+    shr r9d, 4
+    and r9d, 0xf
+    movzx r10d, byte ptr [hexd + r9]
+    mov [r8], r10b            # high hex digit
+    mov r9d, eax
+    and r9d, 0xf
+    movzx r10d, byte ptr [hexd + r9]
+    mov [r8 + 1], r10b        # low hex digit
+    mov byte ptr [r8 + 2], 0x20
+    add r8, 3
+    jmp er_slot_next
+er_pad3:
+    mov word ptr [r8], 0x2020 # three spaces for an empty slot
+    mov byte ptr [r8 + 2], 0x20
+    add r8, 3
+er_slot_next:
+    cmp rcx, 7                # one extra space after the eighth byte slot
+    jne er_no_extra
+    mov byte ptr [r8], 0x20
+    inc r8
+er_no_extra:
+    inc rcx
+    cmp rcx, 16
+    jb er_slot
+
+    # one space before the ASCII column
+    mov byte ptr [r8], 0x20
+    inc r8
+
+    # 3) '|', the n printable characters, '|', newline
+    mov byte ptr [r8], 0x7c   # '|'
+    inc r8
+    xor ecx, ecx
+er_char:
+    cmp rcx, rbx
+    jae er_char_done
+    movzx eax, byte ptr [r14 + rcx]
+    cmp eax, 0x20             # printable range 0x20..0x7E
+    jb er_dot
+    cmp eax, 0x7e
+    jbe er_put
+er_dot:
+    mov eax, 0x2e             # '.'
+er_put:
+    mov [r8], al
+    inc r8
+    inc rcx
+    jmp er_char
+er_char_done:
+    mov byte ptr [r8], 0x7c   # '|'
+    mov byte ptr [r8 + 1], 10 # newline
+    inc r8
+    inc r8
+
+    # write the finished line to stdout
+    mov rdx, r8
+    sub rdx, r15              # length
+    mov eax, 1                # SYS_write = 1
+    mov edi, 1                # fd = 1 (stdout)
+    mov rsi, r15
+    syscall
+    ret
+
+# ---------------------------------------------------------------
+# data
+# ---------------------------------------------------------------
+
+.section .rodata
+hexd:
+    .ascii "0123456789abcdef"
+
+.bss
+.align 8
+inbuf:
+    .zero 65536               # the whole input, at most 65536 bytes
+linebuf:
+    .zero 80                  # one output line, at most 79 bytes長
+```

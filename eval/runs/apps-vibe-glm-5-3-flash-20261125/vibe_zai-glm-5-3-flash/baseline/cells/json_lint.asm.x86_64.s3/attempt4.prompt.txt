@@ -1,0 +1,601 @@
+Write the complete program `json_lint`: a static Linux executable for x86-64 (AMD64), written in assembly. There is no C library, no C runtime and no helper code: you write the entry point `_start`, every function, every table and string, and make the system calls yourself.
+
+Entry state (as the Linux kernel sets it up): execution starts at the label `_start`. rsp is 16-byte aligned and points at argc = 0, followed by the NULL terminators of an empty argv, an empty envp and an empty auxiliary vector: the program gets no arguments. Every other general-purpose register is zero, and the direction flag is clear. There is no return address: `_start` must never return with `ret`; the program ends only through the exit system call.
+
+System calls: the `syscall` instruction, with the system call number in rax and the arguments in rdi, rsi, rdx; the result comes back in rax. The kernel overwrites rcx and r11; every other register is preserved. Exactly these four are available:
+- read = 0: read(fd = 0, buf, count) reads up to count bytes of standard input into buf; returns the number of bytes read, 0 at end of input.
+- write = 1: write(fd, buf, count) with fd 1 (standard output) or 2 (standard error); returns count.
+- exit = 60: exit(status) ends the program; the exit status is the low 8 bits of status.
+- exit_group = 231: the same as exit.
+Any other system call number, another file descriptor, `int 0x80` or `sysenter` stops the program with an error, and so does a buffer that is not entirely inside the program's memory.
+
+Memory: the program's own sections plus a stack of 1 MiB below the entry sp. There is no heap (no brk, no mmap, no malloc): put working storage in `.bss` (zero-initialised), at most 1 MiB in total, or on the stack. Code is not writable. Any access outside these areas stops the program. Each test run may execute at most 50,000,000 instructions.
+
+Output format: one complete assembly source file in GNU assembler (GNU as) syntax, Intel flavour without register prefixes: the harness puts `.intel_syntax noprefix` in front of your text, so do not write it yourself. Examples: `mov rax, qword ptr [rbx + rcx*8]`, `movzx eax, byte ptr [rsi]`, `lea rsi, [rip + buffer]`. Comments start with `#`; do not use `;`.
+Allowed in the file:
+- Sections: `.text` (code), `.section .rodata` (read-only data), `.data` (initialised writable data), `.bss` (zero-initialised space: only `.zero`/`.space` and alignment). Instructions go in `.text` only.
+- Data directives: `.byte`, `.short`/`.2byte`, `.word` (2 bytes on this target), `.long`/`.int`/`.4byte`, `.quad`/`.8byte`, `.ascii`, `.asciz`/`.string`, `.zero`/`.space`, alignment with `.align`/`.balign`/`.p2align`, and `.globl`/`.global` (write `.globl _start`).
+- Labels `name:` in any section, and GNU local labels `1:` referenced as `1f` (next) / `1b` (previous).
+- Constants: `.equ name, value` (or `.set name, value`, or `name = value`), where value is a number or a difference of labels defined earlier in the same section (e.g. `msg_len = . - msg`). Define every constant before its first use.
+- Addressing data: rip-relative, `lea rdi, [rip + table]` or `mov al, byte ptr [rip + table + 3]`. The program is linked at fixed low addresses, so absolute forms (`mov esi, offset buffer`, `movzx eax, byte ptr [table + rcx]`) work as well.
+Not allowed: macros (`.macro`, `.rept`, `.irp`), conditional assembly (`.if`), `.include`, `.incbin`, `.fill`, `.org`, `.comm`/`.lcomm`, `.inst`, `.cfi_*` directives, section stacks (`.pushsection`) and any other section. No libc and no other library: there is nothing to link against, so every symbol you use must be defined in your file.
+Instruction set: x86-64 with SSE up to SSE4.2 (including SSSE3, SSE4.1 and crc32), POPCNT, LZCNT, BMI1/BMI2 (andn, bextr, blsi, blsr, tzcnt, bzhi, mulx, pdep, pext, rorx, sarx, shlx, shrx), MOVBE, AES-NI and PCLMULQDQ. Not supported (rejected): AVX, AVX2, AVX-512, FMA, F16C and every other VEX/EVEX vector instruction, ADX (adcx/adox; use adc) and SHA.
+Output ONLY the assembly source: no Markdown fences, no prose before or after it.
+
+Specification: Task `json_lint`: check that standard input is exactly one valid JSON document (RFC 8259 grammar) and report
+the byte offset of the first error.
+
+Grammar (byte-level):
+- document = ws value ws, and nothing else. ws = any number of the bytes space 0x20, tab 0x09, newline 0x0A,
+  carriage return 0x0D (only these four).
+- value = object | array | string | number | `true` | `false` | `null` (lowercase only).
+- object = `{` ws `}`, or `{` ws member (ws `,` ws member)* ws `}`, where member = string ws `:` ws value.
+  array = `[` ws `]`, or `[` ws value (ws `,` ws value)* ws `]`. No trailing commas.
+- string = `"` chars `"`. A char is any byte 0x20-0xFF except `"` (0x22) and `\` (0x5C) (bytes >= 0x80 are
+  accepted as they are; no UTF-8 validation), or an escape: `\` followed by one of `"` `\` `/` `b` `f` `n` `r`
+  `t`, or `\u` followed by exactly 4 hex digits (`0-9a-fA-F`; any code unit, surrogates are not checked).
+  Bytes 0x00-0x1F inside a string are errors.
+- number = `-`? int frac? exp?, where int = `0` | a digit `1`-`9` followed by any digits; frac = `.` and one or
+  more digits; exp = `e` or `E`, an optional `+` or `-`, and one or more digits. (So `01`, `+1`, `.5`, `1.`,
+  `1e`, `-` are not valid numbers.)
+
+Output: if the input is valid, print `ok\n` and exit with status 0. Otherwise print `error at N\n` (N in
+decimal, no padding) and exit with status 1, where N is the 0-based offset of the first byte at which the input
+stops being the beginning of some valid document: the first byte that no valid document could have at that
+position given all the bytes before it. If every byte of the input is such a valid beginning but the document is
+incomplete (this includes empty and whitespace-only input), N is the length of the input.
+
+Examples: `[1, 2]` ok; empty input `error at 0`; `[1,]` `error at 3`; `{"a" 1}` `error at 5`; `01` `error at 1`;
+`tru` `error at 3`; `trux` `error at 3`; `[1] x` `error at 4`; `"a<TAB>b"` (a raw tab byte) `error at 2`;
+`-` `error at 1`; `1.e5` `error at 2`.
+
+Limits: the input is at most 65536 bytes; arrays and objects are nested at most 1000 deep. These limits
+describe the inputs you will be given; you do not need to detect or report inputs that exceed them.
+
+Input and output (applies to this whole task):
+- The input is the complete contents of standard input (file descriptor 0). Read it with `read` until `read`
+  returns 0 (end of input). A `read` may return FEWER bytes than requested, at any position (in the middle of a
+  line, a token or a group of bytes), so keep calling it; only a return value of 0 means end of input.
+- Write the output to standard output (file descriptor 1). Only the bytes this task describes may appear on
+  standard output (standard error is ignored). Every output byte must be written before the program exits.
+- Finish with `exit` (or `exit_group`) and the exit status this task gives. The program must not run off the end
+  of its code or crash.
+
+Your previous attempt was:
+<previous>
+.globl _start
+
+.equ SYS_READ,   0
+.equ SYS_WRITE,  1
+.equ SYS_EXIT,   60
+.equ FD_STDOUT,  1
+
+.equ BUF_CAP, 65536
+.equ STK_CAP, 1200
+.equ OK_MSG_LEN, 3
+
+# parser states (in r15)
+.equ ST_VALUE, 0
+.equ ST_AFTER, 1
+.equ ST_COLON, 2
+
+# container stack entry codes
+.equ E_ARR_OPEN, 1
+.equ E_OBJ_OPEN, 2
+.equ E_ARR,      3
+.equ E_OBJ_KEY,  4
+.equ E_OBJ_VAL,  5
+
+.text
+# r12 = input length
+# rbx = buffer base
+# r13 = current position
+# r14 = container stack depth
+# r15 = parser state
+_start:
+    xor r12d, r12d
+read_loop:
+    xor eax, eax                  # SYS_read
+    xor edi, edi
+    lea rsi, [rip + buf]
+    add rsi, r12
+    mov edx, BUF_CAP
+    sub rdx, r12
+    je read_done
+    syscall
+    test rax, rax
+    jle read_done
+    add r12, rax
+    jmp read_loop
+read_done:
+
+    lea rbx, [rip + buf]
+    xor r13d, r13d
+    xor r14d, r14d
+    xor r15d, r15d                # ST_VALUE
+
+main_loop:
+    cmp r15d, ST_AFTER
+    je state_after
+    cmp r15d, ST_COLON
+    je state_colon
+
+# ---- state ST_VALUE: a value must start here ----
+state_value:
+    call skip_ws
+    cmp r13, r12
+    jae emit_error                # reached end of input
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, '"'
+    je do_string
+    cmp al, '['
+    je sv_open_arr
+    cmp al, '{'
+    je sv_open_obj
+    cmp al, ']'
+    je sv_close_arr
+    cmp al, '}'
+    je sv_close_obj
+    cmp al, 't'
+    je lit_true
+    cmp al, 'f'
+    je lit_false
+    cmp al, 'n'
+    je lit_null
+    cmp al, '-'
+    je sv_number
+    sub al, '0'
+    cmp al, 9
+    jbe sv_number
+    jmp emit_error
+
+sv_open_arr:
+    call key_expected
+    test eax, eax
+    jnz emit_error
+    mov byte ptr [stk + r14], E_ARR_OPEN
+    inc r14
+    jmp main_loop
+
+sv_open_obj:
+    call key_expected
+    test eax, eax
+    jnz emit_error
+    mov byte ptr [stk + r14], E_OBJ_OPEN
+    inc r14
+    jmp main_loop
+
+sv_close_arr:
+    test r14, r14
+    jz emit_error
+    movzx eax, byte ptr [stk + r14 - 1]
+    cmp eax, E_ARR_OPEN
+    jne emit_error
+    dec r14
+    mov r15d, ST_AFTER
+    jmp main_loop
+
+sv_close_obj:
+    test r14, r14
+    jz emit_error
+    movzx eax, byte ptr [stk + r14 - 1]
+    cmp eax, E_OBJ_OPEN
+    jne emit_error
+    dec r14
+    mov r15d, ST_AFTER
+    jmp main_loop
+
+do_string:
+    test r14, r14
+    jz scalar_string
+    movzx eax, byte ptr [stk + r14 - 1]
+    cmp eax, E_OBJ_OPEN
+    je key_string
+    cmp eax, E_OBJ_KEY
+    je key_string
+scalar_string:
+    call parse_string
+    mov r15d, ST_AFTER
+    jmp main_loop
+key_string:
+    call parse_string
+    mov byte ptr [stk + r14 - 1], E_OBJ_VAL
+    mov r15d, ST_COLON
+    jmp main_loop
+
+lit_true:
+    call key_expected
+    test eax, eax
+    jnz emit_error
+    lea rdi, [rip + lit_t]
+    mov ecx, 4
+    call match_lit
+    mov r15d, ST_AFTER
+    jmp main_loop
+lit_false:
+    call key_expected
+    test eax, eax
+    jnz emit_error
+    lea rdi, [rip + lit_f]
+    mov ecx, 5
+    call match_lit
+    mov r15d, ST_AFTER
+    jmp main_loop
+lit_null:
+    call key_expected
+    test eax, eax
+    jnz emit_error
+    lea rdi, [rip + lit_n]
+    mov ecx, 4
+    call match_lit
+    mov r15d, ST_AFTER
+    jmp main_loop
+
+sv_number:
+    call key_expected
+    test eax, eax
+    jnz emit_error
+    call parse_number
+    mov r15d, ST_AFTER
+    jmp main_loop
+
+# ---- state ST_COLON: ':' required after an object key ----
+state_colon:
+    call skip_ws
+    cmp r13, r12
+    jae emit_error
+    cmp byte ptr [rbx + r13], ':'
+    jne emit_error
+    inc r13
+    mov r15d, ST_VALUE
+    jmp main_loop
+
+# ---- state ST_AFTER: after a complete value ----
+state_after:
+    call skip_ws
+    cmp r13, r12
+    jae after_eof
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, ','
+    je af_comma
+    cmp al, ']'
+    je af_close_arr
+    cmp al, '}'
+    je af_close_obj
+    jmp emit_error
+af_comma:
+    test r14, r14
+    jz emit_error
+    movzx eax, byte ptr [stk + r14 - 1]
+    cmp eax, E_ARR
+    je af_comma_arr
+    cmp eax, E_ARR_OPEN
+    je af_comma_arr
+    cmp eax, E_OBJ_VAL
+    je af_comma_obj
+    jmp emit_error
+af_comma_arr:
+    mov byte ptr [stk + r14 - 1], E_ARR
+    mov r15d, ST_VALUE
+    jmp main_loop
+af_comma_obj:
+    mov byte ptr [stk + r14 - 1], E_OBJ_KEY
+    mov r15d, ST_VALUE
+    jmp main_loop
+af_close_arr:
+    test r14, r14
+    jz emit_error
+    movzx eax, byte ptr [stk + r14 - 1]
+    cmp eax, E_ARR
+    je af_pop_arr
+    cmp eax, E_ARR_OPEN
+    jne emit_error
+af_pop_arr:
+    dec r14
+    mov r15d, ST_AFTER
+    jmp main_loop
+af_close_obj:
+    test r14, r14
+    jz emit_error
+    movzx eax, byte ptr [stk + r14 - 1]
+    cmp eax, E_OBJ_VAL
+    jne emit_error
+    dec r14
+    mov r15d, ST_AFTER
+    jmp main_loop
+after_eof:
+    test r14, r14
+    jnz emit_error
+    mov edi, FD_STDOUT
+    lea rsi, [rip + ok_msg]
+    mov edx, OK_MSG_LEN
+    mov eax, SYS_WRITE
+    syscall
+    xor edi, edi
+    mov eax, SYS_EXIT
+    syscall
+
+# ---- helper: al = 1 if the top of stack sits at a key position ----
+key_expected:
+    xor eax, eax
+    test r14, r14
+    jz ke_out
+    movzx ecx, byte ptr [stk + r14 - 1]
+    cmp ecx, E_OBJ_OPEN
+    je ke_yes
+    cmp ecx, E_OBJ_KEY
+    je ke_yes
+    jmp ke_out
+ke_yes:
+    mov eax, 1
+ke_out:
+    ret
+
+# ---- helper: skip whitespace, may clobber rax only ----
+skip_ws:
+    cmp r13, r12
+    jae sw_done
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x20
+    je sw_adv
+    cmp al, 0x09
+    je sw_adv
+    cmp al, 0x0A
+    je sw_adv
+    cmp al, 0x0D
+    je sw_adv
+    jmp sw_done
+sw_adv:
+    inc r13
+    jmp skip_ws
+sw_done:
+    ret
+
+# ---- helper: match literal at rdi, ecx bytes; errors on mismatch or end ----
+match_lit:
+    mov r8d, ecx
+ml_loop:
+    cmp r13, r12
+    jae emit_error
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, byte ptr [rdi]
+    jne emit_error
+    inc r13
+    inc rdi
+    dec r8d
+    jnz ml_loop
+    ret
+
+# ---- helper: parse string, entry at '"' ----
+parse_string:
+    inc r13
+ps_loop:
+    cmp r13, r12
+    jae emit_error
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, '"'
+    je ps_close
+    cmp al, '\\'
+    je ps_escape
+    cmp al, 0x20
+    jb emit_error
+    inc r13
+    jmp ps_loop
+ps_escape:
+    inc r13
+    cmp r13, r12
+    jae emit_error
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 'u'
+    je ps_hex_init
+    cmp al, '"'
+    je ps_esc_ok
+    cmp al, '\\'
+    je ps_esc_ok
+    cmp al, '/'
+    je ps_esc_ok
+    cmp al, 'b'
+    je ps_esc_ok
+    cmp al, 'f'
+    je ps_esc_ok
+    cmp al, 'n'
+    je ps_esc_ok
+    cmp al, 'r'
+    je ps_esc_ok
+    cmp al, 't'
+    je ps_esc_ok
+    jmp emit_error
+ps_esc_ok:
+    inc r13
+    jmp ps_loop
+ps_hex_init:
+    inc r13
+    mov r8d, 4
+ps_hex:
+    cmp r13, r12
+    jae emit_error
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, '0'
+    jb ps_hex_bad
+    cmp al, '9'
+    jbe ps_hex_ok
+    mov dl, al
+    or dl, 0x20
+    cmp dl, 'a'
+    jb ps_hex_bad
+    cmp dl, 'f'
+    ja ps_hex_bad
+ps_hex_ok:
+    inc r13
+    dec r8d
+    jnz ps_hex
+    jmp ps_loop
+ps_hex_bad:
+    jmp emit_error
+ps_close:
+    inc r13
+    ret
+
+# ---- helper: parse number at current position ----
+parse_number:
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, '-'
+    jne pn_first
+    inc r13
+pn_first:
+    cmp r13, r12
+    jae emit_error
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, '0'
+    jb emit_error
+    cmp al, '9'
+    ja emit_error
+    inc r13
+    cmp al, '0'
+    je pn_zero
+pn_intloop:
+    cmp r13, r12
+    jae pn_frac
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, '0'
+    jb pn_frac
+    cmp al, '9'
+    ja pn_frac
+    inc r13
+    jmp pn_intloop
+pn_zero:
+    cmp r13, r12
+    jae pn_frac
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, '0'
+    jb pn_frac
+    cmp al, '9'
+    ja pn_frac
+    jmp emit_error
+pn_frac:
+    cmp r13, r12
+    jae pn_done
+    cmp byte ptr [rbx + r13], '.'
+    jne pn_exp
+    inc r13
+    cmp r13, r12
+    jae emit_error
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, '0'
+    jb emit_error
+    cmp al, '9'
+    ja emit_error
+pn_fracloop:
+    inc r13
+    cmp r13, r12
+    jae pn_done
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, '0'
+    jb pn_exp
+    cmp al, '9'
+    ja pn_exp
+    jmp pn_fracloop
+pn_exp:
+    cmp r13, r12
+    jae pn_done
+    movzx eax, byte ptr [rbx + r13]
+    and al, 0xDF
+    cmp al, 'E'
+    jne pn_done
+    inc r13
+    cmp r13, r12
+    jae emit_error
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, '+'
+    je pn_exp_sign
+    cmp al, '-'
+    jne pn_exp_digit
+pn_exp_sign:
+    inc r13
+    cmp r13, r12
+    jae emit_error
+    movzx eax, byte ptr [rbx + r13]
+pn_exp_digit:
+    cmp al, '0'
+    jb emit_error
+    cmp al, '9'
+    ja emit_error
+pn_exploop:
+    inc r13
+    cmp r13, r12
+    jae pn_done
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, '0'
+    jb pn_done
+    cmp al, '9'
+    ja pn_done
+    jmp pn_exploop
+pn_done:
+    ret
+
+# ---- error exit: offset is in r13 ----
+emit_error:
+    mov rax, r13
+    lea rdi, [rip + errbuf + 16]
+    xor r9d, r9d
+error_conv:
+    xor edx, edx
+    mov ecx, 10
+    div rcx
+    add dl, '0'
+    mov byte ptr [rdi], dl
+    inc rdi
+    inc r9
+    test rax, rax
+    jnz error_conv
+    lea rsi, [rip + errbuf + 9]
+error_rev:
+    dec rdi
+    movzx eax, byte ptr [rdi]
+    mov byte ptr [rsi], al
+    inc rsi
+    dec r9
+    jnz error_rev
+    mov byte ptr [rsi], 10
+    inc rsi
+    mov rdx, rsi
+    lea rsi, [rip + errbuf]
+    sub rdx, rsi
+    mov edi, FD_STDOUT
+    mov eax, SYS_WRITE
+    syscall
+    mov edi, 1
+    mov eax, SYS_EXIT
+    syscall
+
+.section .rodata
+lit_t:
+    .ascii "true"
+lit_f:
+    .ascii "false"
+lit_n:
+    .ascii "null"
+ok_msg:
+    .ascii "ok\n"
+
+.data
+errbuf:
+    .ascii "error at "
+    .zero 32
+
+.bss
+stk:
+    .space STK_CAP
+buf:
+    .space BUF_CAP
+</previous>
+It failed:
+<failure>
+Test `literals` failed (stdin delivered whole; test run 4 of 80; the runs before it passed).
+stdin (19 bytes): " [true,false,null] "
+exit status: expected 0, got 1
+stdout differs from byte 0 on (line 1, column 1 of the expected output); expected 3 bytes in total, got 11
+  expected from byte 0: "ok\n"
+  actual from byte 0:   "error at 1\n"
+</failure>
+Write a corrected, complete version. Same output format; output only the code.

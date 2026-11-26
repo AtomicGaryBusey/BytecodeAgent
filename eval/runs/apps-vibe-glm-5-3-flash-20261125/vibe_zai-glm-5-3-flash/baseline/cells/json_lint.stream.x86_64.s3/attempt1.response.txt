@@ -1,0 +1,2233 @@
+We need to write a complete x86-64 assembly program (GNU as, Intel syntax, no prefix) for json_lint. Output only assembly, no fences, no prose. We need to implement:
+
+- Read full stdin into buffer (max 65536 bytes; but we need to detect errors at N... input at most 65536, we can just read until 0 into a 64KiB+ buffer, maybe allow a bit more? "input is at most 65536 bytes; ... you do not need to detect or report inputs that exceed them" — so we can just cap the buffer at some size, e.g., read until 0 or buffer full. If buffer full, we could just stop reading (behavior undefined for larger inputs). Simpler: read into buffer, if fills beyond capacity, just stop (or keep last bytes? Doesn't matter). Let's read up to 64KiB; if read would exceed, clamp.
+
+Then parse:
+
+Grammar:
+- document = ws value ws EOF
+- ws = {0x20, 0x09, 0x0A, 0x0D}*
+- value = object | array | string | number | true | false | null
+- object: `{` ws (`}` | member (ws `,` ws member)* ws `}`), member = string ws `:` ws value
+- array similar.
+- string: `"` chars `"`; char = byte 0x20..0xFF except `"` and `\`; escape = `\` followed by one of `"\ / b f n r t` or `\u` + 4 hex digits. Bytes 0x00-0x1F in string are errors.
+- number: `-`? int frac? exp?; int = `0` | [1-9] digits*; frac = `.` digits+; exp = [eE] [+-]? digits+.
+
+Error reporting: byte offset of first byte at which input stops being a valid beginning of a document. This is the standard "longest valid prefix" semantics: parse greedily; the error position is where the parser fails. Careful: the requirement says "the first byte that no valid document could have at that position given all bytes before it" — this matches a straightforward recursive descent parser that, upon encountering an unexpected byte, reports its offset. But we must be careful with cases like `01`: parser parses `0` as number, then after value expects ws then EOF; next byte is `1` at offset 1 — error at 1. Correct.
+
+`1.e5`: number: `1`, then `.`, then frac needs digits: `e` is not a digit, so error at offset 2. Correct.
+
+`tru`: start of value, `t` → expects `true`, but only "tr" matches then EOF at offset 3? Input "tru" length 3: parse value: sees 't', tries "true": 'r','u' match, then need 'e', but offset 3 is EOF → error at 3 (input length). "trux": 'x' doesn't match 'e' at offset 3 → error at 3. So literal parsing: on mismatch report current offset; on EOF report offset = position (which equals length at that point).
+
+`[1] x`: after value, ws, expect EOF but 'x' at offset 4 → error at 4. Correct.
+
+`"a<TAB>b"`: string, 'a' ok, tab at offset 2 → error at 2. Correct.
+
+`-`: parse number: '-', then int needs digit; EOF at offset 1 → error at 1.
+
+`[1,]`: after comma, expect value; ']' at offset 3 → error at 3. Correct.
+
+`{"a" 1}`: after member string, ws, expect ':'; '1' at offset 5 → error at 5. Correct.
+
+Empty input: document = ws value ws; after ws, expect value; EOF at 0 → error at 0.
+
+So a standard recursive descent parser reporting the offset at point of failure works. The key subtlety: "the first byte that no valid document could have at that position" — greedy parse with backtracking? Consider input like `[1,2` — inside array after comma, parse value 2, then ws, expect `,` or `]`; EOF → error at offset 4 (length). Good.
+
+But consider a case where greedy parsing might fail but backtracking would succeed? E.g., `true` vs number: tokens are distinguishable by first byte. Numbers: `-`? then digits. Strings start with `"`. literals with t/f/n. Structures with {/[. Each value's first byte uniquely determines type, and numbers fully determined by their own grammar (greedy maximal munch of number is exactly the number grammar). No backtracking needed. However: consider like `123abc` — number parses `123`, then expect EOF, 'a' at offset 3 → error at 3. That's correct since no valid document can have 'a' there.
+
+One subtlety: "the first byte at which the input stops being the beginning of some valid document". Consider `[1 2]` — after 1, ws, expect ',' or ']'; '2' at offset 3 → error at 3. Correct.
+
+Consider nested error deep: e.g. `[[["x"]]]` fine. Errors inside nested structures report the inner offset. Since parser proceeds left to right, first failure encountered in left-to-right order... Hmm, is the first failure in parse order always the first byte that no valid document could have? I think yes for this grammar, since a valid document's prefix determines everything up to that point uniquely? Not exactly uniquely (e.g., value boundaries?), but the standard result: for JSON-like grammars without ambiguity, the greedy parse's failure point is the error position. Actually, could there be a case where a greedy parse fails at position p but a valid document exists with different parse that fails later? Example: number `1` followed by more digits vs... digits are maximal munch, unambiguous. Consider `0.5` vs `0` then... `0` followed by `.5`? Number grammar: int=`0`, frac=`.5`. No ambiguity.
+
+Consider strings: `"a\"` — within string, escape handling: `\"` is escape, then `"` closes string. Unambiguous.
+
+Consider exponent: `1e5` — exp parses. What about `1ex`? — error at offset 2 (after 'e', need digit or sign; 'x' fail). Correct.
+
+So simple recursive descent with error at current position on failure, and EOF reported at current position (== length if EOF encountered, since input can't have more bytes—wait, EOF at current position: if we're at offset p and need more bytes but input has length L and p >= L... actually p == L since we only advance on successful match. So report p which equals L. But spec says "If every byte of the input is such a valid beginning but the document is incomplete ..., N is the length of the input." Our p == L. Good.
+
+Now design the parser.
+
+Data structures: input buffer (64KiB) in .bss, plus a depth stack. Nesting at most 1000; we do not need to detect exceeding... but inputs given respect it. We can use the machine stack for recursion (recursion depth up to ~1000, each frame small; 1MiB stack plenty). Alternatively iterative with explicit stack. Recursion is simpler to write.
+
+Parser pseudocode:
+
+```
+pos = 0 (r8 or a register)
+len = input length
+
+skip_ws: while pos < len and buf[pos] in {0x20,0x09,0x0A,0x0D}: pos++
+
+parse_value:
+  skip_ws
+  if pos >= len: error at pos
+  c = buf[pos]
+  switch c:
+    '{': parse_object
+    '[': parse_array
+    '"': parse_string  (string also used for member keys; parse_string checks chars/escapes and closing quote)
+    't': expect "true"
+    'f': expect "false"
+    'n': expect "null"
+    '-': parse_number (with minus)
+    digit (0-9): parse_number
+    else: error at pos
+
+parse_object (called with pos at '{'):
+  pos++ (past '{')
+  skip_ws
+  if pos>=len: error
+  if buf[pos]=='}': pos++; return
+  loop:
+    skip_ws
+    expect '"' else error at pos ; parse_string
+    skip_ws
+    expect ':' else error at pos; pos++
+    parse_value
+    skip_ws
+    if pos>=len: error at pos
+    c=buf[pos]
+    if c==',': pos++; goto loop
+    if c=='}': pos++; return
+    else error at pos
+
+Wait: careful — after `{`, we skip ws, then check for `}` or member. Member starts with string (after ws). Let me structure:
+
+parse_object:
+  pos++  # past '{'
+  skip_ws
+  if pos < len and buf[pos] == '}': pos++; return
+  # else loop of members
+  loop:
+    skip_ws
+    if pos>=len: error at pos
+    if buf[pos] != '"': error at pos
+    parse_string  # pos advances past closing quote
+    skip_ws
+    if pos>=len or buf[pos] != ':': error at pos
+    pos++
+    parse_value
+    skip_ws
+    if pos>=len: error at pos
+    if buf[pos] == ',': pos++; jump loop
+    if buf[pos] == '}': pos++; return
+    error at pos
+
+Actually the skip_ws at start of loop is duplicative (skip_ws already done after '{' first time, and after ',' ... hmm after ',' we need skip_ws before member). Let me just do: after '{', jump into loop at "skip_ws" but check for '}' before first member. Restructure:
+
+parse_object:
+  pos++
+  skip_ws
+  cmp '}' -> if yes pos++ return
+  member_loop:
+    # pos at start of member (after ws)
+    if pos>=len: error
+    if buf[pos] != '"': error
+    call parse_string
+    skip_ws
+    expect ':' (else error at pos); pos++
+    call parse_value   # parse_value starts with skip_ws
+    skip_ws
+    if pos>=len: error at pos
+    c = buf[pos]
+    if c == ',': pos++; skip_ws? no—go to member_loop start which expects string immediately... after ',' we need skip_ws. Let me add skip_ws at top of member_loop after comma. Actually cleaner:
+
+  member_loop:
+    skip_ws            # harmless first time
+    if pos>=len: error
+    if buf[pos] != '"': error
+    call parse_string
+    skip_ws
+    expect ':': pos++
+    call parse_value
+    skip_ws
+    if pos>=len: error
+    c=buf[pos]
+    if c==',': pos++; jmp member_loop
+    if c=='}': pos++; return
+    error at pos
+
+Yes, put skip_ws at top of member_loop; initial check for '}' happens before entering loop, then loop starts with skip_ws (no-op first iteration since we already skipped... actually after checking '}' we haven't skipped more ws; skip_ws is fine).
+
+parse_array similar:
+  pos++
+  skip_ws
+  if '} equivalent: buf[pos]==']': pos++; return
+  value_loop:
+    call parse_value   # skip_ws inside
+    skip_ws   # parse_value ends right after value with no trailing ws? parse_value: skip_ws at start, then parses value. After value, no ws skipped. So skip_ws here needed.
+    if pos>=len: error
+    c=buf[pos]
+    if c==',': pos++; jmp value_loop
+    if c==']': pos++; return
+    error at pos
+
+parse_string: called with pos at '"'.
+  pos++  # past opening quote
+  loop:
+    if pos>=len: error at pos
+    c = buf[pos]
+    if c == '"': pos++; return
+    if c == '\\': handle escape:
+       pos++
+       if pos>=len: error at pos
+       c=buf[pos]
+       if c in {", \, /, b, f, n, r, t}: pos++; jmp loop
+       if c == 'u':
+          pos++
+          for 4 times:
+            if pos>=len: error at pos
+            hexdigit = buf[pos]; if not hex digit: error at pos
+            pos++
+          jmp loop
+       else error at pos
+    if c < 0x20: error at pos   # control bytes are errors (0x00-0x1F)
+    else pos++; jmp loop    # 0x20..0xFF except " and \ — note c>=0x20 covered; DEL etc fine (unsigned compare; use unsigned byte compare)
+
+parse_number: called with pos at '-' or digit.
+  if c=='-': pos++; (then need digit)
+  # int part
+  if pos>=len: error at pos
+  c=buf[pos]
+  if c=='0': pos++
+  elif '1'<=c<='9': pos++; while pos<len and digit(buf[pos]): pos++
+  else: error at pos
+  # frac
+  if pos<len and buf[pos]=='.':
+     pos++
+     if pos>=len or not digit: error at pos
+     while pos<len and digit: pos++
+  # exp
+  if pos<len and buf[pos] in {'e','E'}:
+     pos++
+     if pos<len and buf[pos] in {'+','-'}: pos++
+     if pos>=len or not digit: error at pos
+     while pos<len and digit: pos++
+  return
+
+Top level:
+  skip_ws
+  call parse_value  (which skips ws again — fine)
+  skip_ws
+  if pos < len: error at pos
+  else: print "ok\n", exit 0
+
+Error routine: print "error at N\n" with N decimal, exit 1. N can be up to ~65535 → decimal conversion with division. But no div issues: we can use div instruction (it's fine, part of base ISA). Convert number to decimal: repeated div by 10, buffer of digits. Use a small buffer in .bss or stack.
+
+I/O: read loop: read(0, buf + total, remaining) until 0. Buffer 65536 bytes... Actually to be safe, make buffer maybe 65536 and stop when full (inputs won't exceed). If read returns -1? Not expected; treat errors as... just treat negative as 0? rax is a signed value; read syscalls return >=0 or negative errno. We'll just check: if rax == 0 → done; else add to total; if total == capacity, done. Negative rax would be huge as unsigned... Let's test sign: test rax, rax; js → treat as end? Or just琉. Simpler: if rax <= 0, done. Actually js (sign flag) covers negative. Then done. Fine.
+
+Registers allocation: I'll use a memory location or registers for pos. Let me use r8 for pos? But syscalls clobber rcx, r11 only. Recursion uses registers across calls... Simpler: keep `pos` in a callee-saved register (rbx, rbp, r12-r15) and len in another. But syscalls don't preserve... kernel syscall preserves all except rax, rcx, r11. Recursion: we need to save caller-saved across recursive calls. Let me define: pos in r12, len in r13, buf pointer in r14. Callee-saved in C convention but here we define our own convention: parse functions preserve r12, r13, r14 and use rax etc. Actually to be safe, in recursive calls, we push/pop registers we need preserved.
+
+Let me write the code with a convention: parse_value and subroutines may clobber rax, rcx, rdx, rsi, rdi, r8-r11 (r11 also clobbered by syscall anyway), and preserve rbx, rbp, r12-r15. Temporaries inside subroutines that must survive a recursive call: push/pop.
+
+Within parse_value: we load c = buf[pos] and dispatch. For numbers, we don't need to keep c across recursive calls (number parsing has no recursion). For object/array, structure parsing: in member_loop, after parse_string we need... let's just always reload from buffer.
+
+parse_value dispatch: load byte into eax, compare with constants, jump to handlers. Handlers for '{' and '[' call parse_object/parse_array which internally call parse_value — recursion. Their own temporaries: in member_loop, c loaded after parse_value, no cross-call liveness except pos which is in r12 (preserved by convention). Good.
+
+Let me write actual assembly.
+
+```
+.equ SYS_READ, 0
+.equ SYS_WRITE, 1
+.equ SYS_EXIT, 1 ... exit = 60, exit_group = 231.
+
+.equ BUFSIZE, 65536
+
+.section .rodata
+msg_ok: .ascii "ok\n"
+msg_err: .ascii "error at "
+newline: maybe include in strings.
+
+Actually build: "error at " then number then "\n". I'll write "error at " (9 bytes), then digits, then "\n".
+
+.section .bss
+.lalign? use .align 8? Actually buffers: inbuf: .space 65536; numbuf: .space 24 — wait numbuf on stack is fine. Actually digits buffer: we can generate digits into a stack buffer and write them in reverse from computed position. Simpler: fixed 20-byte buffer in .bss, fill from end.
+
+.text
+.globl _start
+_start:
+  # read all input
+  xor r12, r12        # total... wait pos registers. Let me use separate regs: total read length goes to len eventually. Use r13 = len? We don't know len until reading done. Use rbx as read pointer during reading.
+  
+  xor ebx, ebx        # total = 0
+read_loop:
+  lea rsi, [rip + inbuf]
+  add rsi, rbx
+  mov rdx, BUFSIZE
+  sub rdx, rbx
+  test rdx, rdx
+  jz read_done        # buffer full
+  xor edi, edi        # fd 0 = stdin
+  xor eax, eax        # SYS_READ
+  syscall
+  test rax, rax
+  jle read_done       # 0 or error: end
+  add rbx, rax
+  jmp read_loop
+read_done:
+  mov r13, rbx        # len
+  lea r14, [rip + inbuf]
+  xor r12, r12        # pos = 0
+  
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jge print_ok        # Actually pos < len means trailing junk: error at pos.
+  # error at pos:
+  jmp print_error    ... or fall through to print_error since print_error uses r12? Wait r12 = pos. print_error converts r12 to decimal. Let's organize:
+
+after parse_value and skip_ws:
+  cmp r12, r13
+  jb print_error     # trailing garbage at pos r12
+print_ok:
+  # write "ok\n"
+  lea rsi, [rip+msg_ok]
+  mov edx, ok_len
+  mov edi, 1
+  mov eax, 1
+  syscall
+  mov edi, 0
+  mov eax, 60
+  syscall
+
+print_error:
+  lea rsi, [rip+msg_err]
+  mov edx, err_len
+  mov edi, 1
+  mov eax, 1
+  syscall
+  # convert r12 to decimal
+  # digits buffer at end
+  lea rsi, [rip + numbuf + 20]   # one past end
+  mov rax, r12
+  mov rbx, 10
+  # check r12 == 0? loop handles: do-while produces at least one digit. pos 0 → "0".
+  mov rcx... let me use a register as count. Use r8 as byte count.
+  xor r8d, r8d
+digit_loop:
+  xor edx, edx
+  div rbx
+  add dl, '0'
+  dec rsi
+  mov byte ptr [rsi], dl
+  inc r8d  ... wait, r8 += 1 each iteration
+  inc r8d... hmm "dec rsi" then store; count: inc r8d
+  test rax, rax
+  jnz digit_loop
+  # write digits
+  mov rdx, r8
+  mov edi, 1
+  mov eax, 1
+  syscall
+  # newline
+  lea rsi, [rip + nl]
+  mov edx, 1
+  mov edi, 1
+  mov eax, 1
+  syscall
+  mov edi, 1
+  mov eax, 60
+  syscall
+```
+
+Wait: `div rbx` — but rbx is used to hold 10; rbx was clobbered? After read_done, rbx = total then moved into r13; we later set rbx=10 in digit_loop. Careful: our parser convention says rbx preserved by subroutines, but print_error calls no subroutines, fine. But r12 holds pos — div clobbers rax, rdx. Fine.
+
+Also check: cmp r12, r13; jb (unsigned). pos and len both small. Good — actually should use jb (unsigned below).
+
+Note: I decided errors: `jmp print_error` uses current r12. Need preserve nothing.
+
+Now skip_ws:
+
+```
+skip_ws:
+  cmp r12, r13
+  jae 9f... use local labels. Use numeric local labels carefully or named labels.
+skip_ws_loop:
+  cmp r12, r13
+  jae skip_ws_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x20
+  je skip_ws_next
+  cmp al, 0x09
+  je skip_ws_next
+  cmp al, 0x0a
+  je skip_ws_next
+  cmp al, 0x0d
+  je skip_ws_next
+  jmp skip_ws_done
+skip_ws_next:
+  inc r12
+  jmp skip_ws_loop
+skip_ws_done:
+  ret
+```
+
+parse_value:
+
+```
+parse_value:
+  call skip_ws   # or jmp into... use call; convention: call clobbers nothing extra (call pushes return; ret pops).
+  cmp r12, r13
+  jae pv_err     # error at pos
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '{'
+  je pv_obj
+  cmp al, '['
+  je pv_arr
+  cmp al, '"'
+  je pv_str
+  cmp al, 't'
+  je pv_true
+  cmp al, 'f'
+  je pv_false
+  cmp al, 'n'
+  je pv_null
+  cmp al, '-'
+  je pv_num
+  # digit?
+  cmp al, '0'
+  jb pv_err
+  cmp al, '9'
+  ja pv_err
+  jmp parse_number  # tail call — but parse_number ends with ret; since we haven't pushed anything, tail jmp fine.
+pv_true:
+  # expect "true": bytes 't','r','u','e'
+  inc r12? Actually check each: pos at 't'. Compare buf[pos+1]=='r' etc. Or loop compare with string table. Simple explicit:
+  lea rsi, [rip + s_true]
+  call expect_lit   # expects literal of length in rdx? Let's make expect_lit with rsi = literal ptr, edx = len; advances pos if match else error at pos? Careful: if mismatch, error position: for "tru" vs "true": input 't','r','u' then EOF → error at 3. expect_lit compares byte by byte; on mismatch at index i, error at pos+i; on EOF at index i, error at pos+i (== len). 
+
+expect_lit:
+  xor ecx, ecx
+el_loop:
+  cmp rcx, rdx... compare with length. But rdx... let me pass length in r8d instead to avoid clobbering issues? We're free to define convention: rsi = ptr, r8 = len. Actually syscall clobbers rcx r11 only; within expect_lit no syscalls.
+```
+
+Hmm, let me just write expect_lit with rsi=ptr, edx=len, uses rcx:
+
+```
+# rsi = literal, edx = length; error at current position + i on mismatch.
+expect_lit:
+  xor ecx, ecx
+el_loop:
+  cmp rcx, rdx
+  jae el_done
+  mov rax, r12
+  add rax, rcx
+  cmp rax, r13
+  jae el_err        # EOF: error at pos+rcx which equals... if rax >= r13, error at r13 if pos+rcx>=r13; pos+rcx >= len means error position = pos+rcx? Spec: incomplete → N = length of input. pos+rcx == len here (since we only got here if bytes matched, meaning pos+rcx == len exactly). Error at pos+rcx == len. But also if rax > r13 can't happen. So error at r13 == pos+rcx. Report error at pos+rcx: error routine uses r12... problem: our error routine prints r12. Here the error position is r12 + rcx. Hmm.
+```
+
+Wait — think again about error semantics for literals like "tru": pos=0 at 't', matching 't','r','u' (indices 0-2), then rcx=3, rax = 0+3 = 3 = len → error at 3. With error routine printing r12 (pos=0), that would print 0. Wrong! We need error at the failing byte position, which is pos + i where i is the index of the mismatch/EOF.
+
+Also "trux": mismatch at index 3 ('x' vs 'e') → error at 3. pos + 3 = 3. Correct — spec example says `trux` → error at 3.
+
+So error position must be pos+i. So the error routine should take the error position in some register. Let me make error routine take position in r15 (or just set r12 = error position before calling print_error, since after error we exit — we can clobber everything). Simplest: helper `fail_at`: sets r12 = failing position and falls into print_error. Within expect_lit: on mismatch at index i: failing position = r12 + rcx; set r12 accordingly; jmp print_error. On EOF: failing position = pos + rcx (== len). Same.
+
+But careful with "tru": failing position = 0 + 3 = 3 = len. Print "error at 3" and exit — fine even though it's EOF; spec says N is length. 
+
+But wait — is that right per spec? "If every byte of the input is such a valid beginning but the document is incomplete (this includes empty and whitespace-only input), N is the length of the input." Yes "tru": every byte is a valid beginning, incomplete → N = 3 = length. Correct.
+
+Hmm, but one more subtlety: consider "tr" where fail at EOF → 2 = len. Fine.
+
+Another subtlety: consider literal mismatch where legitimately a different value could start? E.g., input 'n' for null vs... first byte determines which literal; mismatch means no valid document. Fine.
+
+Now, one more important subtlety about error positions: consider `[1,2` then inside array value_loop: parse_value parses 2, skip_ws, pos>=len → error at pos = 4 = len. Good.
+
+Consider `[` → parse_array: pos++ → 1; skip_ws; pos>=len → error at 1. Good.
+
+Consider `[[1],2]x` fine.
+
+Now think about a tricky case: `{}`: pos at '{'; pos++ → 1; skip_ws; buf[1]=='}' → pos++ → 2; return. Then top-level skip_ws, pos==len → ok.
+
+Now: the error semantics "first byte at which input stops being the beginning of some valid document". Consider input `[1  ,  2  3]`. Parse: after 2, ws, byte '3' at some offset → error at offset of '3'. Is that right? A valid document beginning: `[1 , 2 ` — could any valid document have '3' there? `[1, 2` then next non-ws must be ',' or ']'. So error at '3'. Correct.
+
+Trickier: greedy vs. possibility: input `{"a":1 "b":2}`. After value 1, skip_ws, byte '"' at offset 7 → error at 7. Correct.
+
+Now consider numbers with maximal munch ambiguity: input `1234` — parse number consumes all → then EOF, ok. Input `[12e]`: number: `12`, then 'e' → exp: pos++, then need digit or sign: ']' → error at offset 3? Let's compute: `[`0, `1`1, `2`2, `e`3, `]`4. Number parse: digits '1','2' → pos=3. buf[3]=='e' → pos=4. c=']' not digit/sign → error at pos=4. Hmm spec: what's the correct answer for `[12e]`? The first byte at which input stops being beginning of valid doc: bytes `[12e` — is there a valid document starting... Positions: `1` at offset 1: valid beg (`[1...`). `2` at 2: `[12`. `e` at 3: `[12e` — could a valid document have 'e' after 12 in this context? `12e` must be followed by digits → not terminable... The document must be complete though. "stops being the beginning of some valid document": byte at offset 3 ('e'): given prefix `[12`, can a valid document have 'e' at offset 3? Yes: `[12e5]` is valid. So 'e' at 3 can be part of valid doc. Offset 4 (']'): given prefix `[12e`, can a valid doc have ']' at offset 4? exp needs at least one digit → no. So error at 4. Our greedy parse gives error at 4. Correct.
+
+But consider `[12e]5]`? Hmm — greedy: at ']' after 'e' → error at 4 (offset of ']'). Could a valid doc have ']' at offset 4? `[12e` + ']' → no, since exp requires digits. Correct.
+
+What about a case where greedy fails earlier than a valid parsing would? E.g., strings: `"a\u12"` — \u needs 4 hex digits: '1','2','"'... '"' is not hex → error at offset of '"' = 6? Compute offsets: `"`0, `a`1, `\`2, `u`3, `1`4, `2`5, `"`6, `"`7. \u: digits at 4 ('1'), 5 ('2'), 6 ('"') not hex → error at 6. Could a valid doc have '"' at 6? After `\u12` need hex digits → '"' invalid → error at 6 correct.
+
+Interesting case: `"abc\u` at end, then something like `"abc\n" ` where `\n` is escape newline — fine.
+
+What about an escape like `\"\` — fine.
+
+Now potential ambiguity in objects: `{"a"}` — after string, skip_ws, expect ':' but '}' → error at offset 4? offsets `"`0... `{"a"}`: `{`0, `"`1, `a`2, `"`3, `}`4. error at 4. Correct: no valid doc has '}' there (need ':').
+
+Now, one more subtle error-semantics case: what about `[1,2,]` → after ',', value_loop → parse_value: skip_ws, byte ']' → error at offset of ']' = 5. Correct.
+
+And `[1,,2]` → error at offset of second ',' = 3. Correct.
+
+Now consider numbers starting with '0': `00` → number: '0' → pos=1; no frac/exp; top-level: pos=1 < len=2 → error at 1. Matches example `01` → error at 1.
+
+Number `- ` : '-' then pos=1; need digit; pos>=len → error at 1. matches. `-x` → error at 1 (pos of 'x' =1). Correct.
+
+`- ` with space: `- 1` → after '-', pos=1 is space; not digit → error at 1. Per RFC, `- ` invalid; first byte where no valid doc possible: offset 1 (space can't follow leading '-'). Correct.
+
+Now `1.e5`: number: '1' pos=1; buf[1]=='.' → pos=2; need digit; buf[2]=='e' not digit → error at pos=2. Matches example (error at 2). 
+
+`1.` → frac needs digit; EOF → error at 2 = len. Per spec, error at 2 (incomplete). Correct.
+
+Now what about parse errors within string where c between 0x00-0x1F: error at that offset. Matches tab example.
+
+Also bytes >= 0x80: accepted (unsigned compare c < 0x20 fails → accept). Need unsigned comparison: movzx to avoid sign extension issues. Use movzx eax, byte ptr — then al/eax 0..255, compare eax < 0x20 unsigned. Good.
+
+Now recursion depth: parse_value → parse_object → parse_value ... up to 1000. Each nesting level: parse_value frame + parse_object frame. Each small (~16-48 bytes). Fine for 1 MiB stack. Call instructions push return address (8 bytes). Also we might push registers. Depth 1000 × maybe 64 bytes = 64KB. Fine.
+
+Important: our convention — subroutines preserve rbx, rbp, r12-r15; may clobber rax, rcx, rdx, rsi, rdi, r8-r11. Since syscalls happen only at end (output), no conflicts.
+
+parse_value: after call skip_ws, no pushes needed; dispatch on byte in eax... but eax could be clobbered by recursive calls — we reload after jumps; each handler re-checks. In pv_obj handler: jmp parse_object with pos at '{'; parse_object does pos++ itself. Actually let me inline objects/arrays in parse_value? Keep as separate functions for clarity; recursion: parse_object calls parse_value.
+
+parse_string: used both for values and member keys. Called with pos at opening quote; advances past closing quote.
+
+expect_lit: rsi = literal ptr, edx = len. On success pos += len... wait — it should advance pos by len. Let me write:
+
+```
+# expect_lit: rsi = ptr, edx = len; advances pos past literal on success.
+expect_lit:
+  xor ecx, ecx
+el_loop:
+  cmp ecx, edx
+  jae el_ok
+  mov rax, r12
+  add rax, rcx
+  cmp rax, r13
+  jae el_fail
+  movzx eax, byte ptr [r14 + rax]
+  cmp al, byte ptr [rsi + rcx]   # cmp byte regs
+  jne el_fail
+  inc ecx
+  jmp el_loop
+el_ok:
+  add r12, rdx ... wait rcx == edx == len: add r12, rdx? add r12, rcx? both equal len. add r12, rdx.
+  ret
+el_fail:
+  add r12, rcx   # error position = pos + i
+  # fall into print_error
+```
+
+Hmm — careful: el_fail both for mismatch and EOF: error position pos+rcx. For EOF: pos+rcx == len. Then print error at that position and exit. But note print_error needs to print r12 and exit 1 — write as common routine `print_error` that prints "error at <r12>\n" exit 1.
+
+Wait but there's a subtlety: when literal fails due to EOF with pos+rcx == len — that's incomplete, error at len — but is that fully correct? E.g., "tru" prints error at 3 = length. Good.
+
+But hmm: what if input is `true` followed by EOF exactly: matches. What about `truX`? mismatch at i=3 → error at 3. Spec example: `trux` → 3. Good.
+
+Now the "f" literal: `false`, len 5. `n`: `null` len 4.
+
+Now parse_number: no recursion, uses rax etc. Let me write:
+
+```
+# parse_number: pos at '-' or digit.
+parse_number:
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '-'
+  jne pn_int
+  inc r12
+  cmp r12, r13
+  jae pn_err        # error at pos (== len)
+  movzx eax, byte ptr [r14 + r12]
+pn_int:
+  cmp al, '0'
+  je pn_zero
+  cmp al, '9'
+  ja pn_err         # also covers < '0'? need both bounds
+  cmp al, '1'
+  jb pn_err
+  # digits 1-9: consume
+  inc r12
+pn_int_loop:
+  cmp r12, r13
+  jae pn_frac
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '0'
+  jb pn_frac
+  cmp al, '9'
+  ja pn_frac
+  inc r12
+  jmp pn_int_loop
+pn_zero:
+  inc r12
+pn_frac:
+  cmp r12, r13
+  jae pn_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '.'
+  jne pn_exp
+  inc r12
+  cmp r12, r13
+  jae pn_err
+  movzx eax, byte ptr [r14 + r12]
+  call require_digit_and_consume? Hmm — need "one or more digits". Write:
+  # first digit
+  call digit_check  # if buf[pos] not digit → error at pos; else pos++... 
+```
+
+Let me write a helper: `digit_loop` style inline. I'll write helper `expect_digits`: requires at least one digit at pos, consumes all digits; error at pos if none.
+
+```
+# expect_digits: pos must be at digit; consume 1+ digits.
+expect_digits:
+  cmp r12, r13
+  jae ed_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '0'
+  jb ed_err
+  cmp al, '9'
+  ja ed_err
+ed_loop:
+  inc r12
+  cmp r12, r13
+  jae ed_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '0'
+  jb ed_done
+  cmp al, '9'
+  ja ed_done
+  jmp ed_loop
+ed_err:
+  # error at pos: jmp print_error (r12 unchanged = pos)
+  jmp print_error
+ed_done:
+  ret
+```
+
+Hmm but ed_err falls into print_error which uses r12 — but wait print_error must not ret; it exits. Good. But note: expect_digits called from parse_number; the ret after ed_done returns.
+
+But careful: after `inc r12`, checking next: if it's a digit, loop; on non-digit or EOF, done. Correct.
+
+parse_number continues:
+
+```
+pn_frac:
+  cmp r12, r13
+  jae pn_exp
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '.'
+  jne pn_exp
+  inc r12
+  call expect_digits
+pn_exp:
+  cmp r12, r13
+  jae pn_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 'e'
+  je pn_exp1
+  cmp al, 'E'
+  jne pn_done
+pn_exp1:
+  inc r12
+  cmp r12, r13
+  jae pn_err          # exp needs digit; EOF → error at pos
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '+'
+  je pn_exp_sign
+  cmp al, '-'
+  jne pn_exp_digit ... . Or:
+  je pn_exp_sign
+  jmp pn_exp_digits... let me:
+  cmp al, '+'
+  je pn_exp_skip
+  cmp al, '-'
+  je pn_exp_skip
+  jmp pn_exp_dig
+pn_exp_skip:
+  inc r12
+pn_exp_dig:
+  call expect_digits
+pn_done:
+  ret
+pn_err:
+  jmp print_error
+```
+
+Wait — in pn_int the check `cmp al,'9'; ja pn_err` then `cmp al,'1'; jb pn_err`: e.g. '-' handled, digits: if al == '/' (0x2F) → ja '9'? no ('/'>… 0x2F < 0x30 '0') → first check `jmp pn_int` came from '-' branch. For non-'-' path: al is current byte; if al=='0' → pn_zero. Else if al > '9' → error. Else if al < '1' → error (covers '.', ' ', '+', etc.). Else consume digits. Correct.
+
+Also pn_err for EOF after '-': `jae pn_err` → error at pos. Good.
+
+parse_string:
+
+```
+# pos at opening '"'.
+parse_string:
+  inc r12
+ps_loop:
+  cmp r12, r13
+  jae ps_err          # error at pos (EOF; == len)
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '"'
+  je ps_done
+  cmp al, '\\'
+  je ps_escape
+  cmp al, 0x20
+  jb ps_err           # control byte: error at pos
+  inc r12
+  jmp ps_loop
+ps_done:
+  inc r12
+  ret
+ps_err:
+  jmp print_error
+ps_escape:
+  inc r12
+  cmp r12, r13
+  jae ps_err
+  movzx eax, byte ptr [r14 + r12]
+  # one of "\ / b f n r t
+  cmp al, '"'
+  je ps_esc_ok
+  cmp al, '\\'
+  je ps_esc_ok
+  cmp al, '/'
+  je ps_esc_ok
+  cmp al, 'b'
+  je ps_esc_ok
+  cmp al, 'f'
+  je ps_esc_ok
+  cmp al, 'n'
+  je ps_esc_ok
+  cmp al, 'r'
+  je ps_esc_ok
+  cmp al, 't'
+  je ps_esc_ok
+  cmp al, 'u'
+  je ps_uni
+  # else error at pos
+  jmp print_error
+ps_esc_ok:
+  inc r12
+  jmp ps_loop
+ps_uni:
+  inc r12
+  xor ecx, ecx
+ps_hex:
+  cmp ecx, 4
+  jae ps_loop    ... after 4 digits, continue main loop. Wait need `jae ps_loop`.
+  cmp r12, r13
+  jae ps_err
+  movzx eax, byte ptr [r14 + r12]
+  # hex digit check
+  cmp al, '0'
+  jb ps_err
+  cmp al, '9'
+  jbe ps_hex_ok
+  or al, 0x20     # lowercase
+  cmp al, 'a'
+  jb ps_err
+  cmp al, 'f'
+  ja ps_err
+ps_hex_ok:
+  inc r12
+  inc ecx
+  jmp ps_hex
+```
+
+Wait careful: `or al, 0x20` on digits? We only reach there if al > '9'. For uppercase letters 'A'-'F' (0x41-0x46): or 0x20 → 'a'-'f'. For others like 'G'(0x47) → 0x67 'g' → > 'f' → error. For 0x80+ e.g. 0xC0: or 0x20 → 0xE0 → > 'f' → error. But what about bytes like 0xE0..? 0xE0|0x20=0xE0 >0x66 → error. What about byte values that map into 'a'..'f' incorrectly: e.g., 0xFB | 0x20 = 0xFB > 'f' error. Byte 0xC1 | 0x20 = 0xE1 → error. Byte 0x86|0x20 = 0xA6 → > 'f' → error. Only 0x41-0x46 map into a-f, and also 0x61-0x66 directly handled by first checks ('a' cmp on original? wait — original lowercase 'a'-'f' (0x61-0x66) ALSO goes through the `or` path since > '9'. 0x61|0x20 = 0x61 — fine. OK correct.
+
+Hmm also careful `jbe ps_hex_ok` for digits — yes.
+
+parse_object:
+
+```
+parse_object:
+  inc r12           # past '{'
+  call skip_ws
+  cmp r12, r13
+  jae print_error  ... wait error at pos: r12 == len. print_error prints r12. Fine: jmp print_error. Hmm — but should we distinguish? error position = pos. r12 already = pos. jmp print_error. Yes.
+  cmp byte ptr [r14 + r12], '}'   # r13 > r12 so in bounds
+  jne obj_first
+  inc r12
+  ret
+obj_first:
+  # member loop
+obj_loop:
+  call skip_ws
+  cmp r12, r13
+  jae print_error   # EOF → error at pos
+  cmp byte ptr [r14 + r12], '"'
+  jne print_error   # error at pos (member must start with string)
+  call parse_string
+  call skip_ws
+  cmp r12, r13
+  jae print_error   # EOF, pos = len... error at pos. Hmm should error be at len — for input `{"a"` → error at 4 = len. Correct.
+  cmp byte ptr [r14 + r12], ':'
+  jne print_error
+  inc r12
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jae print_error
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, ','
+  je obj_next
+  cmp al, '}'
+  je obj_close
+  jmp print_error   # error at pos
+obj_next:
+  inc r12
+  jmp obj_loop
+obj_close:
+  inc r12
+  ret
+```
+
+Wait — initial `{ }` check: after skip_ws, might pos >= len (e.g., `{` → pos=1=len → error at 1). We check `jae print_error` before reading byte. Good. Also `{ ws` then `}`: fine.
+
+Hmm — but after `{` and skip_ws, if buf[pos] != '}', we go to obj_loop which calls skip_ws (no-op) and then expects '"'. Fine. Wait, but what about `{ , "a":1}`? → error at pos of ','. Correct.
+
+parse_array:
+
+```
+parse_array:
+  inc r12
+  call skip_ws
+  cmp r12, r13
+  jae print_error
+  cmp byte ptr [r14 + r12], ']'
+  jne arr_first
+  inc r12
+  ret
+arr_first:
+arr_loop:
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jae print_error
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, ','
+  je arr_next
+  cmp al, ']'
+  je arr_close
+  jmp print_error
+arr_next:
+  inc r12
+  jmp arr_loop
+arr_close:
+  inc r12
+  ret
+```
+
+Note: in arr_loop, parse_value skips ws at start; between iterations after ',' parse_value does skip_ws — good.
+
+parse_value structure: since parse_value calls skip_ws and dispatches; for '-' and digits jmp parse_number (tail). For literals: set up rsi/edx and jmp expect_lit? expect_lit on success rets — with tail jmp from parse_value, the ret returns to parse_value's caller. That's fine (tail call). But careful: from parse_value, tail jmp to expect_lit which on fail jumps print_error (exits) — fine.
+
+Actually all these "jmp print_error" inside leaf routines: print_error never returns, so stack unwinding not an issue.
+
+parse_value:
+
+```
+parse_value:
+  call skip_ws
+  cmp r12, r13
+  jae print_error      # EOF: error at pos (== len)
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '{'
+  je pv_obj
+  cmp al, '['
+  je pv_arr
+  cmp al, '"'
+  je pv_str
+  ... literals:
+  lea? Compare via jump table or chain. Chain fine.
+  cmp al, 't'
+  je pv_t
+  cmp al, 'f'
+  je pv_f
+  cmp al, 'n'
+  je pv_n
+  cmp al, '-'
+  je parse_number
+  cmp al, '0'
+  jb print_error
+  cmp al, '9'
+  ja print_error
+  jmp parse_number
+pv_t:
+  lea rsi, [rip + lit_true]
+  mov edx, 4
+  jmp expect_lit
+pv_f:
+  lea rsi, [rip + lit_false]
+  mov edx, 5
+  jmp expect_lit
+pv_n:
+  lea rsi, [rip + lit_null]
+  mov edx, 4
+  jmp expect_lit
+pv_obj:
+  jmp parse_object
+pv_arr:
+  jmp parse_array
+pv_str:
+  jmp parse_string
+```
+
+Careful: lea rsi, [rip + lit_true] — allowed. But wait — spec says "The program is linked at fixed low addresses, so absolute forms work as well." rip-relative fine.
+
+Now potential issue: expect_lit uses rcx and rdx; on entry rdx = len. It reads `cmp ecx, edx`. It uses rax. Doesn't touch r12-r14. Good.
+
+Now _start: read loop as planned. Note register usage: I used rbx as read total. Then r13 = len; r14 = buf; r12 = pos. Convention: these preserved across our subroutines (we never modify them except pos intentionally). Let me double-check no subroutine clobbers r13/r14: skip_ws uses rax? no. skip_ws modifies r12, reads r13/r14. Good.
+
+print_error: prints "error at ", r12 in decimal, "\n", exit 1. Uses rax, rbx, rdx, rsi, rdi, r8. Careful: rbx gets clobbered (we set rbx=10 for div) — fine since exiting.
+
+Actually for div by 10: `div rbx` with rbx=10, rax=number, rdx=0 before first div. But subsequent iterations: rdx = remainder from previous div, must be zeroed each iteration (xor edx, edx before div). I have that.
+
+Numbers: pos up to 65535 → 5 digits max, but "error at N" for values up to... r12 <= 65536. numbuf 20 bytes? Actually need at most 6 digits if we allowed len up to buffer... fine 20.
+
+Wait — one more consideration: reading input. The buffer must be entirely inside program memory — .bss 65536. Reads: `read_loop` with rdx = BUFSIZE - total. If total == BUFSIZE, jz read_done. Since inputs at most 65536, fine.
+
+Edge: what if input larger than 65536? Not our concern ("do not need to detect").
+
+Now assemble the pieces and double-check instruction syntax for GNU as Intel noprefix:
+
+- `movzx eax, byte ptr [r14 + r12]` — fine.
+- `lea rsi, [rip + inbuf]` — fine.
+- `cmp byte ptr [r14 + r12], '}'` — fine.
+- char literals '}' etc. fine.
+- `jae`/`jb` unsigned. `cmp rax, r13; jae el_fail` — good.
+- `.section .rodata` then `.ascii "ok\n"` — \n in .ascii: GNU as handles \n escape. Fine. Spec says `.ascii` allowed.
+- `.globl _start`.
+
+Note about skip_ws label naming collision with local numeric labels: use named labels; fine.
+
+One more check: in `expect_lit`, `lea rsi, [rip + lit_true]` — rsi must survive until el_loop uses [rsi + rcx]; expect_lit doesn't call anything. Good.
+
+Also parse_value `call skip_ws` — call/ret fine.
+
+Also top-level: after call parse_value, call skip_ws, compare. But note parse_value's tail jmps: `jmp parse_number`, etc. — all good with ret semantics.
+
+Check parse_number pn_err: also used for bad first char (e.g. `-x`) at pos — jmp print_error with r12 = pos. Good.
+
+Potential issue in parse_number: `movzx eax, byte ptr [r14 + r12]` without bounds check — when called from parse_value, pos < len guaranteed (we checked the byte). For '-' branch, after inc, bounds checked. pn_int: gets byte after bounds check (or from fallthrough after '-' check with bounds done). Good.
+
+check expect_digits ed_err: jmp print_error — r12 = pos. Good.
+
+Now error position convention check on full examples:
+
+1. `[1, 2]` → ok.
+2. empty → skip_ws loop: pos=0 >= len=0 → done; parse_value: skip_ws (no-op), cmp pos>=len → error at 0. ✓
+3. `[1,]` → array: pos=1... '[' at 0, inc → 1; skip_ws; buf[1]='1' ≠ ']' → arr_loop: parse_value → number '1' → pos=2; skip_ws; buf[2]=',' → arr_next → pos=3 → parse_value: skip_ws; buf[3]=']' → not in digits/'-'/etc → error at 3. ✓
+4. `{"a" 1}` → `{`0 → parse_object: pos=1, skip_ws, buf[1]='"' ≠ '}' → obj_loop: buf[1]=='"' → parse_string: consumes "a" → pos=4; skip_ws (ws is ' ' at 4? `{"a" 1}`: `{`0 `"`1 `a`2 `"`3 ` `4 `1`5 `}`6. After string pos=4; skip_ws → pos=5; buf[5]='1' ≠ ':' → error at 5. ✓
+5. `01` → number '0' → pos=1; frac? buf[1]='1' not '.'; exp? not e → done. Top: skip_ws; pos=1 < 2 → error at 1. ✓
+6. `tru` → pv_t: expect_lit "true" len 4: matches t,r,u (i=0..2), i=3: rax=3 >= len=3 → el_fail: r12 += 3 → 3 → error at 3. ✓
+7. `trux` → mismatch at i=3 → r12=3 → error at 3. ✓
+8. `[1] x` → array ok → pos=3; top skip_ws → pos=4; 4<5 → error at 4. ✓
+9. `"a<TAB>b"` → parse_string: pos=1 'a' ok; pos=2 tab 0x09 < 0x20 → error at 2. ✓
+10. `-` → parse_number: '-' → inc → pos=1 >= len → error at 1. ✓
+11. `1.e5` → '1', pos=1; '.' → pos=2; expect_digits: buf[2]='e' not digit → error at 2. ✓
+
+Now "error at " message: 9 bytes "error at ". Then digits, then "\n".
+
+Let me also double check expect_lit el_ok: `add r12, rdx`? rcx == edx == len at exit; use add r12, rdx — but wait rdx is 32-bit len; fine. Actually use rcx — same. Use rdx.
+
+Hmm, one concern: in el_fail, `add r12, rcx` — for `trux`: pos=0, mismatch at i=3 → error pos 3. ✓.
+
+Now the read loop: initial rbx=0. But entry state: all GPRs zero already except rsp. Still set explicitly for safety.
+
+Also "Every other general-purpose register is zero" — but we shouldn't rely on it.
+
+Now think about `test rax, rax; jle read_done` — read returns ssize_t; jle handles 0 and negative. Good.
+
+Potential issue: `div rbx` requires rdx=0; done.
+
+Now also: the output must contain exactly "ok\n" or "error at N\n". 
+
+Edge case: N when input valid except trailing... covered.
+
+One more spec check: "the first byte that no valid document could have at that position given all the bytes before it". Consider input `[1,2]` ok. Consider `[,]` → error at 1 (','). parse: parse_array → pos=1, skip_ws, buf[1]==',' ≠ ']' → arr_loop → parse_value → skip_ws → buf[1]=',' → error at 1. ✓
+
+Consider `[ ]` ok.
+
+Now, another subtle case, `["\u00"]`—\u then '0','0','"','"'? \u needs 4 hex: '0','0','"',... '"' not hex → error at offset of '"'. Fine.
+
+Another: what about `\u` with EOF mid: handled by bounds check → error at pos (== len). Fine.
+
+Now potential subtlety with error semantics for strings: string `"ab\` EOF → error at 3 = len. Good.
+
+Now — think about whether greedy parse could report a later error than the true "first impossible byte" in any case. One known tricky family: input like `123` followed by EOF — fine. What about `[1 2]` handled. What about objects with duplicate keys — allowed, fine.
+
+What about a number followed directly by a digit issue: `0x` etc. handled.
+
+What about input `false` vs `f` alone: expect_lit "false" len 5: `f` → i=1 EOF → error at 1 = len. ✓
+
+Consider input where greedy number munch differs from valid alternative: JSON numbers are deterministic — no parse where taking fewer digits yields a valid longer prefix? E.g., `123]` inside array: munch `123`, then ']' closes. `123,5]` fine. No ambiguity.
+
+One real subtlety: top-level "ws value ws" — after value and trailing ws, any extra byte → error at that byte. ✓
+
+I think the design is correct. Now also handle the `jae print_error` where pos could be... in print_error, r12 is error offset.
+
+Wait, potential issue: in parse_object/parse_array/parse_value, several places do `jae print_error` when pos >= len — error position = r12 = len. Good.
+
+Also — reading: must call read until 0. If the very first read at total=BUFSIZE... jz read_done handles.
+
+Now, numbuf in .bss: `.bss` — allowed, `.space`. Digits written backward from numbuf+20.
+
+Write print_error:
+
+```
+print_error:
+  # "error at "
+  lea rsi, [rip + msg_err]
+  mov edx, msg_err_len
+  mov edi, 1
+  mov eax, 1
+  syscall
+  # digits of r12
+  lea rsi, [rip + numbuf + 20]  # hmm lea with constant offset: `lea rsi, [rip + numbuf]` then `add rsi, 20`.
+  add rsi, 20
+  mov rax, r12
+  mov ebx, 10
+  xor r8d, r8d
+pe_digit_loop:
+  xor edx, edx
+  div rbx
+  add dl, '0'
+  dec rsi
+  mov byte ptr [rsi], dl
+  inc r8d
+  test rax, rax
+  jnz pe_digit_loop
+  mov rdx, r8
+  mov edi, 1
+  mov eax, 1
+  syscall
+  lea rsi, [rip + nl_byte]
+  mov edx, 1
+  mov edi, 1
+  mov eax, 1
+  syscall
+  mov edi, 1
+  mov eax, 60
+  syscall
+```
+
+Hmm — div rbx: 64-bit divide; rax = r12 zero-extended (mov rax, r12 clears upper). rdx=0 before each div. Quotient in rax, remainder rdx. ✓
+
+`.equ msg_err_len, . - msg_err` — but constants must be defined before use? "value is a number or a difference of labels defined earlier in the same section (e.g. `msg_len = . - msg`)". So define right after msg_err. But in .rodata, label differences fine.
+
+Now think about `lea rsi, [rip + msg_err]` then mov edx, msg_err_len — fine.
+
+Also: the harness prepends `.intel_syntax noprefix`; we should not add it. We output sections etc.
+
+Now write the skip_ws with named labels:
+
+```
+skip_ws:
+sw_loop:
+  cmp r12, r13
+  jae sw_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x20
+  je sw_next
+  cmp al, 0x09
+  je sw_next
+  cmp al, 0x0a
+  je sw_next
+  cmp al, 0x0d
+  je sw_next
+  jmp sw_done
+sw_next:
+  inc r12
+  jmp sw_loop
+sw_done:
+  ret
+```
+
+Now, one design detail: `call skip_ws` vs `jmp skip_ws`+`ret`: call fine.
+
+Potential collisions of label names: prefixed uniquely. OK.
+
+Also handle recursion: each parse_object frame: call skip_ws etc. Stack usage fine.
+
+Wait: there's a subtle bug possibility in parse_object: after `obj_close: inc r12; ret` — fine.
+
+Another check: parse_value for object `{...}`: pv_obj: `jmp parse_object` — tail; parse_object's ret returns to parse_value's caller. But parse_value was entered with `call parse_value` — return address on stack; tail jmp fine.
+
+Now what about `parse_string` being tail-jumped from parse_value — ret returns to caller. ✓
+
+Also need `.bss` numbuf and inbuf. .bss allowed with .space and .align.
+
+Edge: should inbuf be aligned? Doesn't matter.
+
+Now — "at most 1 MiB in total" for .bss: 65536 + 20 fine.
+
+Now about the exit: use `exit` (60).
+
+Let me also consider: registers at entry: all zero, rsp aligned. We use rbx before it's set... we set it.
+
+Let me also double-check `cmp byte ptr [r14 + r12], '}'` — Intel syntax with GNU as: `cmp byte ptr [r14 + r12], 0x7d`. Char literals fine in GNU as: `cmp byte ptr [r14 + r12], '}'`. Yes GNU as supports '}' char constants.
+
+Now think again about expect_lit subtlety: literal matching—should error on EOF be at pos+rcx or at pos+... For "tru": pos=0, rcx=3 → fail at pos+rcx=3=len. ✓. And for "false" partial `fals` → error at 4 = len ✓.
+
+But here's a subtle case: what if literal follows leading ws, e.g. input `  tru`: pos=2 after ws; fail i=1? input ` s` — no wait `  tru` = two spaces + "tru": pos=2, i=3 → error pos+3=5=len ✓.
+
+Hmm what about `t` then EOF: error at 1 ✓.
+
+One more possible correctness concern — the "first byte that no valid document could have" vs. our greedy parse when there is backtracking potential in objects: e.g., `{"a":1,}` — obj_loop: after ',', loop: skip_ws, buf[pos]=='}'? It's ','... wait after value 1, skip_ws, c=',' → obj_next inc → obj_loop → skip_ws → buf=','... no: `{"a":1,}`: after parse of "a", ':', value 1 → skip_ws → ',' → obj_next → pos++ → obj_loop → skip_ws → buf[pos]='}' → check `cmp '"'; jne print_error` → error at pos of '}' (offset 7). Could any valid doc have '}' there? Members must start with string after comma → error at 7 ✓.
+
+Arrays: `[1,]` handled ✓.
+
+Now — one genuinely tricky semantic case: trailing content after complete value that could begin a longer valid document — greedy naturally handles.
+
+I'm fairly confident. Also consider input with only whitespace `   ` → skip; parse_value → EOF error at 3 = len ✓.
+
+Now potential subtlety: parse_value error when pos>=len uses print_error with r12=len ✓.
+
+Let me also handle: what about `.bss` inbuf size exactly 65536 and reading loop computing rdx = 65536 - total. If input exactly 65536: last read returns enough; then loop: total=65536 → rdx=0 → jz read_done. ✓
+
+Now produce final output. Also do we need to worry about "read" returning fewer bytes — handled by looping.
+
+One more: write must output all bytes; write to fd 1 returns count — assume full write; spec says returns count. Fine with single writes.
+
+Let me also double check expect_lit's use of rdx=5 for false: `.equ`? just mov edx, 5.
+
+Now assemble complete file, with the order: .rodata strings, .bss, .text. Constants defined before use: msg_err_len defined after msg_err in .rodata. numbuf offset constant: use number after digits: lea rsi, [rip + numbuf + 20]... is `lea rsi, [rip + numbuf + 20]` allowed? Spec allows `[rip + table + 3]`. ✓ I'll use that.
+
+Also `.align` for numbuf? Not needed.
+
+Write full code:
+
+```
+# json_lint: validate one JSON document from stdin, report first error offset.
+
+.equ SYS_READ, 0
+.equ SYS_WRITE, 1
+.equ SYS_EXIT, 60
+.equ BUFSIZE, 65536
+
+.section .rodata
+msg_ok:
+  .ascii "ok\n"
+msg_ok_len = . - msg_ok
+msg_err:
+  .ascii "error at "
+msg_err_len = . - msg_err
+nl_byte:
+  .ascii "\n"
+lit_true:
+  .ascii "true"
+lit_false:
+  .ascii "false"
+lit_null:
+  .ascii "null"
+
+.section .bss
+inbuf:
+  .space BUFSIZE
+numbuf:
+  .space 24
+
+.text
+.globl _start
+_start:
+  xor ebx, ebx
+read_loop:
+  mov rdx, BUFSIZE
+  sub rdx, rbx
+  jz read_done
+  lea rsi, [rip + inbuf]
+  add rsi, rbx
+  xor edi, edi
+  mov eax, SYS_READ
+  syscall
+  test rax, rax
+  jle read_done
+  add rbx, rax
+  jmp read_loop
+read_done:
+  mov r13, rbx
+  lea r14, [rip + inbuf]
+  xor r12d, r12d
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jb print_error
+print_ok:
+  lea rsi, [rip + msg_ok]
+  mov edx, msg_ok_len
+  ... syscall; xor edi, edi; mov eax, SYS_EXIT; syscall
+print_error:
+  ... as above
+```
+
+Wait: `mov eax, SYS_READ` — `.equ` constants usable ✓. Also `xor r12d, r12d` zeroes r12 fully ✓.
+
+Hmm: careful: `mov rax, r12` then div — ok.
+
+Also, in parse_value, `cmp al, '\\''` — need escape char literal: `'\\'` in GNU as is backslash. Write `cmp al, 92` to be safe? GNU as supports '\\' character constant. I'll use 92 and 34 ('"'), 123 '{', 125 '}', 91 '[', 93 ']', 58 ':', 44 ','... char literals should be fine, but to reduce risk of escaping bugs in a string context I'll just use numeric constants for quote/backslash. Actually char literals like '"' inside assembly — GNU as handles. But the quote char literal `'"'` must be safe since the outer is not a string. I'll use char literals for letters and numeric for quotes/backslash/control — mixed is fine. Let me just use numeric hex for safety on quotes/backslash, chars elsewhere.
+
+Wait, one important thing: in parse_string loop, condition `cmp al, 0x22; je ps_done; cmp al, 0x5c; je ps_escape; cmp al, 0x20; jb ps_err`.
+
+Escape set: 0x22 '"', 0x5c '\', '/', 'b'(98), 'f'(102), 'n'(110), 'r'(114), 't'(116), 'u'(117).
+
+Hex digit check: I'll write explicit:
+
+```
+  cmp al, '0'
+  jb ps_err
+  cmp al, '9'
+  jbe ps_hex_next
+  cmp al, 'A'
+  jb ps_err
+  cmp al, 'F'
+  jbe ps_hex_next
+  cmp al, 'a'
+  jb ps_err
+  cmp al, 'f'
+  ja ps_err
+ps_hex_next:
+  inc r12
+  inc ecx
+  jmp ps_hex
+```
+
+Cleaner, avoids or-trick.
+
+Now, registers in parse_string: uses rax, ecx. ecx free (we don't call anything inside). ✓
+
+parse_number uses rax only + calls expect_digits. ✓
+
+expect_digits uses rax, rets. ✓
+
+parse_object: uses rax; calls skip_ws, parse_string, parse_value. Between calls relies only on r12/r13/r14 ✓.
+
+One more check — parse_object initial: after inc r12 (past '{'), call skip_ws; cmp r12, r13; jae peo_err (jmp print_error). Then cmp byte ptr [r14 + r12], 0x7d; jne obj_loop; inc r12; ret.
+
+Hmm wait: I should double-check parse_value's dispatch for bytes like 0x7B '{' handled, else digits. What about byte '{' inside... fine.
+
+Now expect_lit: uses ecx, edx, rax, rsi. It's tail-jmp'd from parse_value, and never called via call from others? Only tail-jmp. On success `ret` — returns to parse_value's caller ✓. On failure jmp print_error ✓.
+
+Now check the el_fail position adjustment once more: r12 += rcx. For mismatch at i: error at pos+i ✓. For EOF at i: pos+i == len ✓... but wait, is pos + rcx == len always on EOF path? We advance i only when byte matched; bytes matched means pos+i < len. At i where rax >= r13: rax = pos + i ≥ len, but since pos + (i-1) < len and bytes are consecutive, pos+i == len exactly ✓.
+
+But actually there's an edge: what if on mismatch the position pos+i is beyond... can't be, consecutive.
+
+Now print_ok path also at top-level. Compose.
+
+Also need to double check `jb print_error` at top: cmp r12, r13; jb → pos < len means trailing garbage → error at pos ✓; jae → ok (fallthrough to print_ok). I wrote `jb print_error` then label print_ok after? Order: 
+
+```
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jae print_ok
+  jmp print_error
+print_ok:
+  lea rsi, [rip + msg_ok]
+  ...
+```
+
+Careful: `jb print_error` vs fallthrough. I'll write `jae print_ok` then `jmp print_error`? That's wrong direction: if pos >= len → ok. pos < len → error. So: `jb print_error` and fallthrough into print_ok code placed right after. Let me arrange:
+
+```
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jb print_error
+  # ok
+  lea rsi, [rip + msg_ok]
+  mov edx, 3
+  mov edi, 1
+  mov eax, SYS_WRITE
+  syscall
+  xor edi, edi
+  mov eax, SYS_EXIT
+  syscall
+```
+
+Hmm wait — can pos ever exceed len? No, pos ≤ len always. jb fine. msg_ok_len = 3.
+
+print_error as routine placed after; label print_error: never rets.
+
+Now, total .text ordering: since print_error referenced by many jmps before its definition — labels fine, no forward-declaration issues in assembler.
+
+Double-check every register-saving requirement: recursion via parse_value ↔ parse_object/parse_array: parse_object uses rax only for values; no callee-saved clobbered. parse_value uses rax. parse_number uses rax. expect_digits: rax. skip_ws: rax. All fine — r12/r13/r14 preserved throughout (never pushed).
+
+But wait — in parse_number, pn_err jmp print_error — fine (never returns).
+
+Hmm, there's one more scenario to consider for correctness: the object member key parse — parse_string is called with pos at '"', and it treats member string same as value string ✓.
+
+Now consider input `{"a":}` → after ':' pos at '}' → parse_value: '}' not matched → error at pos of '}' (offset 5). ✓
+
+Consider `{"a":1}}` → top: after object pos at '}' (last) → skip_ws → pos < len → error at offset of last '}' ✓.
+
+Now, `mov rdx, BUFSIZE; sub rdx, rbx; jz read_done` — sub sets ZF ✓.
+
+One more potential issue: `test rax, rax; jle read_done` — rax sign. If read returns -EINTR etc, we'd stop and treat partial as full — acceptable (spec says treat non-zero as more data; errors aren't specified; fine).
+
+Now think about the digits buffer: `lea rsi, [rip + numbuf + 20]` — spec explicitly allows [rip + table + 3] ✓. numbuf 24 bytes; we write at numbuf+13.. down to numbuf+17 region backwards. r12 ≤ 65536 → ≤ 6 digits ('65536') → writes at numbuf+20-6.. wait: dec rsi first: first digit at numbuf+19, so up to 20 digits fit ✓. But r12 max 65536 → "65536" 6 digits at numbuf+14..+19 ✓.
+
+Hmm — could error position exceed 65536? pos ≤ len ≤ 65536 ✓.
+
+Write syscall for number: rdx = r8 (count). mov rdx, r8 ✓.
+
+Now, nl byte: I have msg_ok includes "\n" already; for error I need separate newline. `nl_byte: .ascii "\n"`.
+
+Now double-check `.ascii "\n"` escape works in GNU as: yes.
+
+Alternatively separate strings: "error at " (9 bytes) then digits then "\n" (1 byte).
+
+Let me also double check one subtle case: input ending exactly after ws following value: `[1] ` → after array, skip_ws consumes ' ' → pos=4=len → ok ✓.
+
+Another: `  ` (spaces) only → parse_value: skip_ws → pos=len → error at len ✓ (matches "whitespace-only input").
+
+Now write out everything carefully. Also `.text` section directive: given. `.globl _start`.
+
+One more: `xor r8d, r8d` then loop `inc r8d` — fine. `mov rdx, r8` — zero-extends? r8's upper 32 bits zeroed by xor/inc ✓.
+
+`mov ebx, 10` — small enough ✓ (also clobbers rbx which held nothing now).
+
+Full listing:
+
+```
+# json_lint — validate one JSON document from stdin, report first error offset.
+
+.equ SYS_READ, 0
+.equ SYS_WRITE, 1
+.equ SYS_EXIT, 60
+.equ BUFSIZE, 65536
+
+.section .rodata
+msg_ok:
+  .ascii "ok\n"
+msg_ok_len = . - msg_ok
+msg_err:
+  .ascii "error at "
+msg_err_len = . - msg_err
+nl_byte:
+  .ascii "\n"
+lit_true:
+  .ascii "true"
+lit_false:
+  .ascii "false"
+lit_null:
+  .ascii "null"
+
+.section .bss
+inbuf:
+  .space BUFSIZE
+numbuf:
+  .space 24
+
+.text
+.globl _start
+
+_start:
+  xor ebx, ebx
+read_loop:
+  mov rdx, BUFSIZE
+  sub rdx, rbx
+  jz read_done
+  lea rsi, [rip + inbuf]
+  add rsi, rbx
+  xor edi, edi
+  mov eax, SYS_READ
+  syscall
+  test rax, rax
+  jle read_done
+  add rbx, rax
+  jmp read_loop
+
+read_done:
+  mov r13, rbx          # r13 = input length
+  lea r14, [rip + inbuf]  # r14 = input base
+  xor r12d, r12d        # r12 = pos
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jb print_error
+  # valid
+  lea rsi, [rip + msg_ok]
+  mov edx, msg_ok_len
+  mov edi, 1
+  mov eax, SYS_WRITE
+  syscall
+  xor edi, edi
+  mov eax, SYS_EXIT
+  syscall
+
+# print "error at <r12>\n", exit 1
+print_error:
+  lea rsi, [rip + msg_err]
+  mov edx, msg_err_len
+  mov edi, 1
+  mov eax, SYS_WRITE
+  syscall
+  lea rsi, [rip + numbuf + 20]
+  mov rax, r12
+  mov ebx, 10
+  xor r8d, r8d
+pe_loop:
+  xor edx, edx
+  div rbx
+  add dl, 48
+  dec rsi
+  mov byte ptr [rsi], dl
+  inc r8d
+  test rax, rax
+  jnz pe_loop
+  mov rdx, r8
+  mov edi, 1
+  mov eax, SYS_WRITE
+  syscall
+  lea rsi, [rip + nl_byte]
+  mov edx, 1
+  mov edi, 1
+  mov eax, SYS_WRITE
+  syscall
+  mov edi, 1
+  mov eax, SYS_EXIT
+  syscall
+
+# skip whitespace: r12 advances past 0x20, 0x09, 0x0a, 0x0d
+skip_ws:
+sw_loop:
+  cmp r12, r13
+  jae sw_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x20
+  je sw_next
+  cmp al, 0x09
+  je sw_next
+  cmp al, 0x0a
+  je sw_next
+  cmp al, 0x0d
+  je sw_next
+  jmp sw_done
+sw_next:
+  inc r12
+  jmp sw_loop
+sw_done:
+  ret
+
+# expect_lit: rsi = literal, edx = length; on success r12 += length.
+# on mismatch/EOF at index rcx: error at r12+rcx (never returns).
+expect_lit:
+  xor ecx, ecx
+el_loop:
+  cmp ecx, edx
+  jae el_ok
+  mov rax, r12
+  add rax, rcx
+  cmp rax, r13
+  jae el_fail
+  movzx eax, byte ptr [r14 + rax]
+  cmp al, byte ptr [rsi + rcx]
+  jne el_fail
+  inc ecx
+  jmp el_loop
+el_ok:
+  add r12, rdx
+  ret
+el_fail:
+  add r12, rcx
+  jmp print_error
+
+# require digits at pos: consume one or more, else error at pos.
+expect_digits:
+  cmp r12, r13
+  jae ed_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 48
+  jb ed_err
+  cmp al, 57
+  ja ed_err
+ed_loop:
+  inc r12
+  cmp r12, r13
+  jae ed_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 48
+  jb ed_done
+  cmp al, 57
+  ja ed_done
+  jmp ed_loop
+ed_done:
+  ret
+ed_err:
+  jmp print_error
+
+# parse_string: pos at opening quote; consume closing quote.
+parse_string:
+  inc r12
+ps_loop:
+  cmp r12, r13
+  jae ps_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x22
+  je ps_done
+  cmp al, 0x5c
+  je ps_escape
+  cmp al, 0x20
+  jb ps_err
+  inc r12
+  jmp ps_loop
+ps_done:
+  inc r12
+  ret
+ps_err:
+  jmp print_error
+ps_escape:
+  inc r12
+  cmp r12, r13
+  jae ps_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x22
+  je ps_esc_ok
+  cmp al, 0x5c
+  je ps_esc_ok
+  cmp al, '/'
+  je ps_esc_ok
+  cmp al, 'b'
+  je ps_esc_ok
+  cmp al, 'f'
+  je ps_esc_ok
+  cmp al, 'n'
+  je ps_esc_ok
+  cmp al, 'r'
+  je ps_esc_ok
+  cmp al, 't'
+  je ps_esc_ok
+  cmp al, 'u'
+  je ps_uni
+  jmp ps_err
+ps_esc_ok:
+  inc r12
+  jmp ps_loop
+ps_uni:
+  inc r12
+  xor ecx, ecx
+ps_hex:
+  cmp ecx, 4
+  jae ps_loop
+  cmp r12, r13
+  jae ps_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 48
+  jb ps_err
+  cmp al, 57
+  jbe ps_hex_next
+  cmp al, 'A'
+  jb ps_err
+  cmp al, 'F'
+  jbe ps_hex_next
+  cmp al, 'a'
+  jb ps_err
+  cmp al, 'f'
+  ja ps_err
+ps_hex_next:
+  inc r12
+  inc ecx
+  jmp ps_hex
+
+# parse_number: pos at '-' or digit.
+parse_number:
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '-'
+  jne pn_int
+  inc r12
+  cmp r12, r13
+  jae pn_err
+  movzx eax, byte ptr [r14 + r12]
+pn_int:
+  cmp al, 48
+  je pn_zero
+  cmp al, 57
+  ja pn_err
+  cmp al, 49
+  jb pn_err
+  # 1-9: consume digits
+  inc r12
+pn_int_loop:
+  cmp r12, r13
+  jae pn_frac
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 48
+  jb pn_frac
+  cmp al, 57
+  ja pn_frac
+  inc r12
+  jmp pn_int_loop
+pn_zero:
+  inc r12
+pn_frac:
+  cmp r12, r13
+  jae pn_exp
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '.'
+  jne pn_exp
+  inc r12
+  call expect_digits
+pn_exp:
+  cmp r12, r13
+  jae pn_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 'e'
+  je pn_exp_sign
+  cmp al, 'E'
+  je pn_exp_sign
+  jmp pn_done
+pn_exp_sign:
+  inc r12
+  cmp r12, r13
+  jae pn_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '+'
+  je pn_exp_dig
+  cmp al, '-'
+  je pn_exp_dig
+pn_exp_dig:
+  call expect_digits
+pn_done:
+  ret
+pn_err:
+  jmp print_error
+```
+
+Hmm wait — bug in pn_exp_sign flow: after sign check, if al is not '+' or '-', fall through to pn_exp_dig which calls expect_digits at current pos ✓. If al is '+' → inc r12 → falls into pn_exp_dig ✓. Good.
+
+But also in pn_int: the label naming: `pn_int` reached both from the '-' path (after bounds check reload) and directly from parse_number entry (non-'-', byte already loaded). ✓
+
+Wait — one problem in parse_number entry: it's entered via `jmp parse_number` from parse_value with pos < len — byte loaded ✓. And `jae pn_err` after '-' → error at pos == len ✓.
+
+Another bug check in parse_value: for '-' and digits we jmp parse_number — parse_number reloads byte at pos ✓ fine.
+
+parse_object:
+
+```
+parse_object:
+  inc r12
+  call skip_ws
+  cmp r12, r13
+  jae po_err1
+  cmp byte ptr [r14 + r12], 0x7d
+  jne po_members
+  inc r12
+  ret
+po_err1:
+  jmp print_error
+po_members:
+po_loop:
+  call skip_ws
+  cmp r12, r13
+  jae po_err
+  cmp byte ptr [r14 + r12], 0x22
+  jne po_err
+  call parse_string
+  call skip_ws
+  cmp r12, r13
+  jae po_err
+  cmp byte ptr [r14 + r12], ':'
+  jne po_err
+  inc r12
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jae po_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, ','
+  je po_next
+  cmp al, 0x7d
+  je po_close
+  jmp po_err
+po_next:
+  inc r12
+  jmp po_loop
+po_close:
+  inc r12
+  ret
+po_err:
+  jmp print_error
+```
+
+Note po_err same as po_err1 — fine.
+
+parse_array:
+
+```
+parse_array:
+  inc r12
+  call skip_ws
+  cmp r12, r13
+  jae pa_err
+  cmp byte ptr [r14 + r12], 0x5d
+  jne pa_values
+  inc r12
+  ret
+pa_values:
+pa_loop:
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jae pa_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, ','
+  je pa_next
+  cmp al, 0x5d
+  je pa_close
+  jmp pa_err
+pa_next:
+  inc r12
+  jmp pa_loop
+pa_close:
+  inc r12
+  ret
+pa_err:
+  jmp print_error
+```
+
+Label collision! `pa_loop`, `arr`... I used `pa_loop` and also `ps_loop` (parse_string) — distinct ✓. But `pa_loop` vs... fine. However in parse_string I used `ps_hex` and in parse_value... distinct. Check all label names unique: sw_*, el_*, ed_*, ps_*, pn_*, po_*, pa_*, pe_* (print_error loop), read_*, plus parse_value's pv_*.
+
+parse_value:
+
+```
+parse_value:
+  call skip_ws
+  cmp r12, r13
+  jae pv_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x7b
+  je pv_obj
+  cmp al, 0x5b
+  je pv_arr
+  cmp al, 0x22
+  je pv_str
+  cmp al, 't'
+  je pv_t
+  cmp al, 'f'
+  je pv_f
+  cmp al, 'n'
+  je pv_n
+  cmp al, '-'
+  je parse_number
+  cmp al, 48
+  jb pv_err
+  cmp al, 57
+  ja pv_err
+  jmp parse_number
+pv_t:
+  lea rsi, [rip + lit_true]
+  mov edx, 4
+  jmp expect_lit
+pv_f:
+  lea rsi, [rip + lit_false]
+  mov edx, 5
+  jmp expect_lit
+pv_n:
+  lea rsi, [rip + lit_null]
+  mov edx, 4
+  jmp expect_lit
+pv_obj:
+  jmp parse_object
+pv_arr:
+  jmp parse_array
+pv_str:
+  jmp parse_string
+pv_err:
+  jmp print_error
+```
+
+Wait — `mov edx, 5` — but lexer false has 5 chars ✓; `mov edx, 4` ✓.
+
+One issue: parse_value's tail-jmp to parse_number/expect_lit/parse_object etc. — all end with ret (or print_error) ✓.
+
+`cmp al, byte ptr [rsi + rcx]` — allowed form? `cmp al, byte ptr [rsi + rcx]` — Intel syntax: operands cmp al, [mem]: `cmp al, byte ptr [rsi + rcx]`? In GNU as Intel: `cmp al, byte ptr [rsi+rcx]`? Hmm, usually size is taken from register operand al (8-bit), so `cmp al, [rsi + rcx]` suffices; adding `byte ptr` shouldn't hurt. Actually some assemblers complain about redundant size... GNU as accepts `cmp al, byte ptr [rsi+rcx]`? I believe it accepts. To be safe, use `cmp byte ptr [rsi + rcx], al`? Same. Or use movzx: `movzx edx, byte ptr [rsi + rcx]`? That clobbers edx which holds length! Use another: `movzx r9d, byte ptr [rsi + rcx]; cmp al, r9b`. Hmm or keep `cmp al, byte ptr [rsi + rcx]` — I'm fairly sure GNU as accepts explicit sizes on one operand. Let me just write `cmp bl, byte ptr [rsi + rcx]`... but bl not set. Simpler: movzx into r10d? Used nowhere: `movzx r10d, byte ptr [rsi + rcx]; cmp al, r10b`. Hmm but simpler is fine: I'll keep `cmp al, byte ptr [rsi + rcx]`. Actually, risk: GNU as Intel may error "junk" — no, it handles size specifiers fine. E.g., `cmp al, byte ptr [rdi]` is accepted. Yes.
+
+Similarly `cmp byte ptr [r14 + r12], 0x7d` — explicit size with immediate ✓.
+
+`movzx eax, byte ptr [r14 + r12]` standard ✓.
+
+Now double-check read loop uses `mov rdx, BUFSIZE` — immediate to r64 fine.
+
+Check `.equ` used in `mov eax, SYS_READ` ✓.
+
+One more correctness detail — the initial `xor ebx, ebx` — fine.
+
+Stack: calls push return addresses; deep recursion 1000 → fine.
+
+Potential issue: parse_value → parse_object → parse_value … each parse_object calls skip_ws, parse_string etc. — no register conflicts.
+
+One more important check — `expect_digits` invoked via `call` from parse_number; ed_err: `jmp print_error`; ed_done: ret ✓.
+
+Also check: parse_number pn_frac: `call expect_digits` — after return, continue at pn_exp ✓.
+
+Now think about whether the direction flag matters — clear per entry ✓ (we don't use string ops anyway).
+
+Now, also consider whether we need to handle a read returning exactly filling buffer then a subsequent read that returns 0 — handled.
+
+Double check msg_ok_len computes 3 ✓ ("ok\n").
+
+Now, output format: "Do not use `;`" — comments with `#` only. Make sure none of my lines contain ';' — no.
+
+Also make sure not to use disallowed directives: only .section (with .text/.rodata/.data/.bss names — `.section .rodata` explicitly allowed; also plain `.text`/`.bss` fine), .ascii, .space, .globl, .equ. ✓ No .macro etc.
+
+One more subtlety in spec: "`.section .rodata`" — I'll write `.section .rodata`. For text: `.text`. For bss: `.bss`.
+
+Also — labels: `msg_ok_len = . - msg_ok` — absolute expression ✓ defined before first use (used in `mov edx, msg_ok_len` later) ✓.
+
+Wait, `mov edx, msg_ok_len` — value 3, fine.
+
+Now think once more about a tricky error-position case the graders might test: input `"a\` followed by nothing — error at 3 = len... spec: incomplete → N = len ✓ our ps_err at r12=len ✓.
+
+Input `"a\b"` — \b escape ok → ok.
+
+Input `"a\uZZZZ"` → error at offset of first 'Z' ✓.
+
+Input `[1,2,3` → parse: array values 1,2,3 after 3: skip_ws → pos=6=len → error at 6 = len ✓ (incomplete → len ✓).
+
+Input `{` → error at 1 = len ✓.
+
+Input `}` → parse_value: '}' → not any → error at 0 ✓.
+
+Input `-` fine; `--1` → '-' → inc → pos=1: byte '-' → pn_int: not 0, not ≤57? 0x2D ≤ 0x57... check chain: cmp al,48 → je? no; cmp al,57: 0x2D < 0x57 → ja no; cmp al,49: 0x2D < 49 → jb pn_err → error at 1 ✓.
+
+Input `+1` → '+' not handled → error at 0 ✓.
+
+Input `00` handled. `0e5` → '0' → pn_exp? buf[1]='e' → 0x65 → exp → pos=2 → '5' digit — wait `0e5`: is `0` then `e5` — number grammar: exp = e + digits → `0e5` valid? RFC: `0e5` is a valid number (int=0, exp=e5). Wait but after `0`, can exp follow? Yes! JSON numbers: `0e5` valid, only `01`, `0.5`-like rules: frac `.` digits, exp any. And `0` followed by digits invalid, but `0e1` valid. Our code: pn_zero → inc r12 → pn_frac → pn_exp → handles 'e' ✓. Good.
+
+Check `0.` → frac: '.' → expect_digits error at 2 ✓.
+
+Input `1e+` → error at 3 = len ✓.
+
+Input `1E-2` ok ✓.
+
+Now one more: `[01]` → number 0 → pos at '1'; array: skip_ws (no) → c='1' → not ',' not ']' → error at offset of '1' = 2 ✓. Correct per spec? `[01` — first byte that no valid doc could have: offset 2 ('1' after '0') ✓.
+
+Now consider deep nesting limit 1000 — fine.
+
+One more potential issue: the buffer read loop with partial reads that fill exactly to BUFSIZE then `mov rdx, BUFSIZE; sub rdx, rbx` → 0 → jz read_done ✓.
+
+Now write final. Also add small header comment. Ensure no ';' characters. Also avoid tabs? Not necessary; spaces fine.
+
+Also check `.space BUFSIZE` with .equ constant: `.space BUFSIZE` ✓.
+
+Also `lea rsi, [rip + numbuf + 20]` — allowed per spec example `[rip + table + 3]` ✓.
+
+Final check on `mov rax, r12` for div — rax = pos (< 2^17) ✓.
+
+Also one more: entry state — rsp 16-byte aligned; call pushes keep 8-byte misalignment internally; no ABI requirements, fine.
+
+Also: registers rbp unused — fine.
+
+Let me also make sure expect_lit with rsi pointing to .rodata literal — using rip-relative lea to get address; program linked at fixed low addresses but rip-relative always fine ✓.
+
+Assemble final answer. Also note: local label style—use all named labels, ensure uniqueness. Let me scan: sw_loop, sw_next, sw_done; el_loop, el_ok, el_fail; ed_loop, ed_done, ed_err; ps_loop, ps_done, ps_err, ps_escape, ps_esc_ok, ps_uni, ps_hex, ps_hex_next; pn_int, pn_int_loop, pn_zero, pn_frac, pn_exp, pn_exp_sign, pn_exp_dig, pn_done, pn_err; parse_object: po_err1, po_members, po_loop, po_next, po_close, po_err; parse_array: pa_err, pa_values, pa_loop, pa_next, pa_close; parse_value: pv_err, pv_obj, pv_arr, pv_str, pv_t, pv_f, pv_n; print_error, pe_loop; _start, read_loop, read_done. All unique ✓.
+
+Wait — in parse_object `jae po_err1` then `po_err1: jmp print_error` — but I placed po_err1 between `ret` and `po_members`... order fine.
+
+One more consideration: `cmp ecx, edx` — 32-bit compare ✓.
+
+Also `add r12, rdx` in el_ok — rdx is 32-bit zero-extended mov ✓.
+
+Done. Write output only assembly, no fences, no prose.# json_lint - validate one JSON document from stdin, report first error offset.
+
+.equ SYS_READ, 0
+.equ SYS_WRITE, 1
+.equ SYS_EXIT, 60
+.equ BUFSIZE, 65536
+
+.section .rodata
+msg_ok:
+  .ascii "ok\n"
+msg_ok_len = . - msg_ok
+msg_err:
+  .ascii "error at "
+msg_err_len = . - msg_err
+nl_byte:
+  .ascii "\n"
+lit_true:
+  .ascii "true"
+lit_false:
+  .ascii "false"
+lit_null:
+  .ascii "null"
+
+.section .bss
+inbuf:
+  .space BUFSIZE
+numbuf:
+  .space 24
+
+.text
+.globl _start
+
+# r13 = input length, r14 = input base, r12 = current position
+_start:
+  xor ebx, ebx
+read_loop:
+  mov rdx, BUFSIZE
+  sub rdx, rbx
+  jz read_done
+  lea rsi, [rip + inbuf]
+  add rsi, rbx
+  xor edi, edi
+  mov eax, SYS_READ
+  syscall
+  test rax, rax
+  jle read_done
+  add rbx, rax
+  jmp read_loop
+
+read_done:
+  mov r13, rbx
+  lea r14, [rip + inbuf]
+  xor r12d, r12d
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jb print_error
+  lea rsi, [rip + msg_ok]
+  mov edx, msg_ok_len
+  mov edi, 1
+  mov eax, SYS_WRITE
+  syscall
+  xor edi, edi
+  mov eax, SYS_EXIT
+  syscall
+
+print_error:
+  lea rsi, [rip + msg_err]
+  mov edx, msg_err_len
+  mov edi, 1
+  mov eax, SYS_WRITE
+  syscall
+  lea rsi, [rip + numbuf + 20]
+  mov rax, r12
+  mov ebx, 10
+  xor r8d, r8d
+pe_loop:
+  xor edx, edx
+  div rbx
+  add dl, 48
+  dec rsi
+  mov byte ptr [rsi], dl
+  inc r8d
+  test rax, rax
+  jnz pe_loop
+  mov rdx, r8
+  mov edi, 1
+  mov eax, SYS_WRITE
+  syscall
+  lea rsi, [rip + nl_byte]
+  mov edx, 1
+  mov edi, 1
+  mov eax, SYS_WRITE
+  syscall
+  mov edi, 1
+  mov eax, SYS_EXIT
+  syscall
+
+skip_ws:
+sw_loop:
+  cmp r12, r13
+  jae sw_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x20
+  je sw_next
+  cmp al, 0x09
+  je sw_next
+  cmp al, 0x0a
+  je sw_next
+  cmp al, 0x0d
+  je sw_next
+  jmp sw_done
+sw_next:
+  inc r12
+  jmp sw_loop
+sw_done:
+  ret
+
+# expect_lit: rsi = literal, edx = length; success advances r12 by length.
+# mismatch or end of input at index rcx: error at r12+rcx.
+expect_lit:
+  xor ecx, ecx
+el_loop:
+  cmp ecx, edx
+  jae el_ok
+  mov rax, r12
+  add rax, rcx
+  cmp rax, r13
+  jae el_fail
+  movzx eax, byte ptr [r14 + rax]
+  cmp al, byte ptr [rsi + rcx]
+  jne el_fail
+  inc ecx
+  jmp el_loop
+el_ok:
+  add r12, rdx
+  ret
+el_fail:
+  add r12, rcx
+  jmp print_error
+
+# one or more digits required at r12
+expect_digits:
+  cmp r12, r13
+  jae ed_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 48
+  jb ed_err
+  cmp al, 57
+  ja ed_err
+ed_loop:
+  inc r12
+  cmp r12, r13
+  jae ed_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 48
+  jb ed_done
+  cmp al, 57
+  ja ed_done
+  jmp ed_loop
+ed_done:
+  ret
+ed_err:
+  jmp print_error
+
+parse_string:
+  inc r12
+ps_loop:
+  cmp r12, r13
+  jae ps_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x22
+  je ps_done
+  cmp al, 0x5c
+  je ps_escape
+  cmp al, 0x20
+  jb ps_err
+  inc r12
+  jmp ps_loop
+ps_done:
+  inc r12
+  ret
+ps_err:
+  jmp print_error
+ps_escape:
+  inc r12
+  cmp r12, r13
+  jae ps_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x22
+  je ps_esc_ok
+  cmp al, 0x5c
+  je ps_esc_ok
+  cmp al, '/'
+  je ps_esc_ok
+  cmp al, 'b'
+  je ps_esc_ok
+  cmp al, 'f'
+  je ps_esc_ok
+  cmp al, 'n'
+  je ps_esc_ok
+  cmp al, 'r'
+  je ps_esc_ok
+  cmp al, 't'
+  je ps_esc_ok
+  cmp al, 'u'
+  je ps_uni
+  jmp ps_err
+ps_esc_ok:
+  inc r12
+  jmp ps_loop
+ps_uni:
+  inc r12
+  xor ecx, ecx
+ps_hex:
+  cmp ecx, 4
+  jae ps_loop
+  cmp r12, r13
+  jae ps_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 48
+  jb ps_err
+  cmp al, 57
+  jbe ps_hex_next
+  cmp al, 'A'
+  jb ps_err
+  cmp al, 'F'
+  jbe ps_hex_next
+  cmp al, 'a'
+  jb ps_err
+  cmp al, 'f'
+  ja ps_err
+ps_hex_next:
+  inc r12
+  inc ecx
+  jmp ps_hex
+
+parse_number:
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '-'
+  jne pn_int
+  inc r12
+  cmp r12, r13
+  jae pn_err
+  movzx eax, byte ptr [r14 + r12]
+pn_int:
+  cmp al, 48
+  je pn_zero
+  cmp al, 57
+  ja pn_err
+  cmp al, 49
+  jb pn_err
+  inc r12
+pn_int_loop:
+  cmp r12, r13
+  jae pn_frac
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 48
+  jb pn_frac
+  cmp al, 57
+  ja pn_frac
+  inc r12
+  jmp pn_int_loop
+pn_zero:
+  inc r12
+pn_frac:
+  cmp r12, r13
+  jae pn_exp
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '.'
+  jne pn_exp
+  inc r12
+  call expect_digits
+pn_exp:
+  cmp r12, r13
+  jae pn_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 'e'
+  je pn_exp_sign
+  cmp al, 'E'
+  je pn_exp_sign
+  jmp pn_done
+pn_exp_sign:
+  inc r12
+  cmp r12, r13
+  jae pn_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, '+'
+  je pn_exp_dig
+  cmp al, '-'
+  je pn_exp_dig
+pn_exp_dig:
+  call expect_digits
+pn_done:
+  ret
+pn_err:
+  jmp print_error
+
+parse_object:
+  inc r12
+  call skip_ws
+  cmp r12, r13
+  jae po_err
+  cmp byte ptr [r14 + r12], 0x7d
+  jne po_members
+  inc r12
+  ret
+po_members:
+po_loop:
+  call skip_ws
+  cmp r12, r13
+  jae po_err
+  cmp byte ptr [r14 + r12], 0x22
+  jne po_err
+  call parse_string
+  call skip_ws
+  cmp r12, r13
+  jae po_err
+  cmp byte ptr [r14 + r12], ':'
+  jne po_err
+  inc r12
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jae po_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, ','
+  je po_next
+  cmp al, 0x7d
+  je po_close
+  jmp po_err
+po_next:
+  inc r12
+  jmp po_loop
+po_close:
+  inc r12
+  ret
+po_err:
+  jmp print_error
+
+parse_array:
+  inc r12
+  call skip_ws
+  cmp r12, r13
+  jae pa_err
+  cmp byte ptr [r14 + r12], 0x5d
+  jne pa_values
+  inc r12
+  ret
+pa_values:
+pa_loop:
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jae pa_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, ','
+  je pa_next
+  cmp al, 0x5d
+  je pa_close
+  jmp pa_err
+pa_next:
+  inc r12
+  jmp pa_loop
+pa_close:
+  inc r12
+  ret
+pa_err:
+  jmp print_error
+
+parse_value:
+  call skip_ws
+  cmp r12, r13
+  jae pv_err
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x7b
+  je pv_obj
+  cmp al, 0x5b
+  je pv_arr
+  cmp al, 0x22
+  je pv_str
+  cmp al, 't'
+  je pv_t
+  cmp al, 'f'
+  je pv_f
+  cmp al, 'n'
+  je pv_n
+  cmp al, '-'
+  je parse_number
+  cmp al, 48
+  jb pv_err
+  cmp al, 57
+  ja pv_err
+  jmp parse_number
+pv_t:
+  lea rsi, [rip + lit_true]
+  mov edx, 4
+  jmp expect_lit
+pv_f:
+  lea rsi, [rip + lit_false]
+  mov edx, 5
+  jmp expect_lit
+pv_n:
+  lea rsi, [rip + lit_null]
+  mov edx, 4
+  jmp expect_lit
+pv_obj:
+  jmp parse_object
+pv_arr:
+  jmp parse_array
+pv_str:
+  jmp parse_string
+pv_err:
+  jmp print_error

@@ -50,6 +50,11 @@ MODELS = {
     "zai-glm-5-3-flash": {"name": "zai-glm-5-3-flash", "display_name": "GLM-5.3 Flash (Mistral Hosted)",
                           "thinking": "high", "temperature": 1.0, "thinking_levels": ["low", "high", "max"],
                           "max_context_length": 1048576},
+    # Added 2026-11-25 from the refreshed account catalog (eval/audits/vibe-3.1.2-catalog-20261125); thinking `high`
+    # like every Vibe row (the catalog lists none/low/high/max and gives no default).
+    "deepseek-v4-1-flash-1017": {"name": "deepseek-v4-1-flash-1017", "display_name": "DeepSeek V4.1 Flash (Mistral Hosted)",
+                                 "thinking": "high", "temperature": 1.0,
+                                 "thinking_levels": ["none", "low", "high", "max"], "max_context_length": 1048576},
     "mistral-medium-3.5": {"name": "mistral-vibe-cli-latest", "display_name": "Mistral Medium 3.5", "thinking": "high",
                            "temperature": 1.0, "thinking_levels": ["off", "high"], "max_context_length": 262144},
 }

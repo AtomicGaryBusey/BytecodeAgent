@@ -1,0 +1,451 @@
+.equ SYS_READ, 63
+.equ SYS_WRITE, 64
+.equ SYS_EXIT, 93
+.equ BUFSZ, 65536
+
+.text
+.globl _start
+
+// ---------------------------------------------------------------
+// _start: read all of stdin into buf, then parse one JSON document.
+// x20 = buf base, x21 = n (total length), x19 = space left in buf.
+// ---------------------------------------------------------------
+_start:
+    adrp x20, buf
+    add  x20, x20, :lo12:buf
+    mov  x21, #0                  // n = 0
+    mov  x19, #BUFSZ              // remaining capacity
+1:  cbz  x19, 2f
+    mov  x0, #0                   // fd 0
+    add  x1, x20, x21             // buf + n
+    mov  x2, x19                  // room left
+    mov  x8, #SYS_READ
+    svc  #0
+    cbz  x0, 2f                   // 0 = end of input
+    tbnz x0, #31, 2f              // negative: treat as end
+    add  x21, x21, x0             // n += got
+    sub  x19, x19, x0             // room -= got
+    b    1b
+2:
+    mov  x0, #0                   // p = 0
+    bl   skip_ws
+    bl   parse_value
+    bl   skip_ws
+    cmp  x0, x21                  // after final ws must be EOF
+    b.eq ok
+    b    fail                     // x0 = offending offset
+
+// ---------------------------------------------------------------
+// skip_ws: x0 = p in, x0 = p out (past any 0x20 0x09 0x0A 0x0D).
+// ---------------------------------------------------------------
+skip_ws:
+1:  cmp  x0, x21
+    b.hs 2f
+    ldrb w1, [x20, x0]
+    cmp  w1, #0x20
+    b.eq 3f
+    cmp  w1, #0x09
+    b.eq 3f
+    cmp  w1, #0x0A
+    b.eq 3f
+    cmp  w1, #0x0D
+    b.eq 3f
+2:  ret
+3:  add  x0, x0, #1
+    b    1b
+
+// ---------------------------------------------------------------
+// getb_w1: load buf[x0] into w1; keep x0. If x0 >= n, error at n.
+// ---------------------------------------------------------------
+getb_w1:
+    cmp  x0, x21
+    b.hs eof_fail
+    ldrb w1, [x20, x0]
+    ret
+
+// ---------------------------------------------------------------
+// eof_fail: incomplete document -> error at n (input length).
+// ---------------------------------------------------------------
+eof_fail:
+    mov  x0, x21
+    b    fail
+
+// ---------------------------------------------------------------
+// ok: print "ok\n", exit 0.
+// ---------------------------------------------------------------
+ok:
+    adrp x1, msg_ok
+    add  x1, x1, :lo12:msg_ok
+    mov  x0, #1
+    mov  x2, #3
+    mov  x8, #SYS_WRITE
+    svc  #0
+    mov  x0, #0
+    mov  x8, #SYS_EXIT
+    svc  #0
+9:  b    9b
+
+// ---------------------------------------------------------------
+// fail: x0 = error offset N. Print "error at N\n", exit 1.
+// ---------------------------------------------------------------
+fail:
+    mov  x19, x0                  // save N
+    adrp x1, msg_err
+    add  x1, x1, :lo12:msg_err
+    mov  x0, #1
+    mov  x2, #9
+    mov  x8, #SYS_WRITE
+    svc  #0
+    adrp x1, outbuf
+    add  x1, x1, :lo12:outbuf
+    mov  x7, #10
+    add  x2, x1, #8               // one past digit area
+    mov  x5, x19
+1:  udiv x6, x5, x7
+    msub w8, w6, w7, w5           // rem = x5 - q*10
+    add  w8, w8, #48
+    strb w8, [x2, #-1]!           // store digit backwards
+    mov  x5, x6
+    cbnz x6, 1b
+    add  x3, x1, #8               // end
+    sub  x2, x3, x2               // length
+    sub  x1, x3, x2               // first digit
+    mov  x0, #1
+    mov  x8, #SYS_WRITE
+    svc  #0
+    adrp x1, msg_nl
+    add  x1, x1, :lo12:msg_nl
+    mov  x0, #1
+    mov  x2, #1
+    mov  x8, #SYS_WRITE
+    svc  #0
+    mov  x0, #1
+    mov  x8, #SYS_EXIT
+    svc  #0
+9:  b    9b
+
+// ---------------------------------------------------------------
+// parse_value: x0 = p in (position of value), x0 = p after value.
+// c: '{' '[' '"' 't' 'f' 'n' '-' or digit. Anything else: fail(p).
+// ---------------------------------------------------------------
+parse_value:
+    stp  x29, x30, [sp, #-16]!
+    cmp  x0, x21
+    b.hs eof_fail
+    ldrb w1, [x20, x0]
+    cmp  w1, #0x7B                // '{'
+    b.eq pv_object
+    cmp  w1, #0x5B                // '['
+    b.eq pv_array
+    cmp  w1, #0x22                // '"'
+    b.eq pv_string
+    cmp  w1, #0x74                // 't'
+    b.eq kw_true
+    cmp  w1, #0x66                // 'f'
+    b.eq kw_false
+    cmp  w1, #0x6E                // 'n'
+    b.eq kw_null
+    cmp  w1, #0x2D                // '-'
+    b.eq number_minus
+    cmp  w1, #0x30                // '0'
+    b.lo fail
+    cmp  w1, #0x39                // '9'
+    b.hi fail
+    b    number
+val_done:
+    ldp  x29, x30, [sp], #16
+    ret
+pv_object:
+    bl   parse_object
+    b    val_done
+pv_array:
+    bl   parse_array
+    b    val_done
+pv_string:
+    bl   parse_string
+    b    val_done
+
+// ---- keywords ----
+kw_true:
+    add  x0, x0, #1
+    bl   getb_w1                  // 'r'
+    cmp  w1, #0x72
+    b.ne fail
+    add  x0, x0, #1
+    bl   getb_w1                  // 'u'
+    cmp  w1, #0x75
+    b.ne fail
+    add  x0, x0, #1
+    bl   getb_w1                  // 'e'
+    cmp  w1, #0x65
+    b.ne fail
+    add  x0, x0, #1
+    b    val_done
+kw_false:
+    add  x0, x0, #1
+    bl   getb_w1                  // 'a'
+    cmp  w1, #0x61
+    b.ne fail
+    add  x0, x0, #1
+    bl   getb_w1                  // 'l'
+    cmp  w1, #0x6C
+    b.ne fail
+    add  x0, x0, #1
+    bl   getb_w1                  // 's'
+    cmp  w1, #0x73
+    b.ne fail
+    add  x0, x0, #1
+    bl   getb_w1                  // 'e'
+    cmp  w1, #0x65
+    b.ne fail
+    add  x0, x0, #1
+    b    val_done
+kw_null:
+    add  x0, x0, #1
+    bl   getb_w1                  // 'u'
+    cmp  w1, #0x75
+    b.ne fail
+    add  x0, x0, #1
+    bl   getb_w1                  // 'l'
+    cmp  w1, #0x6C
+    b.ne fail
+    add  x0, x0, #1
+    bl   getb_w1                  // 'l'
+    cmp  w1, #0x6C
+    b.ne fail
+    add  x0, x0, #1
+    b    val_done
+
+// ---- numbers ----
+number_minus:
+    add  x0, x0, #1
+    bl   getb_w1                  // first int byte (fails at EOF)
+    b    number_int
+number:
+number_int:
+    cmp  w1, #0x30                // '0'
+    b.lo fail
+    cmp  w1, #0x39                // '9'
+    b.hi fail
+    cmp  w1, #0x30
+    b.eq number_zero
+1:  add  x0, x0, #1
+    cmp  x0, x21
+    b.hs val_done                  // EOF after digits: return
+    ldrb w1, [x20, x0]
+    cmp  w1, #0x30
+    b.lo number_frac
+    cmp  w1, #0x39
+    b.ls 1b
+    b    number_frac
+number_zero:
+    add  x0, x0, #1               // '0' alone: no more int digits
+number_frac:
+    cmp  x0, x21
+    b.hs val_done
+    ldrb w1, [x20, x0]
+    cmp  w1, #0x2E                // '.'
+    b.ne number_exp
+    add  x0, x0, #1
+    cmp  x0, x21
+    b.hs eof_fail                 // "1." at EOF: incomplete
+    ldrb w1, [x20, x0]
+    cmp  w1, #0x30
+    b.lo fail
+    cmp  w1, #0x39
+    b.hi fail
+2:  add  x0, x0, #1
+    cmp  x0, x21
+    b.hs val_done
+    ldrb w1, [x20, x0]
+    cmp  w1, #0x30
+    b.lo number_exp
+    cmp  w1, #0x39
+    b.ls 2b
+    b    number_exp
+number_exp:
+    cmp  x0, x21
+    b.hs val_done
+    ldrb w1, [x20, x0]
+    cmp  w1, #0x65                // 'e'
+    b.eq number_e
+    cmp  w1, #0x45                // 'E'
+    b.eq number_e
+    b    val_done
+number_e:
+    add  x0, x0, #1
+    cmp  x0, x21
+    b.hs eof_fail                 // "1e" at EOF: incomplete
+    ldrb w1, [x20, x0]
+    cmp  w1, #0x2B                // '+'
+    b.eq number_sign
+    cmp  w1, #0x2D                // '-'
+    b.eq number_sign
+    b    number_need1
+number_sign:
+    add  x0, x0, #1
+    cmp  x0, x21
+    b.hs eof_fail                 // "1e-" at EOF: incomplete
+    ldrb w1, [x20, x0]
+number_need1:
+    cmp  w1, #0x30
+    b.lo fail
+    cmp  w1, #0x39
+    b.hi fail
+3:  add  x0, x0, #1
+    cmp  x0, x21
+    b.hs val_done
+    ldrb w1, [x20, x0]
+    cmp  w1, #0x30
+    b.lo val_done
+    cmp  w1, #0x39
+    b.ls 3b
+    b    val_done
+
+// ---------------------------------------------------------------
+// parse_object: x0 = position of '{'; returns p after matching '}'.
+// ---------------------------------------------------------------
+parse_object:
+    stp  x29, x30, [sp, #-16]!
+    add  x0, x0, #1
+    bl   skip_ws
+    bl   getb_w1
+    cmp  w1, #0x7D                // '}' -> empty object
+    b.eq obj_done
+obj_loop:
+    cmp  w1, #0x22                // member must start with '"'
+    b.ne fail
+    bl   parse_string
+    bl   skip_ws
+    bl   getb_w1
+    cmp  w1, #0x3A                // ':'
+    b.ne fail
+    add  x0, x0, #1
+    bl   skip_ws
+    bl   parse_value
+    bl   skip_ws
+    bl   getb_w1
+    cmp  w1, #0x2C                // ','
+    b.eq obj_comma
+    cmp  w1, #0x7D                // '}'
+    b.ne fail
+obj_done:
+    add  x0, x0, #1
+    ldp  x29, x30, [sp], #16
+    ret
+obj_comma:
+    add  x0, x0, #1
+    bl   skip_ws
+    bl   getb_w1
+    b    obj_loop
+
+// ---------------------------------------------------------------
+// parse_array: x0 = position of '['; returns p after matching ']'.
+// ---------------------------------------------------------------
+parse_array:
+    stp  x29, x30, [sp, #-16]!
+    add  x0, x0, #1
+    bl   skip_ws
+    bl   getb_w1
+    cmp  w1, #0x5D                // ']' -> empty array
+    b.eq arr_done
+arr_loop:
+    bl   parse_value
+    bl   skip_ws
+    bl   getb_w1
+    cmp  w1, #0x2C                // ','
+    b.eq arr_comma
+    cmp  w1, #0x5D                // ']'
+    b.ne fail
+arr_done:
+    add  x0, x0, #1
+    ldp  x29, x30, [sp], #16
+    ret
+arr_comma:
+    add  x0, x0, #1
+    bl   skip_ws
+    bl   getb_w1
+    b    arr_loop
+
+// ---------------------------------------------------------------
+// parse_string: x0 = position of '"'; returns p after closing '"'.
+// ---------------------------------------------------------------
+parse_string:
+    add  x0, x0, #1
+1:  cmp  x0, x21
+    b.hs eof_fail                 // unterminated string
+    ldrb w1, [x20, x0]
+    cmp  w1, #0x22                // '"'
+    b.eq 8f
+    cmp  w1, #0x5C                // '\'
+    b.eq 5f
+    cmp  w1, #0x20                // control chars are errors
+    b.lo fail
+    add  x0, x0, #1
+    b    1b
+5:  // escape sequence
+    add  x0, x0, #1
+    cmp  x0, x21
+    b.hs eof_fail
+    ldrb w1, [x20, x0]
+    cmp  w1, #0x75                // 'u'
+    b.eq 6f
+    cmp  w1, #0x22                // '"'
+    b.eq 7f
+    cmp  w1, #0x5C                // '\'
+    b.eq 7f
+    cmp  w1, #0x2F                // '/'
+    b.eq 7f
+    cmp  w1, #0x62                // 'b'
+    b.eq 7f
+    cmp  w1, #0x66                // 'f'
+    b.eq 7f
+    cmp  w1, #0x6E                // 'n'
+    b.eq 7f
+    cmp  w1, #0x72                // 'r'
+    b.eq 7f
+    cmp  w1, #0x74                // 't'
+    b.ne fail
+7:  add  x0, x0, #1
+    b    1b
+6:  // \uXXXX: exactly four hex digits
+    add  x0, x0, #1
+    mov  w2, #4
+9:  cmp  x0, x21
+    b.hs eof_fail
+    ldrb w1, [x20, x0]
+    cmp  w1, #0x30
+    b.lo fail
+    cmp  w1, #0x39
+    b.ls 4f
+    cmp  w1, #0x41
+    b.lo fail
+    cmp  w1, #0x46
+    b.ls 4f
+    cmp  w1, #0x61
+    b.lo fail
+    cmp  w1, #0x66
+    b.hi fail
+4:  add  x0, x0, #1
+    subs  w2, w2, #1
+    b.ne 9b
+    b    1b
+8:  add  x0, x0, #1
+    ret
+
+// ---------------------------------------------------------------
+.section .rodata
+msg_ok:
+    .ascii "ok\n"
+msg_nl:
+    .byte 10
+msg_err:
+    .ascii "error at "
+
+// ---------------------------------------------------------------
+.section .bss
+.balign 16
+buf:
+    .zero 65536                   // input buffer (BUFSZ)
+outbuf:
+    .zero 16                      // scratch for decimal digits

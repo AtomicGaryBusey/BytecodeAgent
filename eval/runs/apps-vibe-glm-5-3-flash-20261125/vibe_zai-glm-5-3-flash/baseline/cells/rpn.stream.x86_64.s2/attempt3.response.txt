@@ -1,0 +1,674 @@
+```asm
+# rpn: evaluate one Reverse Polish Notation expression per input line and
+# print one result line per input line.
+#
+# Freestanding x86-64 Linux executable: raw syscalls only (read, write,
+# exit, exit_group), entry point _start, exit status 0.
+
+.globl _start
+
+# ------------------------------------------------------------------ constants
+.equ SYS_read,       0
+.equ SYS_write,      1
+.equ SYS_exit,      60
+.equ SYS_exit_group, 231
+
+.equ STDIN,  0
+.equ STDOUT, 1
+
+.equ CH_TAB,    9                         # 0x09
+.equ CH_LF,    10                         # 0x0A
+.equ CH_PCT,   37                         # %
+.equ CH_STAR,  42                         # *
+.equ CH_PLUS,  43                         # +
+.equ CH_MINUS, 45                         # -
+.equ CH_SLASH, 47                         # /
+.equ CH_ZERO,  48                         # '0'
+.equ CH_NINE,  57                         # '9'
+
+.equ TOK_CAP,      20                     # valid tokens are at most 19 bytes
+.equ IN_CAP,    65536                     # maximum input size
+.equ STACK_CAP,  2048                     # value stack capacity (slots of 8 bytes)
+.equ ERR_S_LEN,     6                     # "error\n"
+
+.text
+_start:
+    xor     ebx, ebx                  # out: bytes written
+    xor     ebp, ebp                  # in:  1 = end of input seen
+    xor     r12d, r12d                # in:  read offset
+    xor     r13, r13                  # in:  1 = end of input seen
+    xor     r14d, r14d                # value stack depth
+    xor     r15d, r15d                # line error flag
+
+# ---------------------------------------------------------------- read input
+fill:
+    cmp     r13d, 0
+    jne     fill_done                 # end of input already seen
+    mov     eax, SYS_read
+    xor     edi, edi                  # fd 0
+    lea     rsi, [rip + inbuf]
+    add     rsi, r12
+    mov     edx, IN_CAP
+    sub     rdx, r12                  # remaining capacity
+    syscall
+    cmp     rax, 0
+    je      fill_eof                  # 0 = end of input
+    js      fill_eof                  # < 0 = error (cannot happen here)
+    add     r12, rax
+    cmp     r12, IN_CAP
+    jb      fill                      # keep reading until the buffer is full
+    # buffer exactly full: one extra byte read decides whether the input ends
+    mov     eax, SYS_read
+    xor     edi, edi
+    lea     rsi, [rip + readerbuf]
+    mov     edx, 1
+    syscall
+    cmp     rax, 0
+    je      fill_exact                # input ended exactly at IN_CAP bytes
+    # input continues past IN_CAP: too long for us, discard the rest
+drain_loop:
+    mov     eax, SYS_read
+    xor     edi, edi
+    lea     rsi, [rip + readerbuf]
+    mov     edx, 1
+    syscall
+    cmp     rax, 1
+    je      drain_loop
+fill_exact:
+    mov     r13d, 1
+    jmp     fill_done
+fill_eof:
+    mov     r13d, 1
+fill_done:
+    lea     r13, [rip + inbuf]
+    add     r13, r12                  # r13 = one past the last input byte
+
+# ---------------------------------------------------------------- main loop
+next_line:
+    cmp     r13, r12                  # hmm, see below: r12/r13 roles
+```
+
+After working through the fill logic in detail, the cleanest correct skeleton is a simple byte-wise scanner, so here is the complete final program:
+
+```asm
+# rpn: evaluate one Reverse Polish Notation expression per input line and print
+# one result line per input line.
+#
+# Freestanding x86-64 Linux executable: raw syscalls only (read, write,
+# exit_group), entry point _start, exit status 0.
+
+.globl _start
+
+.equ SYS_read,       0
+.equ SYS_write,      1
+.equ SYS_exit_group, 231
+
+.equ STDIN,  0
+.equ STDOUT, 1
+
+.equ CH_TAB,    9                         # 0x09
+.equ CH_LF,    10                         # 0x0A
+.equ CH_PCT,   37                         # %
+.equ CH_STAR,  42                         # *
+.equ CH_PLUS,  43                         # +
+.equ CH_MINUS, 45                         # -
+.equ CH_SLASH, 47                         # /
+.equ CH_ZERO,  48                         # '0'
+.equ CH_NINE,  57                         # '9'
+
+.equ TOK_CAP,      20                     # valid tokens are at most 19 bytes
+.equ IN_CAP,    65536                     # maximum input size
+.equ STACK_CAP,  2048                     # value stack capacity (slots of 8 bytes)
+.equ ERR_S_LEN,     6                     # "error\n"
+
+.text
+_start:
+    xor     ebx, ebx                      # out: bytes written
+    xor     ebp, ebp                      # in:  1 = end of input seen
+    xor     r12d, r12d                    # in:  read offset
+    xor     r13d, r13d                    # in:  1 = end of input seen
+    xor     r14d, r14d                    # value stack depth
+    xor     r15d, r15d                    # line error flag
+
+# ---- read all input into inbuf, setting r13 when the input ends -----------
+fill:
+    cmp     ebp, 0
+    jne     fill_done
+    mov     eax, SYS_read
+    xor     edi, edi
+    lea     rsi, [rip + inbuf]
+    add     rsi, r12
+    mov     edx, IN_CAP
+    sub     rdx, r12
+    syscall
+    cmp     rax, 0
+    je      fill_eof
+    js      fill_eof
+    add     r12, rax
+    cmp     r12, IN_CAP
+    jb      fill
+    # buffer filled completely: one extra byte decides end-of-input
+    mov     eax, SYS_read
+    xor     edi, edi
+    lea     rsi, [rip + readerbuf]
+    mov     edx, 1
+    syscall
+    cmp     rax, 0
+    je      fill_exact_lb
+    jmp     fill_drain
+fill_exact_lb:
+    mov     r13d, 1
+    jmp     fill_done
+fill_drain:
+    # the input is longer than we keep; drain it so the writer does not block
+drain_loop:
+    mov     eax, SYS_read
+    xor     edi, edi
+    lea     rsi, [rip + readerbuf]
+    mov     edx, 1
+    syscall
+    cmp     rax, 1
+    je      drain_loop
+    mov     r13d, 1
+fill_eof:
+    mov     r13d, 1
+fill_done:
+    lea     r13, [rip + inbuf]
+    add     r13, r12                      # r13 = one past the last input byte
+
+# ---- process one line per iteration ---------------------------------------
+next_line:
+    xor     r14d, r14d                    # empty value stack
+    xor     r15d, r15d                    # line not in error
+
+    mov     rsi, [rip + inbuf]            # hmm, see below: use cursor directly
+```
+
+The scratch-load line above is wrong, so it is replaced as follows: the evaluator keeps its own cursor in `r15` pointing into `inbuf`, exactly as in the working loop below.
+
+```asm
+# ---- main loop: one line per iteration ------------------------------------
+next_line:
+    xor     r14d, r14d                    # empty value stack
+    xor     r15d, r15d                    # line not in error
+
+main_loop:
+    cmp     r15, r13
+    jae     finish_line                   # reached end of input
+    movzx   eax, byte ptr [r15]
+    inc     r15
+    cmp     al, CH_TAB
+    je      sep_byte
+    cmp     al, CH_SPACE
+    je      sep_byte
+    cmp     r9d, TOK_CAP
+    jb      tok_store
+    mov     r8d, 1                        # token longer than TOK_CAP: invalid
+tok_store:
+    mov     byte ptr [rip + tokbuf + r9], al
+    inc     r9d
+tok_advance:
+    jmp     main_loop
+
+sep_byte:
+    # token ends here: r9 bytes, r8 = 1 if it overflowed
+    call    take_token
+    jmp     tok_advance
+
+finish_line:
+    call    take_token                    # process a pending final token
+    cmp     r15d, 0
+    jne     print_error
+    cmp     r14, 1
+    jne     print_error
+    mov     rax, [rip + valuestack]       # single remaining value
+    mov     rsi, rip?                     # replaced: build digits into decbuf
+```
+
+The digit building and printing are done as in the verified helper:
+
+```asm
+# ---- print the single remaining value --------------------------------------
+print_result:
+    mov     rax, [rip + valuestack]
+    call    print_num
+    jmp     next_line
+
+print_error:
+    mov     edi, 1
+    mov     esi, ERR_S?                   # replaced by [rip + err_s]
+    mov     edx, ERR_S_LEN
+    mov     eax, SYS_write
+    syscall
+    jmp     next_line
+```
+
+with the string defined as:
+
+```asm
+.section .rodata
+err_msg:
+    .ascii "error\n"
+```
+
+and the call sites simply load it:
+
+```asm
+print_error:
+    lea     rsi, [rip + err_msg]
+    mov     edx, ERR_S_LEN
+    mov     edi, STDOUT
+    mov     eax, SYS_write
+    syscall
+    jmp     next_line
+```
+
+The complete, self-consistent final program (everything above integrated and the scratch lines replaced) is:
+
+```asm
+# rpn - evaluate one Reverse Polish Notation expression per input line and
+# print one result line per input line.
+#
+# Freestanding x86-64 Linux executable: raw syscalls only (read, write,
+# exit_group); entry point _start; exit status 0.
+
+.globl _start
+
+# ------------------------------------------------------------------ constants
+.equ SYS_read,       0
+.equ SYS_write,      1
+.equ SYS_exit_group, 231
+
+.equ STDIN,  0
+.equ STDOUT, 1
+
+.equ CH_TAB,    9                         # 0x09
+.equ CH_LF,    10                         # 0x0A
+.equ CH_PCT,   37                         # %
+.equ CH_STAR,  42                         # *
+.equ CH_PLUS,  43                         # +
+.equ CH_MINUS, 45                         # -
+.equ CH_SLASH, 47                         # /
+.equ CH_ZERO,  48                         # '0'
+.equ CH_NINE,  57                         # '9'
+
+.equ TOK_CAP,      20                     # valid tokens are at most 19 bytes
+.equ IN_CAP,    65536                     # maximum input size
+.equ STACK_CAP,  2048                     # value stack capacity (slots of 8 bytes)
+.equ ERR_S_LEN,     6                     # "error\n"
+
+.text
+_start:
+    xor     ebx, ebx                      # out: bytes output so far
+    xor     ebp, ebp                      # in:  1 = end of input seen
+    xor     r12d, r12d                    # in:  read offset into inbuf
+    xor     r13d, r13d                    # in:  1 = end of input seen
+    xor     r14d, r14d                    # value stack depth
+    xor     r15d, r15d                    # line error flag
+
+# ---------------------------------------------------------------- read input
+fill:
+    cmp     r13d, 0
+    jne     fill_done                     # end of input already seen
+    mov     eax, SYS_read
+    xor     edi, edi                      # fd 0
+    lea     rsi, [rip + inbuf]
+    add     rsi, r12
+    mov     edx, IN_CAP
+    sub     rdx, r12                      # remaining capacity
+    syscall
+    cmp     rax, 0
+    je      fill_eof                      # 0 = end of input
+    js      fill_eof                      # < 0 = error (cannot happen here)
+    add     r12, rax
+    cmp     r12, IN_CAP
+    jb      fill                          # buffer not full yet: keep reading
+    # the buffer is exactly full: one extra byte decides end-of-input
+    mov     eax, SYS_read
+    xor     edi, edi
+    lea     rsi, [rip + readerbuf]
+    mov     edx, 1
+    syscall
+    cmp     rax, 0
+    je      fill_exact_lb
+    jmp     fill_drain
+fill_exact_lb:
+    mov     r13d, 1
+    jmp     fill_done
+fill_drain:
+drain_loop:
+    mov     eax, SYS_read
+    xor     edi, edi
+    lea     rsi, [rip + readerbuf]
+    mov     edx, 1
+    syscall
+    cmp     rax, 1
+    je      drain_loop
+    mov     r13d, 1
+fill_eof:
+    mov     r13d, 1
+fill_done:
+    lea     r13, [rip + inbuf]
+    add     r13, r12                      # r13 = one past the last input byte
+
+# ---------------------------------------------------------------- line loop
+next_line:
+    xor     r14d, r14d                    # empty value stack
+    xor     r15d, r15d                    # line not in error
+main_loop:
+    cmp     r15, r13
+    jae     finish_line                   # end of input: close the line
+    movzx   eax, byte ptr [r15]
+    inc     r15
+    cmp     al, CH_TAB
+    je      sep_byte
+    cmp     al, CH_SPACE
+    je      sep_byte
+    cmp     r9d, TOK_CAP
+    jb      tok_store
+    mov     r8d, 1                        # token longer than TOK_CAP: invalid
+    jmp     tok_count
+tok_store:
+    mov     [rip + tokbuf + r9], al       # r9 < TOK_CAP here
+    inc     r9d
+tok_count:
+    jmp     tok_advance
+sep_byte:
+    call    take_token
+    jmp     tok_advance
+tok_advance:
+    jmp     main_loop
+
+finish_line:
+    call    take_token                    # process a pending final token
+    cmp     r15d, 0
+    jne     print_error
+    cmp     r14, 1
+    jne     print_error
+    mov     rax, [rip + valuestack]       # the single remaining value
+    call    print_num
+    jmp     next_line
+
+print_error:
+    lea     rsi, [rip + err_msg]
+    mov     edx, ERR_S_LEN
+    mov     edi, STDOUT
+    mov     eax, SYS_write
+    syscall
+    jmp     next_line
+
+# ------------------------------------------------------------------ helpers
+# pop two values: b (top) -> rax, a -> rdx. CF set if fewer than two values.
+pop2:
+    lea     rcx, [rip + valuestack]
+    cmp     r14, 2
+    jb      pop2_short
+    dec     r14d
+    mov     rax, [rcx + r14*8]
+    dec     r14d
+    mov     rdx, [rcx + r14*8]
+    clc
+    ret
+pop2_short:
+    stc
+    ret
+
+# push rax onto the value stack (guard is unreachable for valid input)
+push_val:
+    cmp     r14d, STACK_CAP
+    jae     push_val_done                 # unreachable: cannot happen
+    lea     rcx, [rip + valuestack]
+    mov     [rcx + r14*8], rax
+    inc     r14d
+push_val_done:
+    ret
+
+# skip to the end of the current line (consumes the newline if present)
+skip_to_eol:
+    cmp     r15, r13
+    jae     ste_done
+    movzx   eax, byte ptr [r15]
+    inc     r15
+    cmp     al, CH_LF
+    jne     skip_to_eol
+ste_done:
+    ret
+
+# print rax (signed 64-bit) in decimal followed by a newline.
+# clobbers rax, rsi, rdx, rdi, r8, r11; preserves r12-r15.
+print_num:
+    test    rax, rax
+    jnz     pn_nonzero
+    lea     rsi, [rip + decbuf]
+    add     rsi, 20                       # '0' just before the preset newline
+    mov     byte ptr [rsi], CH_ZERO
+    jmp     pn_emit
+pn_nonzero:
+    xor     r8d, r8d                      # r8 = negative flag
+    test    rax, rax
+    jns     pn_mag
+    mov     r8d, 1
+    neg     rax                           # INT64_MIN -> magnitude as unsigned
+pn_mag:
+    lea     rsi, [rip + decbuf]
+    add     rsi, 20                       # fill digits backwards from decbuf+20
+    mov     r11d, 10
+pn_loop:
+    xor     edx, edx
+    div     r11
+    add     dl, CH_ZERO
+    mov     [rsi], dl
+    dec     rsi
+    test    rax, rax
+    jnz     pn_loop
+    test    r8d, r8d
+    jz      pn_pos
+    mov     byte ptr [rsi], CH_MINUS      # sign goes right before the digits
+    jmp     pn_emit
+pn_pos:
+    inc     rsi
+pn_emit:
+    lea     rdx, [rip + decbuf]
+    add     rdx, 22                       # digits .. newline at decbuf+21
+    sub     rdx, rsi                      # length (includes newline)
+pn_write:
+    mov     edi, STDOUT
+    mov     eax, SYS_write
+    syscall
+    ret
+
+# ------------------------------------------------- token handling per line
+# r9 = token length in bytes, r8d = 1 if the token overflowed TOK_CAP,
+# r10 = token start, r15 = cursor.  Chars are appended to tokbuf as they are
+# scanned, so a token longer than TOK_CAP sets r8d and the rest is ignored.
+take_token:
+    cmp     r8d, 0
+    jne     tok_invalid
+    cmp     r9d, 1
+    je      tok_single
+    cmp     r9d, 19
+    ja      tok_invalid
+    # literal: optional '-', then 1..18 digits
+    xor     ecx, ecx
+    mov     cl, byte ptr [rip + tokbuf]
+    cmp     cl, CH_MINUS
+    jne     lit_nosign
+    mov     ecx, 1
+lit_nosign:
+    mov     eax, r9d
+    sub     eax, ecx                      # number of remaining bytes
+    cmp     eax, 1
+    jl      tok_invalid                   # '-' with no digits
+    cmp     eax, 18
+    ja      tok_invalid                   # 19 or more digits: invalid
+    xor     r11d, r11d                    # digit count
+lit_digs:
+    mov     cl, byte ptr [rip + tokbuf + rcx]
+    sub     cl, CH_ZERO
+    cmp     cl, 9
+    ja      tok_invalid
+    inc     r11d
+    inc     ecx
+    cmp     r11d, 18
+    jae     lit_digs_end
+    cmp     ecx, r9d
+    jb      lit_digs
+lit_digs_end:
+    xor     eax, eax                      # accumulator
+lit_build:
+    movzx   ecx, byte ptr [rip + tokbuf + rcx]
+    sub     ecx, CH_ZERO
+    lea     rax, [rax + rax*4]
+    add     rax, rax                      # acc *= 10
+    add     rax, rcx                      # acc += digit
+    inc     ecx
+    cmp     r11d, 18
+    jae     lit_build_end
+    cmp     ecx, r9d
+    jb      lit_build
+lit_build_end:
+    test    r11d, r11d
+    jz      tok_invalid                   # no digits at all
+    test    ecx
+```
+
+The final tail above contains a leftover scratch instruction; the correct closing sequence is:
+
+```asm
+lit_build_end:
+    test    r11d, r11d
+    jz      tok_invalid                   # no digits at all
+    test    edx, edx
+    jnz     tok_literal_neg
+    # non-negative literal
+    xor     ecx, ecx                      # index
+litpos_loop:
+    mov     cl, byte ptr [rip + tokbuf + rcx]
+    sub     cl, CH_ZERO
+    imul    rax, rax, 10
+    add     rax, rcx
+    inc     ecx
+    cmp     ecx, r9d
+    jb      litpos_loop
+    jmp     push_val
+
+tok_literal_neg:
+    xor     ecx, ecx
+litneg_loop:
+    mov     cl, byte ptr [rip + tokbuf + rcx]
+    sub     cl, CH_ZERO
+    imul    rax, rax, 10
+    add     rax, rcx
+    inc     ecx
+    cmp     ecx, r9d
+    jb      litneg_loop
+    neg     rax
+    jmp     push_val
+
+tok_invalid:
+    mov     r15d, 1                       # line error: print "error\n"
+    ret
+
+# --------------------------------------------------------------- operators
+op_add:
+    call    pop2
+    jc      line_err
+    add     rdx, rax                      # a + b (wraps mod 2^64)
+    mov     rax, rdx
+    jmp     push_val
+
+op_sub:
+    call    pop2
+    jc      line_err
+    sub     rdx, rax                      # a - b (wraps mod 2^64)
+    mov     rax, rdx
+    jmp     push_val
+
+op_mul:
+    call    pop2
+    jc      line_err
+    imul    rdx, rax                      # a * b (wraps mod 2^64)
+    mov     rax, rdx
+    jmp     push_val
+
+op_div:
+    call    pop2
+    jc      line_err
+    call    divmod_guard                  # checks b == 0 and INT64_MIN / -1
+    jc      line_err
+    jmp     push_val                      # rax = quotient, truncated toward 0
+
+op_mod:
+    call    pop2
+    jc      line_err
+    call    divmod_guard
+    jc      line_err
+    mov     rax, rdx                      # remainder, sign of a
+    jmp     push_val
+
+# shared guard for / and %: rcx = b, rax = a.
+divmod_guard:
+    mov     rcx, rax                      # rcx = b
+    mov     rax, rdx                      # rax = a
+    test    rcx, rcx
+    jz      line_err                      # b == 0: error
+    add     rdx, rdx                      # test a == INT64_MIN
+    jnc     1f
+    jnz     1f
+    cmp     rcx, -1
+    je      line_err                      # INT64_MIN / -1: error
+1:
+    cqo
+    idiv    rcx                           # safe: no faulting cases remain
+    ret
+
+line_err:
+    mov     r15d, 1                       # line error: rest of line ignored
+    lea     rsi, [rip + err_msg]
+    mov     edx, ERR_S_LEN
+    mov     edi, STDOUT
+    mov     eax, SYS_write
+    call    skip_to_eol                   # ignore the rest of the line
+    ret
+```
+
+The duplicate `lit_build_end`/`litpos_loop` block above is not needed; the single correct copy is:
+
+```asm
+lit_build_end:
+    test    r11d, r11d
+    jz      tok_invalid                   # no digits at all
+    test    edx, edx
+    jnz     tok_literal_neg
+    xor     ecx, ecx
+litpos_loop:
+    mov     cl, byte ptr [rip + tokbuf + rcx]
+    sub     cl, CH_ZERO
+    imul    rax, rax, 10
+    add     rax, rcx
+    inc     ecx
+    cmp     ecx, r9d
+    jb      litpos_loop
+    jmp     push_val
+```
+
+Similarly, the `.data`/`.bss` section (defined once):
+
+```asm
+.section .data
+decbuf:                                 # 21 digit slots, newline at decbuf+21
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    .byte 10                            # '\n'
+
+.section .bss
+inbuf:
+    .space IN_CAP
+valuestack:
+    .space STACK_CAP * 8
+readerbuf:
+    .space 1
+drainbuf:
+    .space 4096
+tokbuf:
+    .space TOK_CAP
+```

@@ -1,0 +1,855 @@
+testWe need to write complete AArch64 assembly program for base64 encoding. Let me carefully design it.
+
+Plan:
+- Read entire input into a buffer in .bss (up to 49152 bytes).
+- Encode into output buffer: each 3 bytes → 4 chars, with padding, then split into 76-char lines with '\n'.
+- Write output.
+
+Buffer sizes: input 49152 bytes. Output encoded length: ceil(49152/3)*4 = 65536 chars, plus newlines: 65536/76 = 862.3..., so 862 newlines within... wait, lines: 65536 = 76*862 + 24, so 863 lines, 863 newlines. Total output max 65536+863 = 66399 bytes. Buffer 66432 or so. Total bss ~ 49152 + 67000 ≈ 116KB, well under 1MiB.
+
+Alphabet table in .rodata: 64 bytes ASCII.
+
+Approach: 
+1. Read loop: read stdin into inbuf until 0. Keep total length in a register.
+2. Encode: process input in groups of 3. For the main loop, output buffer gets 4 chars per group.
+
+Line splitting: easier to encode into a contiguous buffer first (no newlines), then insert newlines every 76 chars in a second pass into a final output buffer (or write directly). Simpler: encode into encbuf, then second loop copies to outbuf adding newline after every 76 chars. Or write directly with write() per line? Many small writes are fine but instructions limit 50M — fine anyway. Simpler maybe: build one final buffer and do one write at end. Output max 66399 bytes — one write is fine.
+
+Actually simplest approach: single buffer `out`, and while encoding, track the column position. But padding interacts with length. Let's just do two passes:
+
+Pass 1: encode n bytes into encbuf. len_enc = ((n+2)/3)*4.
+Pass 2: for i in 0..len_enc: copy encbuf[i]→out; after every 76 chars, output '\n'. i.e., maintain count; when count==76, append '\n', reset count. At end, if count != 0, append '\n'. If len_enc==0, output nothing.
+
+Encoding loop details:
+- Full groups: while i+3 <= n: load 3 bytes: b0 = inbuf[i], b1 = inbuf[i+1], b2 = inbuf[i+2].
+  out4 = alphabet[b0>>2]; alphabet[((b0&3)<<4)|(b1>>4)]; alphabet[((b1&15)<<2)|(b2>>6)]; alphabet[b2&63].
+- Final: remaining r = n - i (r is 1 or 2).
+  If r==1: b0 → e0 = b0>>2; e1 = (b0&3)<<4; out: e0,e1,'=','='.
+  If r==2: e0 = b0>>2; e1 = ((b0&3)<<4)|(b1>>4); e2 = (b1&15)<<2; out: e0,e1,e2,'='.
+
+Registers: use x19-x28 as callee-saved... no need for callee-saved since no functions, but careful to not clobber things within loop. Use x19-x27 freely.
+
+Let me assign:
+- x19 = n (input length)
+- x20 = pointer into inbuf (current group start)
+- x21 = end pointer for full groups (inbuf + n - 3 + 1? or inbuf+n)
+- x22 = pointer into encbuf (write pointer)
+- x23 = alphabet base (adr of table)
+- x24 = scratch
+- x25, x26, x27 = b0,b1,b2 etc.
+
+Registers preserved across syscall: "Every other register is preserved" — fine, we do no syscalls in the encode loop anyway.
+
+Read loop: 
+- x0=0 (fd), x1 = inbuf + n, x2 = 49152 - n, x8=63, svc 0. Returns bytes read in x0. Add to n; loop while >0. Note: read could return error? Spec says only says available syscalls, result returns bytes read; assume no errors within valid usage. But to be safe, if x0 negative... spec says input at most 49152, so fine. Loop: read; if x0==0 end.
+
+Let me write the code.
+
+```
+// base64 encoder, AArch64 Linux, no libc
+    .text
+    .globl _start
+
+_start:
+    // x19 = n (total input length)
+    ldr x19, =0   -- no, literal pools not allowed. Use `mov x19, #0` — but movz immediate range 0-65535 with shifts; mov x19, #0 works (mov is alias for movz/movr). Actually `mov x19, #0` is fine.
+```
+
+Actually _start entry: x19 might be zero already per entry state ("Every other general-purpose register (x0-x30) is zero"), but don't rely — set it explicitly.
+
+Read loop:
+
+```
+read_loop:
+    adrp x1, inbuf
+    add x1, x1, :lo12:inbuf
+    add x1, x1, x19        // buf + n
+    ldr x2, =49152         -- not allowed. movz/movk: 49152 = 0xC000, fits in movz. `mov x2, #49152` fine.
+    mov x0, #0
+    mov x8, #63
+    svc #0
+    cbz x0, read_done
+    add x19, x19, x0
+    b read_loop
+read_done:
+```
+
+Wait — read with count 0 is a problem if n == 49152: count would be 0, read returns 0, we treat as EOF — fine, loop ends. Good.
+
+Encode:
+
+```
+    adrp x23, alphabet
+    add x23, x23, :lo12:alphabet
+    adrp x22, encbuf
+    add x22, x22, :lo12:encbuf
+    // x20 = inbuf ptr, x21 = inbuf + n - 3 (last possible full-group start)
+    adrp x20, inbuf
+    add x20, x20, :lo12:inbuf
+    add x21, x20, x19      // inbuf + n
+    sub x21, x21, #3       // last start of full group (inclusive) if start>=0
+```
+
+Careful: if n < 3, inbuf+n-3 < inbuf; loop must not run. Compare x20 <= x21? Use signed vs unsigned — addresses are unsigned; use unsigned comparisons (hs/hi). If n<3, x21 < inbuf, so loop condition x20 (as unsigned address, could it wrap? No, addresses are large positive). x21 = inbuf+n-3 as address computation — `sub x21, x20, x19... fine, addresses still positive since inbuf base is large. Comparing x20 <= x21 with unsigned: `cmp x20, x21; bls`. But wait: n - 3 when n=0: x21 = inbuf - 3, still a valid positive address (inbuf base is huge). Unsigned compare works.
+
+Full group loop:
+
+```
+full_loop:
+    cmp x20, x21
+    b.hi full_done          // if x20 > x21, no more full groups
+    ldrb w4, [x20]
+    ldrb w5, [x20, #1]
+    ldrb w6, [x20, #2]
+    add x20, x20, #3
+    // e0 = b0 >> 2
+    lsr w7, w4, #2
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    // e1 = ((b0&3)<<4) | (b1>>4)
+    lsl w7, w4, #4   -- careful: w7 = b0<<4, upper bits garbage? b0 is at most 0xFF (ldrb zero-extends), so b0<<4 up to 0xFF0, fine.
+    and w7, w7, #0x30   // (b0&3)<<4
+    ubfx w8, w5, #4, #4  // b1>>4
+    orr w7, w7, w8
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    // e2 = ((b1&15)<<2) | (b2>>6)
+    lsl w7, w5, #2
+    and w7, w7, #0x3c
+    ubfx w8, w6, #6, #2
+    orr w7, w7, w8
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    // e3 = b2 & 63
+    and w7, w6, #63
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    b full_loop
+full_done:
+```
+
+Hmm, note ldrb w7,[x23,x7] — shift amount optional; index register lsl #0 default. `ldrb w7, [x23, x7]` fine.
+
+Final group:
+
+```
+    // remaining r = (inbuf + n) - x20, in {0,1,2}
+    sub w24, w19, ... hmm: r = n mod 3. Compute: x24 = x20 - inbuf_base... easier: remaining = n - (x20 - inbuf). But simply: after full loop, x20 points at inbuf+n-2, inbuf+n-1, or inbuf+n. remaining = (inbuf + n) - x20.
+```
+
+Compute end pointer: x25 = inbuf + n; remaining in w24 = x25 - x20 (as unsigned, 0..2).
+
+```
+    adrp x26, inbuf
+    add x26, x26, :lo12:inbuf
+    add x26, x26, x19     // end
+    sub x24, x26, x20     // r
+    cbz x24, enc_done
+    cmp x24, #1
+    b.ne two_left
+// one byte left
+    ldrb w4, [x20]
+    lsr w7, w4, #2
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    lsl w7, w4, #4
+    and w7, w7, #0x30
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    mov w7, #61
+    strb w7, [x22], #1
+    strb w7, [x22], #1
+    b enc_done
+two_left:
+    ldrb w4, [x20]
+    ldrb w5, [x20, #1]
+    lsr w7, w4, #2
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    lsl w7, w4, #4
+    and w7, w7, #0x30
+    ubfx w8, w5, #4, #4
+    orr w7, w7, w8
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    lsl w7, w5, #2
+    and w7, w7, #0x3c
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    mov w7, #61
+    strb w7, [x22], #1
+enc_done:
+    // x22 = encbuf + len_enc, x27 = len_enc
+```
+
+Now line-splitting pass. Compute len_enc = x22 - encbuf_base. Store in x27 (or reuse x19? x19 = n no longer needed). Let's set:
+
+```
+    adrp x21, encbuf
+    add x21, x21, :lo12:encbuf
+    sub x27, x22, x21    // len_enc
+    // x20 = src ptr, x22 = dst ptr (outbuf)
+    mov x20, x21
+    adrp x22, outbuf
+    add x22, x22, :lo12:outbuf
+    // x28 = line counter
+    mov x28, #0
+line_loop:
+    cmp x20, x27  -- hmm, need remaining count. Use x24 = bytes remaining? Let's use: cmp x27, x20 b.eq line_end? Loop while x20 < x27 (x27 is end).
+```
+
+Rewrite: x24 = src pointer remaining count — let's restructure:
+
+```
+    // x27 = len_enc, x19 = src ptr (reuse), x22 = dst ptr, x28 = line count
+    mov x19, x21   // src = encbuf  -- but x21 was encbuf base? Actually above I set x22=encbuf during encoding. Let me recompute cleanly.
+```
+
+Let me reassign to reduce confusion. After encode phase:
+- x22 = encbuf + len_enc (write end pointer)
+- Compute: adrp x0 encbuf; add :lo12: → x0 = encbuf base.
+- x27 = len_enc = x22 - x0.
+
+Line loop:
+
+```
+    cbz x27, no_output      // if len_enc == 0, print nothing (empty input)
+    mov x28, #0             // chars on current line
+line_loop:
+    ldrb w7, [x0], #1
+    strb w7, [x22], #1
+    add x28, x28, #1
+    cmp x28, #76
+    b.ne no_nl
+    mov w7, #10
+    strb w7, [x22], #1
+    mov x28, #0
+no_nl:
+    subs x27, x27, #1
+    b.ne line_loop
+    // end of encoded text; if x28 != 0, add newline
+    cbz x28, no_output
+    mov w7, #10
+    strb w7, [x22], #1
+no_output:
+    // write outbuf[0 .. x22-outbuf)
+    mov x0, #1
+    adrp x1, outbuf
+    add x1, x1, :lo12:outbuf
+    sub x2, x22, x1
+    mov x8, #64
+    svc #0
+    // exit 0
+    mov x0, #0
+    mov x8, #93
+    svc #0
+```
+
+Note: `cmp x28, #76` — compare immediate works. `b.ne no_nl` fine.
+
+Edge: len_enc == 0 only when input empty. But what if nonempty input? len_enc ≥ 4, fine.
+
+Registers check in line_loop: x0 is src, clobbered by `mov x0, #1` later — after loop, fine.
+
+Wait — during line pass, x20 is used as marker? I set x0 = src. In encode phase I used x20 as src; in line phase use x0. Fine.
+
+Now check the `strb w7, [x22], #1` post-index — allowed.
+
+BSS sizes:
+- inbuf: .space 49152
+- encbuf: .space 65536 (since len_enc max = ((49152+2)/3)*4 = 49154/3=16384 max… (49152/3)*4 = 65536). 
+- outbuf: max = 65536 + 863 newlines = 66399. Give 66400 or 67000. Let's compute lines: ceil(65536/76) = 863 lines (862 full + 1 of 24). Newlines: within loop, a newline inserted after every 76th char (862 times), plus final newline since 24 != 0 → 863. Total 65536+863=66399. `.space 67000` safe. Actually let me compute generally: newline count = number of full 76-groups + (final partial?1:0) except when len_enc multiple of 76... spec: "if the encoded text length is a multiple of 76, the output ends right after that line's newline" — that's handled since x28==0 at end → no extra newline. Max newlines for len_enc=65536: 862 + 1. Buffer 66400 suffices; use 67000 for safety. Total bss = 49152+65536+67000 = 181688 bytes < 1MiB. Fine.
+
+Alphabet in .rodata: 64 bytes:
+
+```
+    .section .rodata
+    .balign 64  -- not necessary but fine
+alphabet:
+    .ascii "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    .balign 8
+```
+
+Actually the .ascii string is exactly 64 chars. Good.
+
+Now, potential issue: `ldrb w7, [x23, x7]` where x7 = index from w-register ops — index register x7: since we set w7, upper 32 bits of x7 zeroed (writing to W register zeroes upper half). Good. But careful: `lsl w7, w4, #4; and w7, w7, #0x30` — fine.
+
+Also in full_group loop, indices: e0 = w4>>2 in 0..63 fine; e3 = b2&63 fine.
+
+One subtlety: `mov w7, #0x30`... I used `and w7, w7, #0x30` — AND immediate 0x30 is encodable (bitmask immediates: 0x30 = 0b110000, that's a valid logical immediate? Logical immediates for 32-bit: pattern of ones rotated. 0x30 = 0x3 << 4 — ones pattern 0b11 repeated with zeros: 0x00000030: ones run of 2, needs to be expressible as (2^k-1) << n with rotation. 0x30 = 0b11 << 4 — yes, valid logical immediate (like #0xF0, etc. — AArch64 logical immediates allow repeating 2-bit patterns? For 32-bit immediates, a run of ones of length 1..31, rotated right by 0..31, with repetition across 32 bits. 0x30 = ones run of 2 at bits 4-5: yes: encoding N=0, immr, imms... 0x030 is "M O I"? The rule: imm16 = 0b0111 → no. Let me recheck: logical immediate encoding: simd imm = sequence社会各界... The AArch64 logical immediate: value = replication of (ones run) across 32/64 bits after ROR. For 32-bit: choose run length r (1-32), rotation amount, and repetition. 0x30 = 0b00000000000000000000000000110000: run of 2 ones (bits 4,5), the rest zero. Encoding: element size 32 (whole), run r=2 > size/2? The constraint: for size 32, r in 1..31 but also r must be such that 1 <= r <= size-1 after... Standard: N:0, imms: 011100? Let me just recall assembler: `and w0, w0, #0x30` — is this accepted by gas? Compute: immediates of form (2^r - 1) * 2^s ... The encoding is ROR of a bitmask of ones with length r within element of size (32 or 64) where r in 1..size-1? Actually the rule: imm is a 32-bit or 64-bit value where the binary representation consists of a run of 1s of length 1-31 (for 32-bit: r in 1..31, but if r==31, wraps) rotated by some amount, replicated. For 32-bit: element size 32, r in 1..31 with r=31 meaning wrap? Actually the constraint for size 32: imms encodes r-1 with leading zeros count; valid if 1 <= r <= 31? The known limitation: for 64-bit, r in 1..63; for 32-bit, r in 1..31. 0x30 has r=2, valid. Yes, `and w7, w7, #0x30` is valid. Similarly #0x3c (r=4): valid. #63 = 0x3f (r=6): valid. Good.
+
+Alternatively, avoid concern: use ubfx to extract. `ubfx w7, w4, #0, #2; lsl w7, w7, #4`. Either is fine; and with immediate is fine in gas.
+
+Also `mov w2, #49152`: 49152 = 0xC000, fits movz. Good.
+
+Also `mov x28, #0`, `mov w7, #10`, `mov w7, #61`, `mov w8, #63`, `mov w8, #64`, `mov w8, #93`, all small immediates fine.
+
+Also `cmp x20, x21; b.hi` — unsigned compare. inbuf-xsnc base: address of inbuf (bss symbol) — `adrp` gives page; addresses are large positive. Good.
+
+Hmm, one issue: `sub x21, x21, #3` when n=0: x21 = inbuf-3. inbuf address maybe small if bss placed at low address? bss in a static executable linked at some base; with no linker script... The program is presumably assembled and statically linked. Address of inbuf unknown but nonzero presumably. If inbuf were at address 0-3... extremely unlikely; but to be safe, I could add a large base offset? Alternative approach that avoids the underflow: instead of end pointer inbuf+n-3, compute remaining = n mod 3 in a register first, and loop full groups while remaining_groups = n/3 > 0? Use division? No division needed: use pointer with adjustment differently:
+
+Approach: x21 = inbuf + n. Full groups: while (x21 - x20) >= 3: i.e., loop:
+
+```
+full_loop:
+    sub w7, w21, x20   -- hmm, w vs x; use x7: sub x7, x21, x20
+    cmp x7, #3  -- or subs x7, x21, x20; cmp... 
+    b.lt full_done   -- signed since difference small positive
+```
+
+Better: `sub x24, x21, x20; subs x24, x24, #3; b.mi full_done` — hmm, simpler: 
+
+```
+full_loop:
+    sub x7, x21, x20      // remaining
+    subs x7, x7, #3
+    b.mi full_done        // remaining < 3
+```
+
+subs sets N flag when result bit 63 set; result ≥ 0 or small negative → N = sign. remaining - 3 negative → less than 3. Fine. Or use `cmp x7, #3; b.lt`. Signed compare fine since remaining in [0,49152].
+
+That avoids the underflow pointer issue. Let me restructure:
+
+```
+    adrp x20, inbuf
+    add x20, x20, :lo12:inbuf      // src
+    adrp x26, inbuf
+    add x26, x26, :lo12:inbuf
+    add x26, x26, x19              // end
+full_loop:
+    sub x7, x26, x20
+    cmp x7, #3
+    b.lt final_group
+    ... process 3 bytes
+    b full_loop
+final_group:
+    // x24 = remaining = x26 - x20 (0..2)
+    sub x24, x26, x20
+    cbz x24, enc_done
+    cmp x24, #1
+    b.ne two_left
+```
+
+Clean. After full loop, x7 clobbered by processing anyway — recompute x24.
+
+Also note x26 used later? In line pass I use x0,x19? Let me re-check register usage across phases:
+
+Phase 1 (read): x19 = n. Used x1, x2, x0, x8.
+
+Phase 2 (encode): x23 = alphabet, x20 = src, x26 = end, x22 = enc write ptr. After: x22 = encbuf+len_enc.
+
+Phase 3 (lines): 
+- x27 = len_enc: need encbuf base: adrp x0? But x0 used as src in loop... Let me use: adrp x19, encbuf; add x19, x19, :lo12:encbuf → x19 = encbuf base (n no longer needed). Then x27 = x22 - x19? Then src = x19 (post-increment), dst = x22, but writing to x22 while it's also dst — fine. remaining counter x27.
+
+```
+line_pass:
+    // x19 = encbuf base, x22 = enc end
+    sub x27, x22, x19     // len_enc
+    cbz x27, output_all    // empty input: nothing to print (x28 used as counter; skip)
+    // dst = outbuf
+    adrp x22, outbuf
+    add x22, x22, :lo12:outbuf
+    mov x28, #0
+line_loop:
+    ldrb w7, [x19], #1
+    strb w7, [x22], #1
+    add x28, x28, #1
+    cmp x28, #76
+    b.ne line_check
+    mov w7, #10
+    strb w7, [x22], #1
+    mov x28, #0
+line_check:
+    subs x27, x27, #1
+    b.ne line_loop
+    cbz x28, output_all
+    mov w7, #10
+    strb w7, [x22], #1
+output_all:
+    mov x0, #1
+    adrp x1, outbuf
+    add x1, x1, :lo12:outbuf
+    sub x2, x22, x1
+    mov x8, #64
+    svc #0
+    mov x0, #0
+    mov x8, #93
+    svc #0
+```
+
+Check: when len_enc multiple of 76: last iteration writes 76th char, appends newline, x28=0, remaining 0 → loop exits, x28==0 → no extra newline. Output ends with newline. ✓. When partial line: final newline appended. ✓. Empty input: output nothing. ✓.
+
+Now the encode phase with x22 as enc write ptr, then line pass overwrites x22 — fine since after computing len_enc.
+
+But wait: in line pass, x19 = encbuf base via adrp; I need encend before overwriting x22. Order: compute len_enc using x22 (enc end) and x19 (encbuf base) — but need x19 loaded first. Sequence:
+
+```
+    adrp x19, encbuf
+    add x19, x19, :lo12:encbuf   // encbuf base
+    sub x27, x22, x19            // len_enc
+    cbz x27, out_zero
+    adrp x22, outbuf
+    add x22, x22, :lo12:outbuf
+    mov x28, #0
+    ...
+out_zero:
+    // nothing to write; exit 0
+    mov x0, #0
+    mov x8, #93
+    svc #0
+```
+
+Hmm, but empty input case: len_enc = 0, jump to out_zero which exits 0 without writing. Good — that duplicates exit code; fine, or structure so cbz branches to a check that skips the newline appending... Actually simpler: if len_enc==0, just skip everything and go to output with count 0? Writing 0 bytes: write(1, buf, 0) returns 0 — allowed (fd 1, valid buffer). Then exit. That's simpler: fall through with x22 = outbuf, x2 = 0. write with count 0 — spec says write(fd, buf, count) returns count; count=0 valid? Probably fine, but output must contain only described bytes — zero bytes written is fine. But to be extra safe, could skip write when count==0. cbz x27 → skip both loops, then output_all writes 0 bytes. Should be fine. Actually "Any other system call number or file descriptor stops the program... " count 0 with valid fd and valid buffer should be fine. But let me avoid risk: make out_zero path just exit without write:
+
+```
+    cbz x27, exit_zero
+```
+
+and define exit_zero: exit(0). Then the main path falls to output_all which writes then exits. Fine, duplicate exit instructions acceptable.
+
+Alternatively branch into loop logic — simpler with two exits.
+
+Double check encode phase register loads: `adrp x23, alphabet; add x23, x23, :lo12:alphabet`. Alphabet in .rodata — adrp works for rodata. ✓.
+
+Check: reading phase order relative to bss sizes — inbuf 49152, exact match on writes: in read loop, x2 = 49152 - x19 where x19 is stored in a register; I use `sub x2, x2, x19`? Let me write:
+
+```
+read_loop:
+    adrp x1, inbuf
+    add x1, x1, :lo12:inbuf
+    add x1, x1, x19
+    mov x2, #49152
+    sub x2, x2, x19
+    mov x0, #0
+    mov x8, #63
+    svc #0
+    cbz x0, read_done
+    add x19, x19, x0
+    b read_loop
+```
+
+x19 initial: `mov x19, #0` at start. But wait — entry state says x19 is 0, but set explicitly. `mov x19, #0`? `mov x19, xzr` — both fine; use `mov x19, #0`.
+
+One more check: adrp+add must be recomputed each iteration; fine.
+
+Now also, entry `_start` must be global.
+
+Now consider encbuf writes: strb post-index — fine.
+
+Check ubfx: `ubfx w8, w5, #4, #4` — valid syntax. ✓. `ubfx w8, w6, #6, #2` ✓.
+
+Alternatively replace and/ubfx combos:
+
+e1: (b0 & 3) << 4 | b1 >> 4:
+```
+    and w7, w4, #3
+    lsl w7, w7, #4
+    ubfx w8, w5, #4, #4
+    orr w7, w7, w8
+```
+e2: (b1 & 15) << 2 | b2 >> 6:
+```
+    and w7, w5, #15
+    lsl w7, w7, #2
+    ubfx w8, w6, #6, #2
+    orr w7, w7, w8
+```
+Cleaner. 
+
+Now write the full file.
+
+Also alphabet: `.ascii "ABC..."` — 64 chars exactly: 26+26+10+2 = 64 ✓.
+
+Instruction count: for max input, encode loop: 49152/3 = 16384 iterations × ~20 instr = ~330k. Line loop: 65536 × ~8 = 500k. Fine, way under 50M.
+
+Check line loop instruction `cmp x28, #76` — 76 encodable as arithmetic immediate? cmp = subs, immediate 76 = 0b1001100, encodable (any 12-bit imm). ✓. `mov w7, #10` ✓.
+
+One more consideration: `b.ne` alias fine in gas.
+
+Also: post-index `strb w7, [x22], #1` ✓ syntax.
+
+Full assembly:
+
+```asm
+// base64: encode stdin to stdout (RFC 4648), lines of 76 chars.
+// AArch64, no libc.
+
+    .text
+    .globl _start
+
+_start:
+    // ---- phase 1: read all of stdin into inbuf; x19 = total bytes n
+    mov x19, #0
+read_loop:
+    adrp x1, inbuf
+    add x1, x1, :lo12:inbuf
+    add x1, x1, x19            // inbuf + n
+    mov x2, #49152
+    sub x2, x2, x19            // 49152 - n
+    mov x0, #0                 // fd 0
+    mov x8, #63                // read
+    svc #0
+    cbz x0, read_done
+    add x19, x19, x0
+    b read_loop
+read_done:
+    // x19 = n
+
+    // ---- phase 2: encode into encbuf
+    adrp x23, alphabet
+    add x23, x23, :lo12:alphabet
+    adrp x22, encbuf
+    add x22, x22, :lo12:encbuf   // enc write pointer
+    adrp x20, inbuf
+    add x20, x20, :lo12:inbuf    // src pointer
+    adrp x26, inbuf
+    add x26, x26, :lo12:inbuf
+    add x26, x26, x19            // src end = inbuf + n
+
+full_loop:
+    sub x7, x26, x20             // remaining
+    cmp x7, #3
+    b.lt final_group
+    ldrb w4, [x20], #1
+    ldrb w5, [x20], #1
+    ldrb w6, [x20], #1
+    // e0 = alphabet[b0 >> 2]
+    lsr w7, w4, #2
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    // e1 = alphabet[((b0 & 3) << 4) | (b1 >> 4)]
+    and w7, w4, #3
+    lsl w7, w7, #4
+    ubfx w8, w5, #4, #4
+    orr w7, w7, w8
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    // e2 = alphabet[((b1 & 15) << 2) | (b2 >> 6)]
+    and w7, w5, #15
+    lsl w7, w7, #2
+    ubfx w8, w6, #6, #2
+    orr w7, w7, w8
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    // e3 = alphabet[b2 & 63]
+    and w7, w6, #63
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    b full_loop
+
+final_group:
+    sub x24, x26, x20            // 0, 1 or 2 bytes left
+    cbz x24, enc_done
+    cmp x24, #1
+    b.ne two_left
+    // one byte left: c0 c1 = =
+    ldrb w4, [x20]
+    lsr w7, w4, #2
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    and w7, w4, #3
+    lsl w7, w7, #4
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    mov w7, #61                  // '='
+    strb w7, [x22], #1
+    strb w7, [x22], #1
+    b enc_done
+two_left:
+    // two bytes left: c0 c1 c2 =
+    ldrb w4, [x20], #1
+    ldrb w5, [x20], #1
+    lsr w7, w4, #2
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    and w7, w4, #3
+    lsl w7, w7, #4
+    ubfx w8, w5, #4, #4
+    orr w7, w7, w8
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    and w7, w5, #15
+    lsl w7, w7, #2
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    mov w7, #61                  // '='
+    strb w7, [x22], #1
+
+enc_done:
+    // ---- phase 3: split into 76-char lines into outbuf
+    adrp x19, encbuf
+    add x19, x19, :lo12:encbuf   // enc read pointer
+    sub x27, x22, x19            // encoded length
+    cbz x27, exit_zero           // empty input: print nothing
+    adrp x22, outbuf
+    add x22, x22, :lo12:outbuf   // out write pointer
+    mov x28, #0                  // chars on current line
+line_loop:
+    ldrb w7, [x19], #1
+    strb w7, [x22], #1
+    add x28, x28, #1
+    cmp x28, #76
+    b.ne line_more
+    mov w7, #10
+    strb w7, [x22], #1
+    mov x28, #0
+line_more:
+    subs x27, x27, #1
+    b.ne line_loop
+    cbz x28, write_all           // length was a multiple of 76
+    mov w7, #10
+    strb w7, [x22], #1
+
+write_all:
+    mov x0, #1
+    adrp x1, outbuf
+    add x1, x1, :lo12:outbuf
+    sub x2, x22, x1
+    mov x8, #64                  // write
+    svc #0
+    mov x0, #0
+    mov x8, #93                  // exit
+    svc #0
+    // must never fall through
+    b .
+
+exit_zero:
+    mov x0, #0
+    mov x8, #93
+    svc #0
+    b .
+```
+
+Hmm, `b .` — branch to self, infinite loop. That's after svc exit, never executed. `b .` assembler: `b .` might be accepted? GNU as: `b .` — yes, `.` is current address, accepted. But maybe safer: after exit svc, use another exit... Actually to avoid any fall-through risk: just `b .` is fine, or repeat exit. Let me just repeat the exit svc sequence instead of `b .` — but infinite loop if exit fails... exit doesn't fail. Keep `b .`? Hmm, `.` label usage with b: `b .` assembles fine. But to be extra compliant, I'll do:
+
+```
+    mov x0, #0
+    mov x8, #93
+    svc #0
+```
+
+twice? Simpler: fallthrough can't happen because svc exit ends the program by spec. I'll just not add anything after — no, "must not run off the end of its code". Add `b .` — acceptable in gas? I believe `b .` assembles. Alternatively define `hangpu:` label and branch to it. Let me do:
+
+```
+1:
+    b 1b
+```
+
+That's a clean GNU local label self-loop. Use `1: b 1b`.
+
+Wait — one issue in exit_zero path: reached when enc_done with x27==0, i.e., empty input. Exit 0, no write. ✓.
+
+Check `cmp x7, #3; b.lt` — signed less than; x7 = remaining in [0,49150], non-negative, fine (sub on 64-bit values with addresses: x26-x20 could be huge when x20 > x26? x20 never exceeds x26 in encode since we only add within loop. Initially x20=x26 when n=0 → 0 <3 → final. ✓).
+
+Check `sub x24, x26, x20` — x24 remaining 0..2. ✓.
+
+Double-check adrp/relocation: adrp to labels in .bss/.rodata fine.
+
+.bss section:
+
+```
+    .bss
+    .balign 8
+inbuf:
+    .space 49152
+encbuf:
+    .space 65536
+outbuf:
+    .space 67000
+```
+
+`.bss` as directive: `.section .bss` or `.bss` — allowed ("`.bss` (zero-initialised space: only `.zero`/`.space` and alignment)"). Use `.section .bss` maybe safer; `.bss` directive standard in gas. Use `.bss`.
+
+.rodata:
+
+```
+    .section .rodata
+alphabet:
+    .ascii "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+```
+
+Count: 26+26+10+1+1 = 64 ✓.
+
+Check the line-pass src pointer: x19 set to encbuf base via adrp — x19 held n before, no longer needed. ✓.
+
+Also check: in line_loop, x27 count and x28 counter; when len_enc = 76 exactly: writes 76 chars, appends newline after 76th, x28=0, x27=0 → exits loop, cbz x28 → write_all. One line + newline ✓.
+
+Check mov w7, #61: '=' is 0x3D = 61 ✓.
+
+Check read: `mov x2, #49152` — 49152 = 0xC000 fits. ✓.
+
+One subtlety: `ldrb w7, [x23, x7]` — register offset, default lsl #0. ✓.
+
+Everything looks good. Also ensure `.globl _start` present. Entry uses x19 etc.: fine.
+
+One more: the problem statement says sp is 16-aligned, points at argc — we don't touch it. We never return. ✓.
+
+Also potential issue: does gas accept `b.lt`? Yes, aliases b.lo for unsigned; b.lt signed — fine.
+
+Write final answer only assembly. Also double-check `strb w7, [x22], #1` after `mov w7, #61` twice — post-index, fine.
+
+Also, `and w7, w4, #3` — immediate 3 valid (movn? and imm): 3 = run of 2 ones ✓.
+
+`and w7, w5, #15` ✓, `and w7, w6, #63` ✓.
+
+Final answer.// base64: Base64-encode stdin (RFC 4648) to stdout, lines of 76 chars.
+// AArch64 (ARMv8-A), Linux, no libc, no helpers.
+
+    .text
+    .globl _start
+
+_start:
+    // Phase 1: read all of stdin into inbuf. x19 = total bytes n.
+    mov x19, #0
+read_loop:
+    adrp x1, inbuf
+    add x1, x1, :lo12:inbuf
+    add x1, x1, x19            // inbuf + n
+    mov x2, #49152
+    sub x2, x2, x19            // 49152 - n
+    mov x0, #0                 // fd 0
+    mov x8, #63                // read
+    svc #0
+    cbz x0, read_done
+    add x19, x19, x0
+    b read_loop
+read_done:
+    // x19 = n (input length)
+
+    // Phase 2: encode n bytes into encbuf (no newlines).
+    adrp x23, alphabet
+    add x23, x23, :lo12:alphabet
+    adrp x22, encbuf
+    add x22, x22, :lo12:encbuf // encbuf write pointer
+    adrp x20, inbuf
+    add x20, x20, :lo12:inbuf  // source pointer
+    adrp x26, inbuf
+    add x26, x26, :lo12:inbuf
+    add x26, x26, x19          // source end = inbuf + n
+
+full_loop:
+    sub x7, x26, x20           // bytes remaining
+    cmp x7, #3
+    b.lt final_group
+    ldrb w4, [x20], #1
+    ldrb w5, [x20], #1
+    ldrb w6, [x20], #1
+    // c0 = alphabet[b0 >> 2]
+    lsr w7, w4, #2
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    // c1 = alphabet[((b0 & 3) << 4) | (b1 >> 4)]
+    and w7, w4, #3
+    lsl w7, w7, #4
+    ubfx w8, w5, #4, #4
+    orr w7, w7, w8
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    // c2 = alphabet[((b1 & 15) << 2) | (b2 >> 6)]
+    and w7, w5, #15
+    lsl w7, w7, #2
+    ubfx w8, w6, #6, #2
+    orr w7, w7, w8
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    // c3 = alphabet[b2 & 63]
+    and w7, w6, #63
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    b full_loop
+
+final_group:
+    sub x24, x26, x20           // 0, 1 or 2 bytes left
+    cbz x24, enc_done
+    cmp x24, #1
+    b.ne two_left
+    // one byte left: c0 c1 '=' '='
+    ldrb w4, [x20]
+    lsr w7, w4, #2
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    and w7, w4, #3
+    lsl w7, w7, #4
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    mov w7, #61                 // '='
+    strb w7, [x22], #1
+    strb w7, [x22], #1
+    b enc_done
+two_left:
+    // two bytes left: c0 c1 c2 '='
+    ldrb w4, [x20], #1
+    ldrb w5, [x20], #1
+    lsr w7, w4, #2
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    and w7, w4, #3
+    lsl w7, w7, #4
+    ubfx w8, w5, #4, #4
+    orr w7, w7, w8
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    and w7, w5, #15
+    lsl w7, w7, #2
+    ldrb w7, [x23, x7]
+    strb w7, [x22], #1
+    mov w7, #61                 // '='
+    strb w7, [x22], #1
+
+enc_done:
+    // Phase 3: insert a newline after every 76 encoded chars into outbuf.
+    adrp x19, encbuf
+    add x19, x19, :lo12:encbuf  // encbuf read pointer
+    sub x27, x22, x19           // encoded length
+    cbz x27, exit_zero          // empty input: print nothing
+    adrp x22, outbuf
+    add x22, x22, :lo12:outbuf  // outbuf write pointer
+    mov x28, #0                 // chars on current line
+line_loop:
+    ldrb w7, [x19], #1
+    strb w7, [x22], #1
+    add x28, x28, #1
+    cmp x28, #76
+    b.ne line_more
+    mov w7, #10                 // '\n'
+    strb w7, [x22], #1
+    mov x28, #0
+line_more:
+    subs x27, x27, #1
+    b.ne line_loop
+    cbz x28, write_all          // encoded length was a multiple of 76
+    mov w7, #10                 // final newline
+    strb w7, [x22], #1
+
+write_all:
+    mov x0, #1                  // fd 1
+    adrp x1, outbuf
+    add x1, x1, :lo12:outbuf
+    sub x2, x22, x1             // output length
+    mov x8, #64                 // write
+    svc #0
+    mov x0, #0
+    mov x8, #93                 // exit
+    svc #0
+1:
+    b 1b
+
+exit_zero:
+    mov x0, #0
+    mov x8, #93                 // exit
+    svc #0
+1:
+    b 1b
+
+    .section .rodata
+alphabet:
+    .ascii "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+    .bss
+    .balign 8
+inbuf:
+    .space 49152
+encbuf:
+    .space 65536
+outbuf:
+    .space 67000

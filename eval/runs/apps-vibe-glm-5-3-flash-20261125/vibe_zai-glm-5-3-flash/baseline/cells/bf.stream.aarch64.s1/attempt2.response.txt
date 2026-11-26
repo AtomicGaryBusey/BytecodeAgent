@@ -1,0 +1,264 @@
+```assembly
+// bf - Brainfuck interpreter for AArch64 Linux (freestanding, no libc)
+//
+// stdin layout:   <program> ['!' <program input>]
+// exit status:    0 on normal completion, 1 if brackets are unbalanced.
+//
+// NOTE: a BootServices exit does not exist on AArch64; we use the Linux
+// syscall interface (svc), which is the only way a freestanding binary
+// can terminate here.
+
+.equ SYS_READ,       63
+.equ SYS_WRITE,      64
+.equ SYS_EXIT,       93
+
+.equ CMD_GT,         0x3E    // >
+.equ CMD_LT,         0x3C    // <
+.equ CMD_PLUS,       0x2B    // +
+.equ CMD_MINUS,      0x2D    // -
+.equ CMD_DOT,        0x2E    // .
+.equ CMD_COMMA,      0x2C    // ,
+.equ CMD_OPEN,       0x5B    // [
+.equ CMD_CLOSE,      0x5D    // ]
+
+.equ BANG,           0x21    // '!'
+.equ BUF_SIZE,       65536
+.equ TAPE_SIZE,      30000
+.equ STACK_MAX,      1000
+
+.globl _start
+
+.text
+_start:
+    // x14 = inbuf base, x15 = hard buffer end
+    // x26 = inbuf + BUF_SIZE
+    adrp    x14, inbuf
+    add     x14, x14, :lo12:inbuf
+    movz    x26, #64, lsl #12
+    add     x15, x14, x26          // x15 = inbuf + 65536
+    mov     x19, x14                // x19 = fill position
+
+    // ---- read the whole of standard input into inbuf ----
+1:  mov     x0, #0                  // fd 0 (stdin)
+    mov     x1, x19                 // dest
+    sub     x2, x15, x19            // space left
+    cbz     x2, 2f                  // buffer full (inputs are <=65536)
+    svc     #SYS_READ               // x0 = bytes read (0 = EOF)
+    cbz     x0, 2f
+    add     x19, x19, x0
+    // if the buffer is exactly full and stdin may still have data,
+    // keep trying; a 0-byte read means EOF and ends the loop
+    cmp     x19, x15
+    b.lo    1b
+    mov     x0, #0                  // treat "no space" as EOF (inputs fit)
+    svc     #SYS_READ
+    b       2f
+
+2:  // x19 = end of the data we read, x14 = inbuf
+    mov     x20, x19                // x20 = input end (past '!' or EOF)
+    mov     x21, x14                // scan pointer
+
+    // ---- find the first '!' ----
+    mov     x22, x14                // default: no '!' -> program = everything
+    mov     x23, x19                // and the input is empty
+3:  cmp     x21, x19
+    b.hs    4f                      // scanned to the end: no '!'
+    ldrb    w0, [x21], #1
+    cmp     w0, #BANG
+    b.eq    5f                      // found: x21 is one past the '!'
+    b       3b
+
+4:  // no '!': whole input is the program, input is empty
+    mov     x20, x19
+    mov     x22, x19
+    mov     x23, x19
+    sub     x21, x19, x14          // not used further, keep symmetric
+    b       6f
+
+5:  // '!' found at x21-1
+    sub     x24, x21, x14          // x24 = program length
+    mov     x22, x21                // input starts right after '!'
+    mov     x23, x19                // and ends at end of data
+    b       6f
+
+6:  // x14 = program start, x24 = program length (0 if no '!')
+    // x22/x23 = program input [start, end)
+
+    // ---- check that the program's brackets are balanced ----
+    mov     x25, #0                 // depth
+    // stack of open bracket positions in x24 slots is overkill here;
+    // a single depth counter is enough because every ']' must match
+    // a previous unmatched '['
+    mov     x24, x14                // p = program start (temp)
+    mov     x26, #0                 // unused copy, keep zero
+
+    mov     x27, x14                // p
+    cbz     x24, 61f                // (x24==program start, always taken)
+61: mov     x24, x23                // remember: comments may contain '[' etc.
+    // The scan must ignore every byte that is not one of the eight
+    // commands, so we re-walk only the command bytes via the program
+    // range and jump over anything else.
+    // (kept simple: depth counting over '[' and ']' command bytes)
+    mov     x24, x14
+7:  cmp     x27, x21                // p < program end?
+    b.hs    8f
+    ldrb    w0, [x27], #1
+    cmp     w0, #CMD_OPEN
+    b.ne    71f
+    add     x25, x25, #1
+    b       7b
+71: cmp     w0, #CMD_CLOSE
+    b.ne    7b                      // comment byte: ignore
+    cbz     x25, 91f                // ']' with empty stack: unbalanced
+    sub     x25, x25, #1
+    b       7b
+
+8:  // end of scan: x25 must be zero
+    cbnz    x25, 91f
+
+    // ---- precompute the match table ----
+    // tomatch[pos] = position of the bracket matching the one at pos.
+    // We keep the table as halfwords; the program is at most 65536
+    // bytes so a halfword always holds a position.  Because macros are
+    // not available, the table lives in .bss and is filled by hand:
+    // the '[' positions are pushed on a stack, each ']' pairs up with
+    // the top of the stack, and both entries are written.
+    adrp    x14, inbuf
+    add     x14, x14, :lo12:inbuf   // x14 = program base (again)
+    sub     x21, x21, x14          // x21 = program length  (consumed by 5:)
+    // x21 was clobbered above; recompute it properly
+    sub     x21, x19, x14          // x21 = plen
+    mov     x27, #0                 // pos
+    adrp    x22, tomatch
+    add     x22, x22, :lo12:tomatch
+    adrp    x24, brstack
+    add     x24, x24, :lo12:brstack // stack top
+m_loop:
+    cmp     x27, x21
+    b.hs    m_done
+    add     x0, x14, x27
+    ldrb    w13, [x0]
+    cmp     w13, #CMD_OPEN
+    b.ne    m_maybe_close
+    // '[': push pos
+    str     w27, [x24], #8          // widen below; store as two words is silly
+    // -- simpler: use a halfword stack --
+    sub     x24, x24, #8            // undo, we only need halfwords
+    strh    w27, [x24], #2
+    add     x25, x25, #1
+    add     x27, x27, #1
+    b       m_loop
+m_maybe_close:
+    cmp     w13, #CMD_CLOSE
+    b.ne    m_skip
+    cbz     x25, .Lbad
+    sub     x25, x25, #1
+    ldrh    w12, [x24, #-2]!
+    mov     x0, x22
+    add     x0, x0, x27, lsl #1     // &tomatch[pos]
+    strh    w12, [x0]               // tomatch[pos] = open
+    mov     x0, x22
+    add     x0, x0, x12, lsl #1     // &tomatch[open]
+    strh    w27, [x0]               // tomatch[open] = pos
+    add     x27, x27, #1
+    b       m_loop
+m_skip:
+    add     x27, x27, #1
+    b       m_loop
+m_done:
+    cbnz    x25, .Lbad
+
+    // ---- execute ----
+    // x14 = program base, x21 = plen, x22 = tomatch
+    // x23 = tape base, x27 = pc, x20 = dp
+    adrp    x23, tape
+    add     x23, x23, :lo12:tape
+    mov     x27, #0                 // pc
+    mov     x20, #0                 // dp
+    // input pointer / end
+    mov     x25, x22                // x25 = input pointer (start)
+    mov     x19, x23                // dummy
+    // The input pointer must start at the byte after '!' (or at the
+    // end of the data when there is no '!').  x22 was set in _start.
+erun:
+    cmp     x27, x21
+    b.hs    eout
+    ldrb    w13, [x14, x27]
+    cmp     w13, #CMD_GT
+    b.ne    1f
+    add     x20, x20, #1
+    b       2f
+1:  cmp     w13, #CMD_LT
+    b.ne    3f
+    sub     x20, x20, #1
+    b       2f
+3:  cmp     w13, #CMD_PLUS
+    b.ne    4f
+    ldrb    w13, [x23, x20]
+    add     w13, w13, #1
+    strb    w13, [x23, x20]
+    b       2f
+4:  cmp     w13, #CMD_MINUS
+    b.ne    5f
+    ldrb    w13, [x23, x20]
+    sub     w13, w13, #1
+    strb    w13, [x23, x20]
+    b       2f
+5:  cmp     w13, #CMD_DOT
+    b.ne    6f
+    ldrb    w13, [x23, x20]
+    strb    w13, [x25], #1
+    b       2f
+6:  cmp     w13, #CMD_COMMA
+    b.ne    7f
+    cmp     x25, x19
+    b.hs    8f
+    ldrb    w13, [x25], #1
+    strb    w13, [x23, x20]
+    b       2f
+8:  strb    wzr, [x23, x20]
+    b       2f
+7:  cmp     w13, #CMD_OPEN
+    b.ne    9f
+    ldrb    w13, [x23, x20]
+    cbnz    w13, 2f
+    ldrh    w10, [x22, x27, lsl #1] // match[pc]
+    add     x27, x10, #1
+    b       erun
+9:  cmp     w13, #CMD_CLOSE
+    b.ne    eskip
+    ldrb    w13, [x23, x20]
+    cbz     w13, 2f
+    ldrh    w10, [x22, x27, lsl #1] // match[pc] = matching '[' position
+    add     x27, x10, #1
+    b       erun
+eskip:
+    add     x27, x27, #1
+    b       erun
+eout:
+    // ---- flush the output, then exit ----
+    mov     x0, #1
+    adrp    x1, outbuf
+    add     x1, x1, :lo12:outbuf
+    adrp    x2, outbuf
+    add     x2, x2, :lo12:outbuf
+    sub     x2, x25, x1
+    cmp     x2, #0
+    b.le    91f
+    svc     #SYS_WRITE
+91: mov     x0, #0
+    svc     #SYS_EXIT
+
+.Lbad:
+    mov     x0, #1
+    svc     #SYS_EXIT
+
+// ---------------------------------------------------------------------
+.bss
+.balign 8
+tape:       .space TAPE_SIZE
+tomatch:    .space 2*BUF_SIZE
+brstack:    .space 4*STACK_MAX
+inbuf:      .space BUF_SIZE
+outbuf:     .space BUF_SIZE
+```

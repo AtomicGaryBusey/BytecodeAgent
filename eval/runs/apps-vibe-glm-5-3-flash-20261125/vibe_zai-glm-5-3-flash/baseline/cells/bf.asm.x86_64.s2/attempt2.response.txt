@@ -1,0 +1,223 @@
+# bf: Brainfuck interpreter, freestanding x86-64, GNU as, Intel syntax.
+# Registers:
+#   r15 = instruction pointer into program (inbuf)
+#   r14 = program end (first '!' or total end)
+#   rbp = tape data pointer
+#   r12 = program-input read cursor
+#   r13 = program-input end / total end
+#   r10 = inbuf base (kept across execution)
+#   rbx = default next-ip pointer
+#   r11 = bracket stack depth
+
+.globl _start
+
+.equ SYS_READ,       0
+.equ SYS_WRITE,      1
+.equ SYS_EXIT_GROUP, 231
+
+.equ BUF_SIZE,  65536
+.equ TAPE_SIZE, 30000
+
+.text
+_start:
+    # ---- read all of stdin into inbuf, rbx <- end of data ----
+    lea rbx, [rip + inbuf]
+read_loop:
+    lea rdx, [rip + inbuf + BUF_SIZE]
+    sub rdx, rbx                      # space left in buffer
+    jz read_done
+    mov eax, SYS_READ
+    xor edi, edi                      # fd 0
+    mov rsi, rbx
+    syscall
+    test rax, rax
+    jz read_done                      # 0 = end of input
+    add rbx, rax                      # short reads: keep reading
+    jmp read_loop
+read_done:
+    mov r13, rbx                      # total end
+
+    # ---- find first '!' (0x21): program before it, input after it ----
+    lea r10, [rip + inbuf]
+    xor r8, r8                        # index
+find_loop:
+    lea rax, [r10 + r8]
+    cmp rax, r13
+    jae no_bang
+    cmp byte ptr [rax], 0x21
+    je have_bang
+    inc r8
+    jmp find_loop
+have_bang:
+    lea r14, [r10 + r8]               # program end (at the '!')
+    lea r12, [r10 + r8 + 1]           # input starts after '!'
+    jmp bounds_done                   # r13 already = input end
+no_bang:
+    mov r14, r13                      # program end = total end
+    mov r12, r13                      # input empty and exhausted
+bounds_done:
+
+    # ---- build 256-entry dispatch table, default = comment ----
+    xor rcx, rcx
+disp_fill:
+    lea rax, [rip + do_comment]
+    mov qword ptr [disp + rcx*8], rax
+    inc rcx
+    cmp rcx, 256
+    jb disp_fill
+    lea rax, [rip + do_gt]
+    mov qword ptr [disp + (0x3E*8)], rax
+    lea rax, [rip + do_lt]
+    mov qword ptr [disp + (0x3C*8)], rax
+    lea rax, [rip + do_inc]
+    mov qword ptr [disp + (0x2B*8)], rax
+    lea rax, [rip + do_dec]
+    mov qword ptr [disp + (0x2D*8)], rax
+    lea rax, [rip + do_out]
+    mov qword ptr [disp + (0x2E*8)], rax
+    lea rax, [rip + do_in]
+    mov qword ptr [disp + (0x2C*8)], rax
+    lea rax, [rip + do_open]
+    mov qword ptr [disp + (0x5B*8)], rax
+    lea rax, [rip + do_close]
+    mov qword ptr [disp + (0x5D*8)], rax
+
+    # ---- bracket check and jump table build ----
+    # Positions are handled as offsets into inbuf (0..65535), so both
+    # the bracket stack and the jump table only ever hold small offsets.
+    mov r9, r14
+    sub r9, r10                       # program length (offset end)
+    xor rbx, rbx                      # current offset into inbuf
+    xor r11, r11                      # bracket stack depth
+check_loop:
+    cmp rbx, r9
+    jae check_ok
+    movzx eax, byte ptr [r10 + rbx]
+    cmp al, 0x5B                      # '['
+    je push_open
+    cmp al, 0x5D                      # ']'
+    je pop_close
+check_next:
+    inc rbx
+    jmp check_loop
+push_open:
+    mov word ptr [brstack + r11*2], bx   # push offset of '['
+    inc r11
+    jmp check_next
+pop_close:
+    test r11, r11
+    jz unbalanced                     # ']' without '['
+    dec r11
+    movzx ecx, word ptr [brstack + r11*2]  # offset of matching '['
+    mov word ptr [jumptab + rcx*2], bx   # jumptab[offset of '['] = offset of ']'
+    mov word ptr [jumptab + rbx*2], cx   # jumptab[offset of ']'] = offset of '['
+    jmp check_next
+check_ok:
+    test r11, r11
+    jnz unbalanced                    # unclosed '['
+
+    # ---- run ----
+    lea rbp, [rip + tape]
+    lea r15, [rip + inbuf]            # ip = program start
+
+exec_head:
+    cmp r15, r14
+    jae prog_done
+    movzx eax, byte ptr [r15]
+    lea rbx, [r15 + 1]                # default next ip
+    jmp qword ptr [disp + rax*8]
+
+do_comment:
+    mov r15, rbx
+    jmp exec_head
+
+do_gt:
+    inc rbp
+    mov r15, rbx
+    jmp exec_head
+
+do_lt:
+    dec rbp
+    mov r15, rbx
+    jmp exec_head
+
+do_inc:
+    inc byte ptr [rbp]
+    mov r15, rbx
+    jmp exec_head
+
+do_dec:
+    dec byte ptr [rbp]
+    mov r15, rbx
+    jmp exec_head
+
+do_out:
+    movzx eax, byte ptr [rbp]
+    mov byte ptr [rip + outbyte], al
+    mov eax, SYS_WRITE
+    mov edi, 1                        # stdout
+    lea rsi, [rip + outbyte]
+    mov edx, 1
+    syscall
+    mov r15, rbx
+    jmp exec_head
+
+do_in:
+    cmp r12, r13
+    jae in_empty
+    movzx eax, byte ptr [r12]
+    inc r12
+    mov byte ptr [rbp], al
+    jmp in_done
+in_empty:
+    mov byte ptr [rbp], 0
+in_done:
+    mov r15, rbx
+    jmp exec_head
+
+do_open:
+    movzx eax, byte ptr [rbp]
+    test al, al
+    jnz do_open_run
+    mov rcx, r15
+    sub rcx, r10                      # offset of '['
+    movzx edx, word ptr [jumptab + rcx*2]  # offset of matching ']'
+    inc edx                           # just after it
+    add r15, rdx                      # r15 = inbuf + (offset of ']') + 1
+    jmp exec_head
+do_open_run:
+    mov r15, rbx
+    jmp exec_head
+
+do_close:
+    movzx eax, byte ptr [rbp]
+    test al, al
+    jz do_close_exit
+    mov rcx, r15
+    sub rcx, r10                      # offset of ']'
+    movzx edx, word ptr [jumptab + rcx*2]  # offset of matching '['
+    inc edx                           # just after it
+    add r15, rdx                      # r15 = inbuf + (offset of '[') + 1
+    jmp exec_head
+do_close_exit:
+    mov r15, rbx
+    jmp exec_head
+
+prog_done:
+    xor edi, edi
+    mov eax, SYS_EXIT_GROUP
+    syscall
+
+unbalanced:
+    mov edi, 1
+    mov eax, SYS_EXIT_GROUP
+    syscall
+
+.bss
+.align 8
+disp:      .space 2048      # 256 * 8 handler addresses
+outbyte:   .space 8         # single-byte output staging
+tape:      .space 30000     # 30000 byte cells
+inbuf:     .space 65536     # whole stdin
+jumptab:   .space 131072    # 65536 offsets (2 bytes each): bracket match by position
+brstack:   .space 131072    # 65536 offsets (2 bytes each): bracket-check stack

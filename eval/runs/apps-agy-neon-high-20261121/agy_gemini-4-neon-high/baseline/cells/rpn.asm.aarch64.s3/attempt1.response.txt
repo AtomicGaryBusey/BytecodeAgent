@@ -1,0 +1,292 @@
+.equ SYS_read, 63
+.equ SYS_write, 64
+.equ SYS_exit, 93
+
+.equ INBUF_SIZE, 131072
+.equ OUTBUF_SIZE, 65536
+.equ OUTBUF_FLUSH_AT, 65504
+.equ RPN_STACK_CAP, 4096
+.equ RPN_STACK_BYTES, 32768
+.equ ERR_STR_LEN, 6
+
+.section .rodata
+.balign 8
+err_str:
+    .ascii "error\n"
+
+.bss
+.balign 16
+inbuf:
+    .zero INBUF_SIZE
+.balign 16
+outbuf:
+    .zero OUTBUF_SIZE
+.balign 16
+rpn_stack:
+    .zero RPN_STACK_BYTES
+
+.text
+.globl _start
+_start:
+    sub sp, sp, #32
+
+    adrp x19, inbuf
+    add x19, x19, :lo12:inbuf
+    adrp x21, outbuf
+    add x21, x21, :lo12:outbuf
+    adrp x23, rpn_stack
+    add x23, x23, :lo12:rpn_stack
+    mov x22, #0
+    mov x28, #10
+
+    // Read all of standard input into inbuf
+    mov x20, #0
+read_loop:
+    mov x2, #INBUF_SIZE
+    sub x2, x2, x20
+    cbz x2, read_done
+    mov x8, #SYS_read
+    mov x0, #0
+    add x1, x19, x20
+    svc #0
+    cmp x0, #0
+    b.le read_done
+    add x20, x20, x0
+    b read_loop
+
+read_done:
+    add x20, x19, x20
+    mov x24, x19
+
+line_loop:
+    cmp x24, x20
+    b.hs all_done
+
+    // Scan to end of line (0x0A or end of input)
+    mov x25, x24
+find_eol:
+    cmp x25, x20
+    b.hs eol_at_eof
+    ldrb w0, [x25]
+    cmp w0, #0x0A
+    b.eq eol_found_nl
+    add x25, x25, #1
+    b find_eol
+
+eol_found_nl:
+    add x26, x25, #1
+    b eval_line
+
+eol_at_eof:
+    mov x26, x25
+
+eval_line:
+    mov x27, #0
+    mov x9, x24
+
+tok_skip_ws:
+    cmp x9, x25
+    b.hs line_end_tokens
+    ldrb w0, [x9]
+    cmp w0, #0x20
+    b.eq tok_ws_next
+    cmp w0, #0x09
+    b.ne tok_start_found
+tok_ws_next:
+    add x9, x9, #1
+    b tok_skip_ws
+
+tok_start_found:
+    mov x10, x9
+    add x9, x9, #1
+tok_scan_end:
+    cmp x9, x25
+    b.hs tok_end_found
+    ldrb w0, [x9]
+    cmp w0, #0x20
+    b.eq tok_end_found
+    cmp w0, #0x09
+    b.eq tok_end_found
+    add x9, x9, #1
+    b tok_scan_end
+
+tok_end_found:
+    sub x11, x9, x10
+    cmp x11, #1
+    b.ne parse_literal
+
+    ldrb w0, [x10]
+    cmp w0, #'+'
+    b.eq op_common
+    cmp w0, #'-'
+    b.eq op_common
+    cmp w0, #'*'
+    b.eq op_common
+    cmp w0, #'/'
+    b.eq op_common
+    cmp w0, #'%'
+    b.eq op_common
+
+parse_literal:
+    mov x12, x10
+    mov x13, #0
+    ldrb w0, [x12]
+    cmp w0, #'-'
+    b.ne lit_check_len
+    mov x13, #1
+    add x12, x12, #1
+
+lit_check_len:
+    sub x14, x9, x12
+    cbz x14, line_error
+    cmp x14, #18
+    b.hi line_error
+
+    mov x15, #0
+lit_digit_loop:
+    ldrb w0, [x12], #1
+    sub w0, w0, #'0'
+    cmp w0, #9
+    b.hi line_error
+    madd x15, x15, x28, x0
+    cmp x12, x9
+    b.lo lit_digit_loop
+
+    cbz x13, lit_push
+    neg x15, x15
+lit_push:
+    cmp x27, #RPN_STACK_CAP
+    b.hs line_error
+    str x15, [x23, x27, lsl #3]
+    add x27, x27, #1
+    b tok_skip_ws
+
+op_common:
+    cmp x27, #2
+    b.lo line_error
+    sub x27, x27, #1
+    ldr x2, [x23, x27, lsl #3]
+    sub x12, x27, #1
+    ldr x1, [x23, x12, lsl #3]
+
+    cmp w0, #'+'
+    b.eq do_add
+    cmp w0, #'-'
+    b.eq do_sub
+    cmp w0, #'*'
+    b.eq do_mul
+
+    // Division or remainder
+    cbz x2, line_error
+    cmn x2, #1
+    b.ne do_divmod
+    movz x3, #0x8000, lsl #48
+    cmp x1, x3
+    b.eq line_error
+do_divmod:
+    sdiv x3, x1, x2
+    cmp w0, #'/'
+    b.eq do_op_store
+    msub x3, x3, x2, x1
+    b do_op_store
+
+do_add:
+    add x3, x1, x2
+    b do_op_store
+
+do_sub:
+    sub x3, x1, x2
+    b do_op_store
+
+do_mul:
+    mul x3, x1, x2
+
+do_op_store:
+    str x3, [x23, x12, lsl #3]
+    b tok_skip_ws
+
+line_end_tokens:
+    cmp x27, #1
+    b.ne line_error
+
+    mov x0, #OUTBUF_FLUSH_AT
+    cmp x22, x0
+    b.ls no_flush_ok
+    bl flush_out
+no_flush_ok:
+    ldr x0, [x23]
+    add x1, x21, x22
+
+    cmp x0, #0
+    b.ge fmt_unsigned
+    mov w2, #'-'
+    strb w2, [x1], #1
+    neg x0, x0
+
+fmt_unsigned:
+    add x2, sp, #32
+    mov x3, x2
+fmt_digit_loop:
+    udiv x4, x0, x28
+    msub x5, x4, x28, x0
+    add w5, w5, #'0'
+    strb w5, [x3, #-1]!
+    mov x0, x4
+    cbnz x0, fmt_digit_loop
+
+fmt_copy_loop:
+    ldrb w4, [x3], #1
+    strb w4, [x1], #1
+    cmp x3, x2
+    b.lo fmt_copy_loop
+
+    mov w4, #0x0A
+    strb w4, [x1], #1
+    sub x22, x1, x21
+    b next_line
+
+line_error:
+    mov x0, #OUTBUF_FLUSH_AT
+    cmp x22, x0
+    b.ls no_flush_err
+    bl flush_out
+no_flush_err:
+    adrp x0, err_str
+    add x0, x0, :lo12:err_str
+    add x1, x21, x22
+    mov x2, #ERR_STR_LEN
+err_copy_loop:
+    ldrb w3, [x0], #1
+    strb w3, [x1], #1
+    subs x2, x2, #1
+    b.ne err_copy_loop
+    add x22, x22, #ERR_STR_LEN
+
+next_line:
+    mov x24, x26
+    b line_loop
+
+all_done:
+    bl flush_out
+    mov x8, #SYS_exit
+    mov x0, #0
+    svc #0
+
+flush_out:
+    cbz x22, flush_ret
+    mov x9, #0
+flush_loop:
+    mov x8, #SYS_write
+    mov x0, #1
+    add x1, x21, x9
+    sub x2, x22, x9
+    svc #0
+    cmp x0, #0
+    b.le flush_done
+    add x9, x9, x0
+    cmp x9, x22
+    b.lo flush_loop
+flush_done:
+    mov x22, #0
+flush_ret:
+    ret

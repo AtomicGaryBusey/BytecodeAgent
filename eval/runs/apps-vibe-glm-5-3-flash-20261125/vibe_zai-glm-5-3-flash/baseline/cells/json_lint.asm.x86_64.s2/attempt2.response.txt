@@ -1,0 +1,395 @@
+```
+.section .rodata
+lit_true:
+    .byte 116, 114, 117, 101          # true
+lit_false:
+    .byte 102, 97, 108, 115, 101      # false
+lit_null:
+    .byte 110, 117, 108, 108          # null
+err_prefix:
+    .byte 101, 114, 114, 111, 114, 32, 97, 116, 32   # "error at "
+nl_byte:
+    .byte 10
+ok_msg:
+    .byte 111, 107, 10                # ok + newline
+
+.bss
+inbuf:
+    .zero 131072
+numbuf:
+    .zero 16
+numend:
+    # decimal digits are built backwards, ending just below here
+
+.text
+.globl _start
+
+# r12 = base of input buffer, r13 = one past the last input byte,
+# rsi = parse cursor. Within this program, r12, r13 and rbp are
+# callee-saved; every other register is scratch.
+# Whenever a parse error occurs, rsi points at the offending byte, or
+# rsi equals r13 when the input ends while the document is incomplete,
+# so the report offset is always rsi - r12, taken in report_error.
+
+_start:
+    xor rbp, rbp              # rbp = number of bytes read so far
+    lea r12, [rip + inbuf]
+read_loop:
+    mov eax, 0                # syscall read = 0
+    xor edi, edi              # fd 0, standard input
+    lea rsi, [rip + inbuf]
+    add rsi, rbp
+    mov rdx, 131072
+    sub rdx, rbp              # remaining room in the buffer
+    syscall
+    test rax, rax
+    jle read_done             # 0 means end of input
+    add rbp, rax
+    jmp read_loop
+read_done:
+    lea r13, [rip + inbuf]
+    add r13, rbp              # r13 = end of input
+    lea rsi, [rip + inbuf]
+    call skip_ws
+    cmp rsi, r13
+    jae report_error          # empty or whitespace-only input
+    call parse_value
+    call skip_ws
+    cmp rsi, r13
+    jae print_ok              # entire input consumed by one value
+    jmp report_error          # trailing bytes after the single value
+
+# Advace rsi over whitespace: only space, tab, newline, carriage return.
+skip_ws:
+    cmp rsi, r13
+    jae sw_ret
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x20
+    je sw_adv
+    cmp al, 0x09
+    je sw_adv
+    cmp al, 0x0A
+    je sw_adv
+    cmp al, 0x0D
+    je sw_adv
+sw_ret:
+    ret
+sw_adv:
+    inc rsi
+    jmp skip_ws
+
+# Parse one value starting at rsi. On any error, jump to report_error
+# with rsi already at the exact failing offset.
+parse_value:
+    cmp rsi, r13
+    jae report_error          # a value was expected but input ended
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x22              # opening quote of a string
+    je parse_string
+    cmp al, 0x7B              # lbrace
+    je parse_object
+    cmp al, 0x5B              # lbracket
+    je parse_array
+    cmp al, 0x74              # letter t
+    je parse_true
+    cmp al, 0x66              # letter f
+    je parse_false
+    cmp al, 0x6E              # letter n
+    je parse_null
+    jmp parse_number
+
+# String: cursor sits on the opening quote.
+parse_string:
+    inc rsi
+str_loop:
+    cmp rsi, r13
+    jae report_error          # string never closed before end of input
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x22              # closing quote
+    je str_end
+    cmp al, 0x5C              # backslash escape
+    je str_esc
+    cmp al, 0x20
+    jb report_error           # raw byte 0x00-0x1F inside a string
+    inc rsi                   # 0x20-0xFF except quote and backslash
+    jmp str_loop
+str_end:
+    inc rsi
+    ret
+str_esc:
+    inc rsi                   # past the backslash
+    cmp rsi, r13
+    jae report_error          # backslash at end of input
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x75              # letter u starts a four-hex-digit escape
+    je str_uni
+    cmp al, 0x22              # allowed: double quote
+    je esc_ok
+    cmp al, 0x5C              # allowed: backslash
+    je esc_ok
+    cmp al, 0x2F              # allowed: solidus
+    je esc_ok
+    cmp al, 0x62              # letter b
+    je esc_ok
+    cmp al, 0x66              # letter f
+    je esc_ok
+    cmp al, 0x6E              # letter n
+    je esc_ok
+    cmp al, 0x72              # letter r
+    je esc_ok
+    cmp al, 0x74              # letter t
+    je esc_ok
+    jmp report_error
+esc_ok:
+    inc rsi
+    jmp str_loop
+str_uni:
+    inc rsi                   # cursor now on the first of 4 hex digits
+    mov r10d, 4
+hex_loop:
+    cmp rsi, r13
+    jae report_error
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    jbe hex_ok                # decimal digit
+    movzx eax, byte ptr [rsi]
+    or al, 0x20               # fold a-f to lowercase
+    sub al, 0x61
+    cmp al, 5
+    ja report_error
+hex_ok:
+    inc rsi
+    dec r10d
+    jnz hex_loop
+    jmp str_loop
+
+# Number: minus sign, integer part, optional fraction, optional exponent.
+parse_number:
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2D              # minus
+    jne num_int0
+    inc rsi
+    cmp rsi, r13
+    jae report_error          # minus then end of input
+num_int0:
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x30              # a lone zero completes the integer part
+    je num_after_int
+    sub al, 0x30
+    cmp al, 9
+    ja report_error           # first integer digit must be 1-9
+    inc rsi
+num_int_loop:
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja num_frac_check
+    inc rsi
+    jmp num_int_loop
+num_after_int:
+    inc rsi                   # consumed the leading zero
+num_frac_check:
+    cmp rsi, r13
+    jae num_done
+    cmp byte ptr [rsi], 0x2E  # decimal point
+    jne num_exp_check
+    inc rsi
+    cmp rsi, r13
+    jae report_error          # decimal point then end of input
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja report_error           # fraction needs at least one digit
+    inc rsi
+num_frac_loop:
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja num_exp_check
+    inc rsi
+    jmp num_frac_loop
+num_exp_check:
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    or al, 0x20               # fold E to lowercase e
+    cmp al, 0x65
+    jne num_done
+    inc rsi
+    cmp rsi, r13
+    jae report_error          # exponent letter then end of input
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2B              # plus
+    je num_exp_sign
+    cmp al, 0x2D              # minus
+    jne num_exp_digit
+    inc rsi
+    cmp rsi, r13
+    jae report_error          # exponent sign then end of input
+num_exp_digit:
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja report_error           # exponent needs at least one digit
+    inc rsi
+num_exp_loop:
+    cmp rsi, r13
+    jae num_done
+    movzx eax, byte ptr [rsi]
+    sub al, 0x30
+    cmp al, 9
+    ja num_done
+    inc rsi
+    jmp num_exp_loop
+num_done:
+    ret
+
+# Keywords: match one byte at a time so the first differing byte is
+# exactly the reported offset.
+parse_true:
+    lea rcx, [rip + lit_true]
+    mov r10d, 4
+    jmp parse_lit
+parse_false:
+    lea rcx, [rip + lit_false]
+    mov r10d, 5
+    jmp parse_lit
+parse_null:
+    lea rcx, [rip + lit_null]
+    mov r10d, 4
+parse_lit:
+    cmp rsi, r13
+    jae report_error          # keyword cut short by end of input
+    movzx eax, byte ptr [rsi]
+    movzx edx, byte ptr [rcx]
+    cmp al, dl
+    jne report_error
+    inc rsi
+    inc rcx
+    dec r10d
+    jnz parse_lit
+    ret
+
+# Object: cursor on the opening brace.
+parse_object:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae report_error          # brace then end of input
+    cmp byte ptr [rsi], 0x7D  # closing brace gives the empty object
+    je obj_done
+obj_member:
+    cmp byte ptr [rsi], 0x22  # a member key must open with a quote
+    jne report_error
+    call parse_string
+    call skip_ws
+    cmp rsi, r13
+    jae report_error
+    cmp byte ptr [rsi], 0x3A  # colon
+    jne report_error
+    inc rsi
+    call skip_ws
+    call parse_value
+    call skip_ws
+    cmp rsi, r13
+    jae report_error
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2C              # comma
+    je obj_next
+    cmp al, 0x7D              # closing brace
+    je obj_end
+    jmp report_error
+obj_next:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae report_error          # comma then end of input
+    jmp obj_member
+obj_end:
+    inc rsi
+    ret
+obj_done:
+    inc rsi
+    ret
+
+# Array: cursor on the opening bracket.
+parse_array:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae report_error          # bracket then end of input
+    cmp byte ptr [rsi], 0x5D  # closing bracket gives the empty array
+    je arr_close
+arr_value:
+    call parse_value
+    call skip_ws
+    cmp rsi, r13
+    jae report_error
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x2C              # comma
+    je arr_next
+    cmp al, 0x5D              # closing bracket
+    je arr_end
+    jmp report_error
+arr_next:
+    inc rsi
+    call skip_ws
+    cmp rsi, r13
+    jae report_error          # comma then end of input
+    jmp arr_value
+arr_end:
+    inc rsi
+    ret
+arr_close:
+    inc rsi
+    ret
+
+print_ok:
+    mov eax, 1                # syscall write = 1
+    mov edi, 1
+    lea rsi, [rip + ok_msg]
+    mov rdx, 3
+    syscall
+    mov eax, 60               # syscall exit = 60, status 0
+    xor edi, edi
+    syscall
+
+report_error:
+    mov rax, rsi
+    sub rax, r12              # error offset
+    lea rsi, [rip + numend]
+    mov rbx, 10
+dig_loop:
+    xor edx, edx
+    div rbx
+    add dl, 0x30
+    dec rsi
+    mov [rsi], dl
+    test rax, rax
+    jnz dig_loop
+    mov rbp, rsi              # keep pointer to first digit
+    mov rdx, 9
+    lea rsi, [rip + err_prefix]
+    mov edi, 1
+    mov eax, 1                # write the shared prefix
+    syscall
+    mov rsi, rbp
+    lea rdx, [rip + numend]
+    sub rdx, rsi              # width of the decimal offset
+    mov edi, 1
+    mov eax, 1                # write the digits
+    syscall
+    mov edx, 1
+    lea rsi, [rip + nl_byte]
+    mov edi, 1
+    mov eax, 1                # write the newline
+    syscall
+    mov eax, 60               # syscall exit = 60, status 1
+    mov edi, 1
+    syscall
+```

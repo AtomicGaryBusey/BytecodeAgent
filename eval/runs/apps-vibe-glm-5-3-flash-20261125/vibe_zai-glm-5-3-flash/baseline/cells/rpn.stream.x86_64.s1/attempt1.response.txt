@@ -1,0 +1,249 @@
+.globl _start
+
+.equ INBUF_SIZE, 65536
+.equ STACK_MAX, 512
+
+.section .rodata
+err_msg:
+    .ascii "error\n"
+
+.section .bss
+.align 8
+inbuf:
+    .zero INBUF_SIZE
+valstack:
+    .zero STACK_MAX * 8
+outbuf:
+    .zero 32
+
+.section .text
+_start:
+    # ---- read the whole input ----
+    xor ebx, ebx                  # rbx = total bytes read
+read_loop:
+    lea rsi, [rip + inbuf]
+    add rsi, rbx
+    mov edx, INBUF_SIZE
+    sub rdx, rbx
+    xor edi, edi                  # fd 0
+    xor eax, eax                  # read = 0
+    syscall
+    cmp rax, 0
+    jle input_done
+    add rbx, rax
+    cmp rbx, INBUF_SIZE
+    jb read_loop
+input_done:
+    lea r15, [rip + inbuf]
+    add rbx, r15                  # rbx = input end
+    mov r12, r15                  # r12 = current position
+
+# ---- line loop ----
+line_loop:
+    cmp r12, rbx
+    jae all_done
+    mov r13, r12                  # scan for newline
+find_nl:
+    cmp r13, rbx
+    jae got_line
+    cmp byte ptr [r13], 10
+    je got_line
+    inc r13
+    jmp find_nl
+got_line:
+    mov r14, r13                  # r14 = line end (exclusive)
+    mov rdx, r12                  # rdx = token cursor
+    xor ebp, ebp                  # rbp = value stack count
+
+tok_loop:
+    cmp rdx, r14
+    jae check_final
+    movzx eax, byte ptr [rdx]
+    cmp al, 32                    # space
+    je skip_sep
+    cmp al, 9                     # tab
+    jne token
+skip_sep:
+    inc rdx
+    jmp tok_loop
+
+token:
+    mov r10, rdx                  # token start
+scan_tok:
+    inc rdx
+    cmp rdx, r14
+    jae have_tok
+    movzx eax, byte ptr [rdx]
+    cmp al, 32
+    je have_tok
+    cmp al, 9
+    jne scan_tok
+have_tok:
+    mov rax, rdx
+    sub rax, r10
+    cmp rax, 1
+    jne parse_lit
+    movzx eax, byte ptr [r10]
+    cmp al, '+'
+    je op_add
+    cmp al, '-'
+    je op_sub
+    cmp al, '*'
+    je op_mul
+    cmp al, '/'
+    je op_div
+    cmp al, '%'
+    je op_mod
+    # else: single non-operator char must be a digit
+
+parse_lit:
+    mov rsi, r10
+    xor r11d, r11d                # value
+    xor r9d, r9d                  # digit count
+    xor r8d, r8d                  # negative flag
+    cmp byte ptr [rsi], 45        # '-'
+    jne lit_digits
+    mov r8d, 1
+    inc rsi
+lit_digits:
+    cmp rsi, rdx
+    jae lit_done
+    movzx eax, byte ptr [rsi]
+    sub eax, 48
+    cmp eax, 9
+    ja line_error
+    inc r9
+    imul r11, r11, 10
+    add r11, rax
+    inc rsi
+    jmp lit_digits
+lit_done:
+    cmp r9, 1
+    jb line_error
+    cmp r9, 18
+    ja line_error
+    test r8d, r8d
+    je lit_push
+    neg r11
+lit_push:
+    cmp ebp, STACK_MAX
+    jae line_error
+    mov [valstack + rbp*8], r11
+    inc ebp
+    jmp tok_loop
+
+op_add:
+    cmp ebp, 2
+    jb line_error
+    mov rax, [valstack + rbp*8 - 16]
+    add rax, [valstack + rbp*8 - 8]
+    jmp op_pushback
+op_sub:
+    cmp ebp, 2
+    jb line_error
+    mov rax, [valstack + rbp*8 - 16]
+    sub rax, [valstack + rbp*8 - 8]
+    jmp op_pushback
+op_mul:
+    cmp ebp, 2
+    jb line_error
+    mov rax, [valstack + rbp*8 - 16]
+    imul rax, [valstack + rbp*8 - 8]
+    jmp op_pushback
+op_div:
+    cmp ebp, 2
+    jb line_error
+    mov rax, [valstack + rbp*8 - 16]
+    mov rcx, [valstack + rbp*8 - 8]
+    test rcx, rcx
+    je line_error
+    mov r11, rdx                  # save token cursor
+    mov rdx, 0x8000000000000000   # INT64_MIN
+    cmp rax, rdx
+    jne 1f
+    cmp rcx, -1
+    je line_error
+1:  cqo
+    idiv rcx                      # quotient in rax
+    mov rdx, r11                  # restore cursor
+    jmp op_pushback
+op_mod:
+    cmp ebp, 2
+    jb line_error
+    mov rax, [valstack + rbp*8 - 16]
+    mov rcx, [valstack + rbp*8 - 8]
+    test rcx, rcx
+    je line_error
+    mov r11, rdx                  # save token cursor
+    mov rdx, 0x8000000000000000   # INT64_MIN
+    cmp rax, rdx
+    jne 2f
+    cmp rcx, -1
+    je line_error
+2:  cqo
+    idiv rcx                      # remainder in rdx
+    xchg rdx, r11                 # rdx = cursor, r11 = remainder
+    mov rax, r11
+    jmp op_pushback
+
+op_pushback:
+    dec ebp
+    mov [valstack + rbp*8 - 8], rax
+    jmp tok_loop
+
+check_final:
+    cmp ebp, 1
+    jne line_error
+    mov rax, [valstack]
+
+# ---- print signed decimal rax + newline ----
+print_result:
+    mov r8, rax
+    lea rsi, [rip + outbuf]
+    test r8, r8
+    jns pr_digits
+    mov byte ptr [rsi], 45        # '-'
+    inc rsi
+    neg r8                        # magnitude as unsigned
+pr_digits:
+    lea r10, [rip + outbuf + 21]  # digits fill right-to-left
+pr_loop:
+    mov rax, r8
+    mov ecx, 10
+    xor edx, edx
+    div rcx
+    mov r8, rax
+    lea rax, [rdx + 48]
+    dec r10
+    mov [r10], al
+    test r8, r8
+    jnz pr_loop
+    mov byte ptr [rip + outbuf + 21], 10   # newline
+    lea rdx, [rip + outbuf + 22]
+    sub rdx, r10
+    mov rsi, r10
+    mov edi, 1
+    mov eax, 1                    # write
+    syscall
+    jmp next_line
+
+line_error:
+    mov edi, 1
+    lea rsi, [rip + err_msg]
+    mov edx, 6
+    mov eax, 1                    # write
+    syscall
+
+next_line:
+    cmp r14, rbx
+    jae no_nl
+    lea r12, [r14 + 1]
+    jmp line_loop
+no_nl:
+    mov r12, r14
+    jmp line_loop
+
+all_done:
+    mov eax, 60                   # exit
+    xor edi, edi
+    syscall

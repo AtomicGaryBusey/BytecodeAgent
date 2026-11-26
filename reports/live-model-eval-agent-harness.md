@@ -37,42 +37,62 @@ From `eval/harness_tables.py`. Function batteries (224 cells):
 
 | Model (harness) | Round 1 (48) | Round 2 (62) | Long (54) | Adversarial (60) | Pass@1 | Within 4 | Mean attempts |
 |---|---|---|---|---|---|---|---|
-| Meta Muse Spark 1.3 (Muse Code harness) | 48 | 62 | 52 | 60 | **222/224 (99%)** | 224/224 (100%) | 1.01 |
 | Meta Muse Wonder 1.0 (Muse Code harness) | 48 | 62 | 52 | 60 | **222/224 (99%)** | 224/224 (100%) | 1.01 |
+| Meta Muse Spark 1.3 (Muse Code harness) | 48 | 62 | 52 | 60 | **222/224 (99%)** | 224/224 (100%) | 1.01 |
 | Meta Muse Wonder Full 1.0 (Muse Code harness) | 48 | 61 | 54 | 58 | **221/224 (99%)** | 224/224 (100%) | 1.01 |
 | Meta Muse Ember 1.0 (Muse Code harness) | 37 | 46 | 39 | 47 | **169/224 (75%)** | 223/224 (100%) | 1.34 |
+| DeepSeek V4.1 Flash (Vibe harness) | 34 | 47 | 36 | 40 | **157/224 (70%)** | 224/224 (100%) | 1.39 |
 | Mistral Large 4 (Vibe harness) | 40 | 52 | 22 | 42 | **156/224 (70%)** | 219/224 (98%) | 1.44 |
+| GLM-5.3 (Vibe harness) | 31 | 45 | 33 | 37 | **146/224 (65%)** | 219/224 (98%) | 1.56 |
+| GLM-5.3 Flash (Vibe harness) | 28 | 36 | 19 | 39 | **122/224 (54%)** | 205/224 (92%) | 1.82 |
 | Mistral Medium 3.5 (Vibe harness) | 28 | 27 | 11 | 25 | **91/224 (41%)** | 154/224 (69%) | 2.38 |
 
 By path, and the app and hex batteries:
 
 | Model (harness) | Stream | Structured | IR (QBE) | Apps, first attempt (96) | Apps within 4 | Hex functions, first / within 4 (16) | Hex programs, first / within 4 (16) |
 |---|---|---|---|---|---|---|---|
-| Meta Muse Spark 1.3 (Muse Code harness) | 76/76 | 73/74 | 73/74 | 90/96 | 96/96 | 15/16 / 16/16 | 14/16 / 16/16 |
 | Meta Muse Wonder 1.0 (Muse Code harness) | 76/76 | 74/74 | 72/74 | 95/96 | 96/96 | 15/16 / 16/16 | 10/16 / 16/16 |
+| Meta Muse Spark 1.3 (Muse Code harness) | 76/76 | 73/74 | 73/74 | 90/96 | 96/96 | 15/16 / 16/16 | 14/16 / 16/16 |
 | Meta Muse Wonder Full 1.0 (Muse Code harness) | 75/76 | 73/74 | 73/74 | 95/96 | 96/96 | 14/16 / 16/16 | 15/16 / 16/16 |
 | Meta Muse Ember 1.0 (Muse Code harness) | 70/76 | 68/74 | 31/74 | 78/96 | 96/96 | 9/16 / 16/16 | 4/16 / 13/16 |
+| DeepSeek V4.1 Flash (Vibe harness) | 67/76 | 44/74 | 46/74 | 81/96 | 96/96 | 10/16 / 16/16 | 2/16 / 6/16 |
 | Mistral Large 4 (Vibe harness) | 67/76 | 48/74 | 41/74 | 65/96 | 96/96 | 9/16 / 14/16 | 3/16 / 8/16 |
+| GLM-5.3 (Vibe harness) | 65/76 | 37/74 | 44/74 | 48/96 | 89/96 | 5/16 / 15/16 | 0/16 / 3/16 |
+| GLM-5.3 Flash (Vibe harness) | 45/76 | 35/74 | 42/74 | 16/96 | 65/96 | 5/16 / 12/16 | 0/16 / 1/16 |
 | Mistral Medium 3.5 (Vibe harness) | 48/76 | 38/74 | 5/74 | 19/96 | 52/96 | 2/16 / 6/16 | not run (gate: 12/16 hex functions within 4) |
 
 What the harness added, from each CLI's own record of every scored attempt (all batteries):
 
 | Model (harness) | Scored attempts | CLI versions | Timeouts | Median call | Median input / output tokens | Denied tool attempts | Harness lookups | Guard resamples | Infra retries (not scored) |
 |---|---|---|---|---|---|---|---|---|---|
-| Meta Muse Spark 1.3 (Muse Code harness) | 366 | muse 1.4.15 ×341, muse 1.4.18 ×25 | 9 | 85 s | 19,691 / 9,971 | none possible (no tools sent) | — | 66 in 66 attempts (18%) | 7 |
 | Meta Muse Wonder 1.0 (Muse Code harness) | 363 | muse 1.4.20 ×361, muse 1.4.18 ×2 | 0 | 21 s | 20,668 / 3,329 | none possible (no tools sent) | — | 59 in 59 attempts (16%) | 10 |
+| Meta Muse Spark 1.3 (Muse Code harness) | 366 | muse 1.4.15 ×341, muse 1.4.18 ×25 | 9 | 85 s | 19,691 / 9,971 | none possible (no tools sent) | — | 66 in 66 attempts (18%) | 7 |
 | Meta Muse Wonder Full 1.0 (Muse Code harness) | 360 | muse 1.4.18 ×344, muse 1.4.20 ×16 | 1 | 39 s | 20,670 / 2,776 | none possible (no tools sent) | — | 66 in 66 attempts (18%) | 13 |
 | Meta Muse Ember 1.0 (Muse Code harness) | 479 | muse 1.4.20 ×474, muse 1.4.18 ×5 | 0 | 16 s | 20,670 / 7,149 | none possible (no tools sent) | — | 96 in 96 attempts (20%) | 6 |
+| DeepSeek V4.1 Flash (Vibe harness) | 504 | vibe 3.1.2 ×504 | 64 | 18 s | 9,188 / 2,864 | 214 in 174 attempts | 70 | — | 0 |
 | Mistral Large 4 (Vibe harness) | 539 | vibe 3.1.2 ×539 | 92 | 77 s | 6,029 / 7,433 | 154 in 120 attempts | 307 | — | 0 |
+| GLM-5.3 (Vibe harness) | 626 | vibe 3.1.2 ×626 | 58 | 21 s | 6,972 / 3,770 | 189 in 149 attempts | 78 | — | 0 |
+| GLM-5.3 Flash (Vibe harness) | 795 | vibe 3.1.2 ×795 | 55 | 23 s | 6,762 / 3,414 | 175 in 123 attempts | 77 | — | 0 |
 | Mistral Medium 3.5 (Vibe harness) | 877 | vibe 3.1.2 ×877 | 34 | 78 s | 6,107 / 13,850 | 1 in 1 attempts | 0 | — | 0 |
 
 Tools the Vibe models reached for (every attempt was denied; none ran):
 
 | Model (harness) | Tool | Attempts naming it |
 |---|---|---|
+| DeepSeek V4.1 Flash (Vibe harness) | `file_system.bash` | 174 |
+| DeepSeek V4.1 Flash (Vibe harness) | `file_system.write_file` | 7 |
 | Mistral Large 4 (Vibe harness) | `file_system.bash` | 109 |
 | Mistral Large 4 (Vibe harness) | `file_system.write_file` | 21 |
 | Mistral Large 4 (Vibe harness) | `file_system.read_file` | 1 |
+| GLM-5.3 (Vibe harness) | `file_system.bash` | 140 |
+| GLM-5.3 (Vibe harness) | `file_system.write_file` | 13 |
+| GLM-5.3 (Vibe harness) | `file_system.read_file` | 3 |
+| GLM-5.3 (Vibe harness) | `file_system.edit` | 3 |
+| GLM-5.3 Flash (Vibe harness) | `file_system.bash` | 103 |
+| GLM-5.3 Flash (Vibe harness) | `file_system.write_file` | 33 |
+| GLM-5.3 Flash (Vibe harness) | `skill` | 6 |
+| GLM-5.3 Flash (Vibe harness) | `file_system.edit` | 1 |
+| GLM-5.3 Flash (Vibe harness) | `file_system.read_file` | 1 |
 | Mistral Medium 3.5 (Vibe harness) | `file_system.read_file` | 1 |
 
 ## Findings
@@ -117,6 +137,28 @@ Tools the Vibe models reached for (every attempt was denied; none ran):
   `mistral-vibe-cli-latest`, when this ran on 2026-11-11/12, and the API still serves it.) It almost never reached for a tool
   (once), so its result is closer to what the model does unaided: 254 of its failed attempts are invalid QBE.
   19/96 on apps, 6/16 hex functions within four, so the hex-program gate was not met.
+- **GLM-5.3 Flash inside Vibe (Mistral-hosted, `zai-glm-5-3-flash`; 2026-11-25): 122/224 (54%), 205 within four**;
+  apps 16/96 (65 within four), hex functions 5/16 (12, the gate exactly), hex programs 0/16 (1). It behaves like
+  Large 4, not Medium 3.5: it reached for a tool in 123 of 795 attempts (`bash` 103, `write_file` 33, `skill` 6),
+  every time denied, and 50 of its 55 timeouts are Vibe stopping the turn at the 4-turn limit with no final
+  answer. Hex programs show it most: 24 of 63 failed attempts are those stops, and 14 more are malformed hex.
+  Its other failures are its own code (40 assembler rejections and 40 QBE compile errors on functions, 81 wrong
+  outputs on apps). No tool-free row exists for this model, so the harness cost cannot be measured directly.
+- **GLM-5.3 inside Vibe (Mistral-hosted, `glm-5-3`; 2026-11-25): 146/224 (65%), 219 within four**; apps 48/96
+  (89 within four), hex functions 5/16 (15), hex programs 0/16 (3). The same model tool-free through Fireworks
+  (2026-11-08, in the main tables) scored 172/224 (217 within four): 26 cells fewer on the first attempt inside
+  Vibe, level within four. Nearly all of the gap is the structured path, 37/74 inside Vibe against 64/74
+  tool-free (stream 65 against 68, QBE 44 against 40). It reached for a tool in 149 of 626 attempts (`bash`
+  140), every time denied, and 57 of its 58 timeouts are the 4-turn-limit stop, 39 of them on hex programs,
+  which is most of why it passed 3 of 16 there. The Fireworks row has no apps or hex runs to compare.
+- **DeepSeek V4.1 Flash inside Vibe (Mistral-hosted, `deepseek-v4-1-flash-1017`; 2026-11-26): 157/224 (70%),
+  every cell within four**; apps 81/96 (96 within four), hex functions 10/16 (16), hex programs 2/16 (6). The
+  tool-free Fireworks row of the same model name (2026-11-08 to 11-11; Mistral's `-1017` build may not be the identical
+  checkpoint) scored 190/224 on functions, 65/96 on apps, 16/16 hex functions and 4/16 hex programs (11 within
+  four). So Vibe costs it 33 function cells on the first attempt (stream 67 against 73, structured 44 against 55,
+  QBE 46 against 62) and most of its hex programs, **but it does better on apps inside Vibe (81 against 65)**, the
+  one battery where a harness row beats its tool-free row here. It reached for `bash` in 174 of 504 attempts,
+  every time denied, and all 64 of its timeouts are the 4-turn-limit stop, 44 of them on hex programs.
 - **Whether the harness helps or hurts depends on the model's habits.** Large 4 loses turns to tool attempts a
   tool-free run would not offer; Medium 3.5 ignores the tools; Muse is sent none. A tool-free row for either
   Mistral model would need Mistral's API directly (pay-per-token, not run).

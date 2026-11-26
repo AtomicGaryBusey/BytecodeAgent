@@ -1,0 +1,449 @@
+// json_lint: AArch64 (ARMv8-A) static JSON validator, no libc, no CRT.
+// x19 = input buffer base, x20 = input end, x21 = current position,
+// x22 = context stack top, x23 = context stack base,
+// w24/w25/w26/w27/w28 scratch.
+
+.equ SYS_READ, 63
+.equ SYS_WRITE, 64
+.equ SYS_EXIT, 93
+.equ SYS_EXITGRP, 94
+.equ CTX_ARR, 1
+.equ CTX_OBJ, 2
+
+.globl _start
+.text
+_start:
+        adrp    x19, buf
+        add     x19, x19, :lo12:buf
+        adrp    x20, buf_end
+        add     x20, x20, :lo12:buf_end
+        adrp    x23, stacks
+        add     x23, x23, :lo12:stacks
+        mov     x22, x23
+        mov     x21, x19
+read_loop:
+        mov     x0, #0
+        mov     x1, x21
+        sub     x2, x20, x21
+        mov     x8, #SYS_READ
+        svc     #0
+        cbz     x0, read_done
+        tbnz    x0, #63, read_done
+        add     x21, x21, x0
+        b       read_loop
+read_done:
+        mov     x20, x21
+        mov     x21, x19
+        b       parse_value
+
+// parse one value starting at x21 (whitespace already-skipping happens inside)
+parse_value:
+        bl      skip_ws
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        cmp     w24, #0x7b          // '{'
+        b.eq    pv_obj
+        cmp     w24, #0x5b          // '['
+        b.eq    pv_arr
+        cmp     w24, #0x22          // '"'
+        b.eq    pv_str
+        cmp     w24, #0x2d          // '-'
+        b.eq    pv_num_neg
+        cmp     w24, #0x74          // 't'
+        b.eq    pv_true
+        cmp     w24, #0x66          // 'f'
+        b.eq    pv_false
+        cmp     w24, #0x6e          // 'n'
+        b.eq    pv_null
+        sub     w25, w24, #0x30
+        cmp     w25, #9
+        b.hi    err_at_pos
+        cbz     w25, pv_num_zero
+        add     x21, x21, #1
+        b       num_digits
+
+pv_obj:
+        add     x21, x21, #1
+        mov     w26, #CTX_OBJ
+        str     w26, [x22], #4
+        bl      skip_ws
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        cmp     w24, #0x7d          // '}'
+        b.eq    obj_close
+        b       obj_key
+obj_close:
+        add     x21, x21, #1
+        ldr     w26, [x22, #-4]!
+        b       after_value
+
+obj_key:                        // expect "string" : value
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        cmp     w24, #0x22
+        b.ne    err_at_pos
+        bl      parse_str
+        bl      skip_ws
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        cmp     w24, #0x3a          // ':'
+        b.ne    err_at_pos
+        add     x21, x21, #1
+        b       parse_value
+
+pv_arr:
+        add     x21, x21, #1
+        mov     w26, #CTX_ARR
+        str     w26, [x22], #4
+        bl      skip_ws
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        cmp     w24, #0x5d          // ']'
+        b.eq    arr_close
+        b       parse_value
+arr_close:
+        add     x21, x21, #1
+        ldr     w26, [x22, #-4]!
+        b       after_value
+
+pv_str:
+        bl      parse_str
+        b       after_value
+
+pv_true:
+        add     x21, x21, #1
+        mov     w26, #0x72          // 'r'
+        bl      lit_char
+        mov     w26, #0x75          // 'u'
+        bl      lit_char
+        mov     w26, #0x65          // 'e'
+        bl      lit_char
+        b       after_value
+
+pv_false:
+        add     x21, x21, #1
+        mov     w26, #0x61          // 'a'
+        bl      lit_char
+        mov     w26, #0x6c          // 'l'
+        bl      lit_char
+        mov     w26, #0x73          // 's'
+        bl      lit_char
+        mov     w26, #0x65          // 'e'
+        bl      lit_char
+        b       after_value
+
+pv_null:
+        add     x21, x21, #1
+        mov     w26, #0x75          // 'u'
+        bl      lit_char
+        mov     w26, #0x6c          // 'l'
+        bl      lit_char
+        mov     w26, #0x6c          // 'l'
+        bl      lit_char
+        b       after_value
+
+// lit_char: w26 = expected byte at current position; consume it
+lit_char:
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        cmp     w24, w26
+        b.ne    err_at_pos
+        add     x21, x21, #1
+        ret
+
+// skip whitespace (0x20, 0x09, 0x0a, 0x0d); safe at end of input
+skip_ws:
+        b       skip_check
+skip_loop:
+        add     x21, x21, #1
+skip_check:
+        cmp     x21, x20
+        b.hs    skip_ret
+        ldrb    w24, [x21]
+        cmp     w24, #0x20
+        b.eq    skip_loop
+        cmp     w24, #0x09
+        b.eq    skip_loop
+        cmp     w24, #0x0a
+        b.eq    skip_loop
+        cmp     w24, #0x0d
+        b.eq    skip_loop
+skip_ret:
+        ret
+
+// parse string, x21 at opening quote; returns past closing quote
+parse_str:
+        add     x21, x21, #1
+str_loop:
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        cmp     w24, #0x22          // '"'
+        b.eq    str_done
+        cmp     w24, #0x5c          // '\\'
+        b.eq    str_escape
+        cmp     w24, #0x20
+        b.lo    err_at_pos
+        add     x21, x21, #1
+        b       str_loop
+str_done:
+        add     x21, x21, #1
+        ret
+str_escape:
+        add     x21, x21, #1
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        cmp     w24, #0x22
+        b.eq    esc_ok
+        cmp     w24, #0x5c
+        b.eq    esc_ok
+        cmp     w24, #0x2f
+        b.eq    esc_ok
+        cmp     w24, #0x62          // 'b'
+        b.eq    esc_ok
+        cmp     w24, #0x66          // 'f'
+        b.eq    esc_ok
+        cmp     w24, #0x6e          // 'n'
+        b.eq    esc_ok
+        cmp     w24, #0x72          // 'r'
+        b.eq    esc_ok
+        cmp     w24, #0x74          // 't'
+        b.eq    esc_ok
+        cmp     w24, #0x75          // 'u'
+        b.eq    str_uesc
+        b       err_at_pos
+esc_ok:
+        add     x21, x21, #1
+        b       str_loop
+str_uesc:
+        add     x21, x21, #1
+        mov     w27, #4
+uesc_loop:
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        sub     w25, w24, #0x30
+        cmp     w25, #9
+        b.ls    uesc_ok
+        sub     w25, w24, #0x61
+        cmp     w25, #5
+        b.ls    uesc_ok
+        sub     w25, w24, #0x41
+        cmp     w25, #5
+        b.hi    err_at_pos
+uesc_ok:
+        add     x21, x21, #1
+        subs    w27, w27, #1
+        b.ne    uesc_loop
+        b       str_loop
+
+// number parsing
+pv_num_neg:
+        add     x21, x21, #1
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        sub     w25, w24, #0x30
+        cmp     w25, #9
+        b.hi    err_at_pos
+        add     x21, x21, #1
+        cbz     w25, num_after_int
+        b       num_digits
+
+pv_num_zero:
+        add     x21, x21, #1
+        b       num_after_int
+
+num_digits:
+        cmp     x21, x20
+        b.hs    num_after_int
+        ldrb    w24, [x21]
+        sub     w25, w24, #0x30
+        cmp     w25, #9
+        b.hi    num_after_int
+        add     x21, x21, #1
+        b       num_digits
+
+num_after_int:
+        cmp     x21, x20
+        b.hs    num_done
+        ldrb    w24, [x21]
+        cmp     w24, #0x2e          // '.'
+        b.ne    num_exp_check
+        add     x21, x21, #1
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        sub     w25, w24, #0x30
+        cmp     w25, #9
+        b.hi    err_at_pos
+        add     x21, x21, #1
+frac_digits:
+        cmp     x21, x20
+        b.hs    num_done
+        ldrb    w24, [x21]
+        sub     w25, w24, #0x30
+        cmp     w25, #9
+        b.hi    num_exp_check
+        add     x21, x21, #1
+        b       frac_digits
+
+num_exp_check:
+        cmp     x21, x20
+        b.hs    num_done
+        ldrb    w24, [x21]
+        cmp     w24, #0x65          // 'e'
+        b.eq    num_exp
+        cmp     w24, #0x45          // 'E'
+        b.eq    num_exp
+        b       num_done
+
+num_exp:
+        add     x21, x21, #1
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        cmp     w24, #0x2b          // '+'
+        b.eq    exp_sign
+        cmp     w24, #0x2d          // '-'
+        b.eq    exp_sign
+        b       exp_digit
+exp_sign:
+        add     x21, x21, #1
+exp_digit:
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        sub     w25, w24, #0x30
+        cmp     w25, #9
+        b.hi    err_at_pos
+        add     x21, x21, #1
+exp_digits:
+        cmp     x21, x20
+        b.hs    num_done
+        ldrb    w24, [x21]
+        sub     w25, w24, #0x30
+        cmp     w25, #9
+        b.hi    num_done
+        add     x21, x21, #1
+        b       exp_digits
+
+num_done:
+        b       after_value
+
+// a complete value just ended at x21
+after_value:
+        cmp     x22, x23
+        b.eq    after_value_top
+        ldr     w26, [x22]
+        cmp     w26, #CTX_ARR
+        b.eq    arr_after_value
+        b       obj_after_value
+
+after_value_top:
+        bl      skip_ws
+        cmp     x21, x20
+        b.ne    err_at_pos
+        b       print_ok
+
+arr_after_value:
+        bl      skip_ws
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        cmp     w24, #0x2c          // ','
+        b.eq    aav_comma
+        cmp     w24, #0x5d          // ']'
+        b.ne    err_at_pos
+        add     x21, x21, #1
+        ldr     w26, [x22, #-4]!
+        b       after_value
+aav_comma:
+        add     x21, x21, #1
+        b       parse_value
+
+obj_after_value:
+        bl      skip_ws
+        cmp     x21, x20
+        b.hs    err_at_pos
+        ldrb    w24, [x21]
+        cmp     w24, #0x2c          // ','
+        b.eq    oav_comma
+        cmp     w24, #0x7d          // '}'
+        b.ne    err_at_pos
+        add     x21, x21, #1
+        ldr     w26, [x22, #-4]!
+        b       after_value
+oav_comma:
+        add     x21, x21, #1
+        b       obj_key
+
+// output
+print_ok:
+        mov     x0, #1
+        adrp    x1, okmsg
+        add     x1, x1, :lo12:okmsg
+        mov     x2, #3
+        mov     x8, #SYS_WRITE
+        svc     #0
+        mov     x0, #0
+        mov     x8, #SYS_EXITGRP
+        svc     #0
+
+err_at_pos:
+        sub     x25, x21, x19       // byte offset
+        adrp    x24, digbuf
+        add     x24, x24, :lo12:digbuf
+        mov     x27, #10
+        add     x26, x24, #5
+        mov     w23, #0
+dig_loop:
+        udiv    x28, x25, x27
+        msub    x25, x28, x27, x25
+        add     w29, w25, #0x30
+        strb    w29, [x26, #-1]!
+        add     w23, w23, #1
+        mov     x25, x28
+        cbnz    x25, dig_loop
+        mov     x0, #1
+        adrp    x1, errmsg
+        add     x1, x1, :lo12:errmsg
+        mov     x2, #9
+        mov     x8, #SYS_WRITE
+        svc     #0
+        mov     x0, #1
+        mov     x1, x26
+        mov     x2, x23
+        mov     x8, #SYS_WRITE
+        svc     #0
+        mov     x0, #1
+        adrp    x1, nlmsg
+        add     x1, x1, :lo12:nlmsg
+        mov     x2, #1
+        mov     x8, #SYS_WRITE
+        svc     #0
+        mov     x0, #1
+        mov     x8, #SYS_EXITGRP
+        svc     #0
+
+.section .rodata
+okmsg:  .ascii  "ok\n"
+errmsg: .ascii  "error at "
+nlmsg:  .byte   10
+
+.bss
+.balign 8
+buf:
+        .zero   65537
+buf_end:
+stacks:
+        .zero   4000
+digbuf:
+        .zero   8

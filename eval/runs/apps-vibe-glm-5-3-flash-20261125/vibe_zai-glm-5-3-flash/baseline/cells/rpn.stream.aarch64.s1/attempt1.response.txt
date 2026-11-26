@@ -1,0 +1,1494 @@
+The user wants a complete AArch64 assembly program. Let me write this carefully, then ideally test it. I have a bash tool and can write files. Let me check if I can assemble with `as`/`gcc` for aarch64 — probably the sandbox is x86_64, but maybe qemu-aarch64 is available. Let me check.
+
+Let me plan the program:
+
+- Read entire stdin into a buffer (65536+ bytes; reads may return fewer, loop until 0). Buffer size: input at most 65536 bytes — but to be safe, allow more? Spec says at most 65536 bytes. I'll allocate 65536+16 or just read up to full capacity repeatedly; if input exceeds buffer... spec guarantees max 65536, so buffer of 65536 is enough. But careful: read until 0. If input exactly 65536, fine. I'll use a 70000-byte buffer for safety? .bss at most 1 MiB total. Fine.
+
+- Process line by line. For each line: tokenize, evaluate.
+
+Stack of signed 64-bit integers: line up to 1000 bytes → at most 500 tokens (each token min length 1). RPN stack depth max ~250. Use .bss array of, say, 512 quads.
+
+Parsing numbers: optional '-', then 1..18 digits. 19 or more digits invalid. Value fits in 64 bits? 18 digits max → up to 999999999999999999 < 2^63, fits. Accumulate: val = val*10 + digit. Use unsigned accumulation; max 999999999999999999 fits.
+
+But negation: -999999999999999999 also fits. So accumulate positive, negate if '-'.
+
+Operators: pop b then a, compute a op b.
+
+Division truncated toward zero, remainder with sign of a. AArch64 `sdiv`: division of INT64_MIN by -1 gives INT64_MIN (wraps), remainder via msub. Need to check for a==INT64_MIN && b==-1 → error. b==0 → error.
+
+sdiv truncates toward zero. Remainder: r = a - (a/b)*b using msub. That gives the C semantics automatically.
+
+Output: convert to decimal signed. Handle INT64_MIN: negation overflows. Standard trick: treat as unsigned, or compute using unsigned div. I'll do: if negative, print '-', then convert unsigned absolute value: for INT64_MIN, abs as unsigned is 0x8000000000000000; do udiv/msub based unsigned conversion.
+
+Evaluation errors: after error, output "error\n", skip rest of line, continue.
+
+Overflow on +,-,* wraps mod 2^64 — just use adds/subs/mul.
+
+Tokens: separators space and tab only. Token is maximal run of other bytes. Validate:
+- if token is single char and in {+,-,*,/,%} → operator. But `-` alone is the subtraction operator; `-5` is a literal. `+5` invalid.
+- else integer literal: optional single leading '-', then 1..18 digits. Note: a token like `-` (just a minus) is the operator. A token with more chars: if starts with '-', rest must be 1..18 digits.
+
+Parsing per line: scan tokens; process each as we go (we can evaluate on the fly since it's RPN — no need to store tokens). But error handling: on first error, print "error\n" and skip to next newline. Processing on the fly works: we parse token by token; when a token is invalid or op fails, flag error, print error, skip rest of line.
+
+Careful: invalid token detection must happen even if we're skipping? No — after error we ignore rest of line. And error occurs at first bad token anyway since we process left to right. On-the-fly works.
+
+Structure:
+
+main loop: iterate over buffer bytes.
+- lineStart pointer. Find end of line (newline or EOF).
+- For each line: process tokens.
+
+Let me write pseudocode:
+
+```
+// state: input buffer ptr in x20 (current pos), x21 = end ptr
+// error flag, rpn stack pointer
+
+process program:
+  x20 = buf; x21 = buf + len
+  while x20 < x21:
+    // process one line starting at x20
+    print nothing yet
+    x22 = 0 // error flag
+    sp_rpn = stack_base; sp_rpn_count = 0
+    loop tokens:
+      skip separators (space, tab)
+      if at newline or end -> line done
+      parse token: tokenStart = p; scan until separator or newline or end
+      classify token:
+        len = p - tokenStart
+        if len == 1 and char in "+-*/%": operator
+        else: literal check
+      if operator:
+        if count < 2 -> error
+        pop b, pop a; if op is / or %: check b==0, a==MIN && b==-1 -> error
+        compute, push
+      if literal:
+        if invalid -> error
+        push value
+      if error: print "error\n"; break to next line
+    if no error: if count != 1 -> error print; else print number
+    advance x20 past newline (if at newline, x20++)
+```
+
+Wait: "after the last token, the stack does not hold exactly one value (this includes a line with no tokens)". So no tokens at all → error. Good.
+
+Edge: line with tokens but then error already flagged mid-line — we print error and skip rest. Only print once.
+
+Number validation details:
+- token chars: c0..c(n-1).
+- if c0 == '-': digits start at 1, numDigits = len-1; else numDigits = len, no neg.
+- numDigits must be >= 1 and <= 18.
+- all chars must be '0'-'9'.
+- accumulate value = (value*10 + digit).
+- if neg: value = 0 - value (wraps fine since magnitude <= 999999999999999999).
+
+Note: "-" alone handled as operator first (len==1). So literal parse sees len>=1; if c0=='-' and len==1... that can't happen since len==1 with '-' is operator. OK in the else branch.
+
+Actually "-" alone is operator — handled. What about len==1 c0=='-' → operator branch takes it first. Good.
+
+Division: sdiv x, a, b. Check b==0 → error. Check a == INT64_MIN (0x8000000000000000) && b == -1 → error. Then q = sdiv; r = a - q*b (msub).
+
+Signed conversion to decimal:
+- if val < 0: output '-', uval = 0 - val as unsigned (for INT64_MIN this gives 2^63, correct unsigned magnitude).
+- convert uval unsigned to decimal: digits via udiv by 10 / msub remainder.
+
+udiv: unsigned division by 10, msub for remainder.
+
+Output buffering: use a small output buffer in .bss, flush with write when full or at end. Actually simpler: build each line's output in a buffer and write directly. Output per line max ~20 chars + newline. Could write per line directly with write syscall — many syscalls but fine (50M instruction limit; syscalls... each write is fine). Number of lines at most 65536/1 ≈ 65536 lines, each with one write — fine. But maybe easier to buffer and flush when buffer near full to reduce syscalls. Either works. I'll use an output buffer of e.g. 4096 and flush when fewer than 32 bytes free, plus flush at end. Simple.
+
+Input buffer: read into .bss buf of 65536 bytes, loop read until 0. Append at offset; read may return partial. Total at most 65536 per spec. I'll allocate 65536. If it exceeds, read returns more than buffer? We request min(buffer_remaining). If input exactly 65536 it fills exactly. If hypothetically more, we'd never request more than buffer size so it'd just be truncated... Actually after buffer full, remaining=0, read(0, buf, 0) returns 0 → ends. Fine, but spec guarantees ≤65536.
+
+RPN stack: array of 512 quads (line ≤1000 bytes → max 1000 tokens of 1 char... wait, tokens 1 char + separator each: max 500 tokens. Stack depth max ~250 (e.g., 250 literals then operators). 512 entries plenty. Actually max tokens = 500 (each token min 1 char + 1 separator = 2 bytes per token; 1000/2=500). All could be literals → stack depth 500. Allocate 1024 entries to be safe.
+
+Registers plan:
+
+- x19: current input pointer (scan position for line processing)
+- x20: end of input pointer
+- x21: base of input buffer (maybe not needed beyond end)
+- x22: line's output already-error? Actually compute per line.
+
+Let me be careful and write it as clean subroutines. Since no libc, I write my own call/ret within .text — that's fine (x30 works for internal calls via bl).
+
+Subroutines:
+- `out_flush`: write out_buf[..out_len] to fd 1; reset out_len.
+- `out_byte`: append byte in w0 to out_buf; flush if full.
+- `print_num`: takes x0 signed value; appends decimal + newline. Uses stack frame; needs x29/x30 save (stp x29,x30). I'll save callee-saved regs I use (x19-x28) in prologue.
+- `eval_line`: processes one line from x19 (start), up to newline/end; returns updated position or handles advancing; uses print routines on error/completion.
+
+Maybe simpler to not use subroutines for token classification and inline it, using local labels. But `1:` local labels with many blocks get messy; I'll use named labels with unique names.
+
+Let me write the code.
+
+```
+// rpn: RPN evaluator, AArch64, no libc
+
+    .bss
+    .align 3
+in_buf:     .zero 65536
+rpn_stack:  .zero 8192        // 1024 entries
+out_buf:    .zero 8192
+out_len:    is a variable -> keep in register instead? .bss labels fine; but I'll keep out_len in a register (x26) to avoid load/store churn. Actually simpler to keep as memory? Registers are fine: x26 = out_len.
+```
+
+Hmm, subroutines clobber registers; I'll fix register conventions:
+
+Globals across subroutines (callee-saved conventions — I'll just preserve them in prologue/epilogue):
+- x19: current input ptr
+- x20: input end ptr
+
+Subroutine local registers get saved.
+
+Let me write:
+
+```
+_start:
+    // read all input
+    adrp x0, in_buf
+    add x19, x0, :lo12:in_buf   // hmm let me directly compute
+```
+
+Actually: `adr x19, in_buf` works if within 1MiB — everything is in same image, fine. Use `adr` for simplicity. But .bss addressing with adrp+add is safer. I'll use adrp/add pairs to be safe.
+
+Read loop:
+
+```
+_start:
+    adrp x19, in_buf
+    add  x19, x19, :lo12:in_buf
+    mov  x20, x19            // write ptr
+    mov  x21, x19            // buf base
+    add  x22, x19, #65536    // buf end
+rread:
+    sub  x0, x22, x20        // remaining
+    cbz  x0, rdone           // buffer full (shouldn't happen per spec) -> treat as done
+    mov  w0, #0              // fd 0... wait need fd 0
+```
+
+Careful: read args: fd=0 → x0=0, buf=x1, count=x2. So:
+
+```
+rread:
+    sub  x2, x22, x20
+    cbz  x2, input_done
+    mov  x0, #0
+    mov  x1, x20
+    mov  x8, #63
+    svc  #0
+    // x0 = bytes read or error. Spec: any other syscall number or fd stops program; but read errors on fd 0... fd 0 is valid. If negative (error)? Assume not; or treat <=0 as done. Treat x0 <= 0 as EOF.
+    cbz  x0, input_done     // EOF
+    // hmm, negative read result? spec doesn't mention; fd 0 read failing... assume won't happen. But cbz only catches 0. A negative would be huge unsigned... Then we'd add it to x20 -> overflow. Let me compare with <=0: use adds? Simpler: cmp? x0 signed < 0: tbnz x0, 63. I'll check tbnz x0, #63, input_done.
+    add  x20, x20, x0
+    b    rread
+input_done:
+    mov  x22, x20           // x22 = input end
+    adrp x19, in_buf
+    add  x19, x19, :lo12:in_buf
+```
+
+Then main loop:
+
+```
+line_loop:
+    cmp  x19, x22
+    b.hs done_all
+    bl   eval_line
+    b    line_loop
+done_all:
+    // flush output
+    bl   out_flush
+    mov  x0, #0
+    mov  x8, #94
+    svc  #0
+```
+
+eval_line: processes line starting at x19; stops after consuming the terminating newline (x19 advanced past it) or at x22.
+Registers:
+- x19: current ptr (global input pos)
+- x22: input end (global)
+- x20: sp of rpn stack (points one past top) — hold in x20
+- x21: error flag (0/1)
+- x23, x24, x25, x26: temporaries
+- Preserve x19..x22? bl to print_num/out_byte must preserve x19,x20(rpn sp),x21,x22. I'll have print subroutines save/restore x19-x22? Hmm; print_num uses its own temporaries (x23-x26 + stack). Let's set conventions:
+  - Callee-saved across my subroutines: x19, x20, x21, x22, x25(out_len), x27(out_buf), x28(rpn_stack base)? Let me define:
+  - x25 = out_len (current count in out buffer)
+  - x26 = out_buf base
+  - x27, x28 free? Let me define fixed assignments to reduce spills:
+
+Actually I'll keep it simple: eval_line saves x19-x28 it uses; helper subroutines save x19-x22, x25, x26.
+
+Let me write eval_line:
+
+```
+// x19 = line start; on return x19 = position after newline (or at x22)
+eval_line:
+    stp x29, x30, [sp, #-64]!
+    mov x29, sp
+    stp x20, x21, [sp, #16]
+    stp x22, x25, [sp, #32]
+
+    adrp x20, rpn_stack
+    add  x20, x20, :lo12:rpn_stack   // stack ptr, empty
+    mov  x21, #0                     // error flag
+el_scan:
+    // skip separators
+    ldrb w23, [x19]
+    cmp  w23, #' '
+    b.eq el_sep
+    cmp  w23, #9
+    b.eq el_sep
+    // token start at x19
+    // find token end
+    mov  x24, x19        // token start
+el_tokloop:
+    ldrb w23, [x19]
+    cmp  w23, #' '
+    b.eq el_tokend
+    cmp  w23, #9
+    b.eq el_tokend
+    cmp  w23, #10
+    b.eq el_tokend
+    cmp  x19, x22
+    b.eq el_tokend     // careful ordering: must check end before loading? ldrb at x19==x22 reads out of buffer!
+```
+
+Careful: end-of-input check must come before load. Reorder:
+
+```
+el_tokloop:
+    cmp  x19, x22
+    b.eq el_tokend
+    ldrb w23, [x19]
+    ...
+    add x19, x19, #1
+    b el_tokloop
+```
+
+But same issue for el_scan: skipping separators also needs end check first:
+
+```
+el_scan:
+    cmp  x19, x22
+    b.hs el_line_end      // no more tokens
+    ldrb w23, [x19]
+    cmp w23, #' '
+    b.eq el_skip1
+    cmp w23, #9
+    b.eq el_skip1
+    // token found
+    mov x24, x19
+el_tokloop:
+    add x19, x19, #1    // hmm manage increments
+```
+
+Let me restructure: token loop:
+
+```
+    mov x24, x19           // token start
+el_tokloop:
+    cmp  x19, x22
+    b.hs el_tokend
+    ldrb w23, [x19]
+    cmp  w23, #' '
+    b.eq el_tokend
+    cmp  w23, #9
+    b.eq el_tokend
+    cmp  w23, #10
+    b.eq el_tokend
+    add  x19, x19, #1
+    b    el_tokloop
+el_tokend:
+    // x24..x19(excl) = token; check operator single char
+    sub  x23, x19, x24    // len
+    cmp  x23, #1
+    b.ne el_check_lit
+    ldrb w25, [x24]
+    // is it operator?
+    cmp  w25, #'+'
+    b.eq el_op
+    cmp  w25, #'-'
+    b.eq el_op
+    cmp  w25, #'*'
+    b.eq el_op
+    cmp  w25, #'/'
+    b.eq el_op
+    cmp  w25, #'%'
+    b.eq el_op
+    // else invalid single char -> literal check will fail anyway
+    // falls to literal check (will fail) -> error. OK: single char digit handled by literal path.
+el_check_lit:
+    // parse literal: token [x24, x19)
+    mov  x25, x24
+    mov  x26, #0          // value
+    mov  x22, #0          // neg flag -- wait x22 holds input end! Conflict.
+```
+
+Register conflict. Let me rebalance: keep input end in a callee-saved register that helpers preserve, and use others. Registers I need in eval_line:
+- x19: ptr (input pos)
+- x20: rpn stack ptr
+- x21: error flag
+- x22: input end
+- x23, x24, x25, x26: temps (x26 used for value)
+
+That's fine — inside eval_line, temps x23-x26 are local. The neg flag can be a temp on stack or reuse... use x27 as neg flag. x27, x28 free too.
+
+```
+el_check_lit:
+    mov  x25, x24        // p
+    mov  x26, #0         // value
+    mov  x27, #0         // neg
+    ldrb w23, [x25]
+    cmp  w23, #'-'
+    b.ne el_lit_loop
+    mov  x27, #1
+    add  x25, x25, #1
+el_lit_loop:
+    cmp  x25, x19
+    b.hs el_lit_done
+    ldrb w23, [x25]
+    sub  w23, w23, #'0'
+    cmp  w23, #9
+    b.hi el_invalid
+    // value = value*10 + d  -- check digit count: up to 18 digits. Count via length: len total (incl minus) = x19-x24; digits = len - neg. Check digits <= 18.
+    mul  x26, x26, x26?  no: mul x26, x26, #10 isn't valid (mul with immediate not allowed). Use: add x26, x26, x26, lsl #2? x*5 then *2. Or mov x28, #10; mul. But x28 free? neg in x27, so x28 free.
+    mov  x28, #10
+    mul  x26, x26, x28
+    add  x26, x26, w23, uxtw  // hmm add extended reg: add x26, x26, w23, uxtw. Valid? AArch64 has add with uxtw extended register. Simpler: add x26, x26, x23 with x23 zero-extended already since ldrb w23 zero-extends to w23 and upper bits of x23? ldrb w23, [x25] zeroes upper 32 bits of x23. So add x26, x26, x23 works.
+    add  x25, x25, #1
+    b    el_lit_loop
+el_lit_done:
+    // digit count check
+    sub  x23, x19, x24
+    sub  x23, x23, x27   // digits count
+    cmp  x23, #18
+    b.hi el_invalid
+    cmp  x23, #0
+    b.eq el_invalid
+    cbnz x27, el_negate
+    b    el_push
+el_negate:
+    neg  x26, x26
+el_push:
+    // check stack overflow (max 1024)
+    // x20 - rpn_stack_base; base address...
+```
+
+Stack overflow: line ≤1000 bytes → max 500 tokens → max 500 items. Stack size 8192 bytes = 1024 entries. Can't overflow (500 < 1024), skip check. Actually worst: 500 tokens all literals = 500 entries < 1024. Safe.
+
+```
+el_push:
+    str  x26, [x20], #8
+    b    el_scan_after
+el_invalid:
+    mov  x21, #1
+    // fall into line end / print error. Careful: after error, skip rest of line.
+    b    el_finish_err
+el_skip1? 
+```
+
+Wait I removed el_scan separator skipping. Let me restructure the main scan loop: after a token is pushed/operated, continue at el_scan (which first checks x19<x22, then loads byte; if separator skip one and loop; if newline → line end).
+
+```
+el_scan:
+    cmp  x19, x22
+    b.hs el_end_of_line
+    ldrb w23, [x19]
+    cmp  w23, #' '
+    b.eq el_adv1
+    cmp  w23, #9
+    b.eq el_adv1
+    cmp  w23, #10
+    b.eq el_end_of_line
+    // token
+    mov  x24, x19
+el_tokloop:
+    ...
+```
+
+After processing token successfully: b el_scan.
+
+el_end_of_line / finish:
+- if error flag: print "error\n"
+- else: stack must hold exactly 1 value → print it; else error.
+
+After finish, advance x19 past newline if x19 < x22 and [x19] == 10. Note: in error case, x19 points wherever we stopped (mid-line). We must skip to newline:
+
+```
+el_finish_err:
+    // print "error\n"
+    // skip rest of line
+el_skip_to_nl:
+    cmp  x19, x22
+    b.hs el_after
+    ldrb w23, [x19]
+    add  x19, x19, #1
+    cmp  w23, #10
+    b.ne el_skip_to_nl
+    b    el_after?  // hmm after newline: x19 already advanced past. good.
+```
+
+Wait: when we hit newline normally (el_end_of_line via el_scan), x19 points AT the newline, not past it. In the error path, skip loop advances past the newline and stops. Let me unify:
+
+```
+el_finish:
+    cbnz x21, el_err
+    // stack count check: need count == 1
+    adrp x23, rpn_stack
+    add  x23, x23, :lo12:rpn_stack
+    add  x23, x23, #? count = (x20 - base)/8
+    subs? 
+    sub  x23, x20, x23     // bytes
+    cmp  x23, #8
+    b.ne el_err
+    ldr  x0, [x20, #-8]
+    bl   print_num
+    b    el_after
+el_err:
+    // print "error\n" via out_byte calls
+    mov  w0, #'e'
+    bl   out_byte
+    mov  w0, #'r'
+    bl   out_byte
+    mov  w0, #'r'
+    bl   out_byte
+    mov  w0, #'o'
+    bl   out_byte
+    mov  w0, #'r'
+    bl   out_byte
+    mov  w0, #10
+    bl   out_byte
+el_skip_to_nl:
+    cmp  x19, x22
+    b.hs el_after
+    ldrb w23, [x19]
+    add  x19, x19, #1
+    cmp  w23, #10
+    b.ne el_skip_to_nl
+el_after:
+    ldp x22, x25, [sp, #32]
+    ldp x20, x21, [sp, #16]
+    ldp x29, x30, [sp], #64
+    ret
+```
+
+Wait: but error was detected in two ways: token invalid (flag set, jump to el_finish_err) — note that after setting flag, we must skip to newline and print error. Also operator error cases: op with <2 values, div by zero, overflow INT_MIN/-1 → set flag, jump to el_finish_err.
+
+Hmm wait — in normal (non-error) end-of-line, we consumed nothing extra; x19 points at newline or x22. That's fine: next line start handled by el_scan next call (line_loop calls eval_line; el_scan skips nothing... wait el_scan at line start: if byte is separator (space/tab), skips them; if newline → end of line with zero tokens → error. Good — empty line: el_scan sees newline immediately → el_finish with count=0 → error. 
+
+But careful: normal el_finish: line ended at newline; x19 at newline. Next call to eval_line starts with el_scan seeing the newline → empty line → error. Correct.
+
+Also line ending at x22 (EOF without newline): next check x19 >= x22 → done_all. Correct.
+
+Operators implementation:
+
+```
+el_op:
+    // w25 = op char
+    // check stack has >= 2
+    // rpn stack ptr x20; count = (x20 - base)/8. Check x20 - base >= 16.
+    adrp x23, rpn_stack
+    add  x23, x23, :lo12:rpn_stack
+    sub  x23, x20, x23
+    cmp  x23, #16
+    b.lo el_operr
+    ldr  x24, [x20, #-8]!   // b (pre-index: x20 -= 8, load)
+    ldr  x23, [x20, #-8]    // a (x20 now at... after pre-index x20 points at b; load a from x20-8)
+    mov  x26, x20           // save new sp in temp? x26 free here? x26 holds value in literal path but op path separate. Yes free.
+```
+
+Hmm wait: pre-index load: `ldr x24, [x20, #-8]!` sets x20 = x20-8 and loads from that address. Then `ldr x23, [x20, #-8]` loads a (non-destructive). We want to pop two: final sp = original - 16. Then push result: sp = original - 8. So:
+
+```
+    ldr  x24, [x20, #-8]!   // b, sp now points at b's slot
+    ldr  x23, [x20, #-8]    // a
+    // w25 = op
+    cmp  w25, #'+'
+    b.eq el_add
+    cmp  w25, #'-'
+    b.eq el_sub
+    cmp  w25, #'*'
+    b.eq el_mul
+    cmp  w25, #'/'
+    b.eq el_div
+    // else '%'
+el_div:
+    cbz  x24, el_operr
+    mov  x27, #1
+    mvn  x27, x27   // x27 = -1
+    cmp  x23, #-9223372036854775808... 
+```
+
+Immediate range: movz/movk needed. Compare a == INT64_MIN: mov x28, #0x8000000000000000 needs movz+movk, or use `mov x28, #0x8000000000000000`? GNU as accepts mov with big constants? `mov x28, 0x8000000000000000` — as may accept as movz/movk pair? Actually `mov` with arbitrary 64-bit constant: GNU as will synthesize via movz/movk (it accepts wide constants for mov to 64-bit regs, generating movz+movk). Hmm, I believe GNU as accepts `mov x0, #0x8000000000000000` and encodes movz+movk... Let me be safe: use `movz x28, #0x8000, lsl #48`. That gives 0x8000000000000000. 
+
+Actually let me verify: movz with lsl #48: movz x28, #0x8000, lsl #48 → value 0x8000 << 48 = 0x8000_0000_0000_0000. Yes.
+
+Simpler check for a == INT64_MIN && b == -1: INT64_MIN / -1 overflow. Check: cmp x23 (a) with INT64_MIN and x24 (b) with -1. Alternative: check b == -1 and a == INT64_MIN. Could also detect via: since sdiv truncates, INT64_MIN/-1 would produce INT64_MIN and remainder 0 — but spec says it's an error. So explicit check.
+
+```
+el_div:
+    cbz  x24, el_operr
+    // check INT64_MIN / -1
+    movz x27, #0x8000, lsl #48
+    cmp  x23, x27
+    b.ne el_div_ok1
+    // a == INT64_MIN; check b == -1
+    movn x27, #0
+    cmp  x24, x27
+    b.eq el_operr
+el_div_ok1:
+    sdiv x27, x23, x24
+    b    el_op_push
+el_mod:
+    cbz  x24, el_operr
+    movz x27, #0x8000, lsl #48
+    cmp  x23, x27
+    b.ne el_mod_ok1
+    movn x27, #0
+    cmp  x24, x27
+    b.eq el_operr
+el_mod_ok1:
+    sdiv x27, x23, x24
+    msub x27, x27, x24, x23
+el_op_push:
+    str  x27, [x20]        // result replaces b's slot; x20 points at b slot
+    b    el_scan
+el_add:
+    adds x27, x23, x24
+    b    el_op_push
+el_sub:
+    subs x27, x23, x24
+    b    el_op_push
+el_mul:
+    mul  x27, x23, x24
+    b    el_op_push
+el_operr:
+    mov  x21, #1
+    b    el_skip_to_nl_x? 
+```
+
+Wait — careful: error path must print error and skip to newline. I had el_finish_err for that... but the flag path: set flag then b to skip-to-nl + print. Let me have el_finish_err do: print error, skip to nl. And token-invalid path sets flag and branches to el_finish (which prints error if flag). Simpler: op error branches directly to el_finish_err (print error + skip). Token invalid sets x21 flag and goes to el_scan? No — invalid→ error immediately. Since any invalid token is an error, and subsequent tokens are ignored, we can just branch to el_finish_err directly. Actually the flag isn't needed at all except to make el_finish print error vs value. Let me keep flag but simplify: on invalid token → b el_finish_err (which prints and skips). But el_finish might also be reached normally with count != 1 → error. So:
+
+Wait, but there's a subtlety: if error occurs, we should not continue processing tokens of the line (we don't — we branch away). And error printed once.
+
+Let me restructure without flag:
+
+- End of line reached normally (via el_scan seeing newline or x22): check count==1 → print value else error-skip. But skip-to-nl in this case: nothing to skip — we're at newline already. So the skip loop handles it (first byte is newline → advance past, exit loop).
+- Invalid token → print error, skip to nl.
+- Op error → print error, skip to nl.
+
+So all error paths: print "error\n" then skip until newline consumed (or x22). Unified:
+
+```
+el_error:
+    print "error\n"
+el_skipnl:
+    cmp x19, x22
+    b.hs el_after
+    ldrb w23, [x19]
+    add x19, x19, #1
+    cmp w23, #10
+    b.ne el_skipnl
+    b el_after
+el_eol_ok:
+    // count check
+    if count != 1 → b el_skipnl (without printing error!? No — count!=1 is an error → must print error) → b el_error
+    else print value → el_after
+```
+
+careful: when count != 1, we must print "error\n" then skip. So branch to el_error. And when value printed → el_after (skip nothing; we're at newline or x22; the normal path just leaves x19 at newline — the newline itself is consumed by... wait!
+
+Hmm. Normally after processing all tokens, el_scan sees newline → el_end_of_line → el_finish → print value. x19 is at the newline. Then eval_line returns; line_loop calls eval_line again → new line starts at the newline → el_scan sees newline → empty line → error! WRONG.
+
+Need to consume the newline at normal end of line. So el_finish: if value/error printed, then consume the newline if present:
+
+```
+el_after:
+    // consume newline if at one
+    cmp x19, x22
+    b.hs el_ret?
+    ldrb w23, [x19]
+    cmp w23, #10
+    b.ne el_ret
+    add x19, x19, #1
+el_ret:
+    restore, ret
+```
+
+And the skip-after-error loop already consumes the newline. So both paths converge at el_after which handles the EOF-no-newline case. Good.
+
+Also note the "skip after error" loop: it consumes everything up to and including first newline. Correct: "After an error the rest of that line is ignored and evaluation continues with the next line."
+
+One more subtlety in el_scan: when we detect newline in el_scan, we go to el_eol (finish). When x19 >= x22, also el_eol. Fine.
+
+Now: eat empty line case works (error).
+
+Token classification order issue: single non-operator char, e.g. '5', must go to literal path (valid); 'x' → literal path fails → error. In my code above, single char not matching operators falls into el_check_lit which handles it. Good.
+
+Now `out_byte`: appends byte (w0) to out_buf at index x25 (out_len), flush when full.
+
+```
+out_byte:
+    stp x29, x30, [sp, #-16]!
+    // preserve x23? out_byte uses... minimal regs. buf base in register x26 — but x26 used by callers! eval_line uses x26 for value. So out_byte must save x26 and use it, or use memory. Let me have out_byte save/restore x22-x26? Simpler: out_byte saves x23, x24, x25? No — out_len lives in x25 persistently across eval_line. Plan: x25 = out_len globally; out_byte uses counter in x25, must update it. Let out_byte: save x0? w0 is input arg. 
+
+out_byte:
+    stp x29, x30, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!   // temp save
+    // out_buf base: keep in x24 permanently? conflicts with eval_line temps which don't span bl calls... eval_line temps x23/x24 are dead across bl out_byte. If out_byte clobbers x23,x24 — must not clobber x25, x19-x22 (they hold live state across bl calls: x19, x20, x21?, x22).
+```
+
+Across bl out_byte / print_num in eval_line: live values are x19 (ptr), x22 (end), x20 (rpn sp at el_finish — but not across bl to print_num? At el_finish: count check uses x20, then value loaded to x0, then bl print_num; print_num may clobber x20 if we let it — fine if eval_line doesn't need x20 after). At el_error: x19 live across out_byte calls. So contract: out_byte and print_num must preserve x19, x20, x21, x22. They may clobber x23-x28.
+
+out_byte implementation:
+- x26 = out_buf base (loaded once at start in _start, but must be preserved by eval_line's prologue... eval_line saves x20,x21,x22,x25 — I need to save x26 too if eval_line uses x26. eval_line does use x26 (value). And out_byte uses x26 as buf base. So have eval_line save/restore x26, and out_byte save/restore whatever globals... x26 is set in _start and used in out_byte. eval_line clobbers x26, so eval_line must save/restore x26. And out_byte preserves x25.
+
+Alternatively load out_buf base in out_byte via adrp each time — simpler and cheap. Let me do that:
+
+```
+out_byte:
+    stp x29, x30, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    adrp x24, out_buf
+    add  x24, x24, :lo12:out_buf
+    add  x24, x24, x25        // x25 = out_len (argument/global; preserved by caller)
+    strb w0, [x24]
+    add  x25, x25, #1
+    cmp  x25, #8192
+    b.ne ob_done
+    // flush: need to preserve x25? out_flush resets x25. But x25 live? After flush, x25=0 which is the new global. Fine.
+    mov  x0, #1
+    mov  x1, x24... wait base of buf: x24 is base + len... base = x24 - x25(old). Recompute: adrp/add base again.
+```
+
+Let me write out_flush:
+
+```
+out_flush:
+    stp x29, x30, [sp, #-16]!
+    cbz x25, of_done
+    adrp x1, out_buf
+    add  x1, x1, :lo12:out_buf
+    mov  x0, #1
+    mov  x2, x25
+    mov  x8, #64
+    svc  #0
+    mov  x25, #0
+of_done:
+    ldp x29, x30, [sp], #16
+    ret
+```
+
+out_flush preserves x19,x20,x21,x22 (doesn't touch them) and sets x25=0. Good.
+
+out_byte:
+
+```
+out_byte:                 // w0 = byte
+    stp x29, x30, [sp, #-48]!
+    stp x23, x24, [sp, #16]
+    stp x25, x26, [sp, #32]   // hmm x25 must be updated globally... 
+```
+
+out_byte updates x25 as global (out_len). If I store x25 on stack and modify it, I need the update to persist. Store updated value back:
+
+Actually simpler: out_byte:
+- preserve x23,x24,x26 (not x25 — it updates it, that's the point).
+
+```
+out_byte:
+    // w0 = byte; x25 = out_len (modified)
+    stp x29, x30, [sp, #-32]!
+    stp x23, x24, [sp, #16]
+    cbz x25, ob_store? no, x25 can be any value 0..8191.
+    adrp x24, out_buf
+    add  x24, x24, :lo12:out_buf
+    add  x23, x24, x25
+    strb w0, [x23]
+    add  x25, x25, #1
+    cmp  x25, #8192
+    b.lo ob_done
+    // flush
+    mov  x0, #1
+    mov  x1, x24
+    mov  x2, x25
+    mov  x8, #64
+    svc  #0
+    mov  x25, #0
+ob_done:
+    ldp x23, x24, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
+```
+
+x25 must be kept in a register also in eval_line; eval_line must preserve x25 across its body and bl calls — out_byte preserves x25's *role* by updating it. eval_line restores... wait eval_line doesn't modify x25 except through out_byte. eval_line uses x25 as temp (pointer p in literal path)! Conflict: x25 is both out_len global and eval_line temp. In the literal path, bl out_byte isn't called, so x25 temp is fine (no out_byte calls during literal parsing/push). During error printing (el_error), out_byte called repeatedly with x25 as out_len — eval_line must not treat x25 as temp then. In el_error path I don't use temps. OK.
+
+But eval_line prologue: does it need to save x25? If eval_line uses x25 as temp, and returns with x25 modified (e.g., line after literal push, x25 = p), then x25 (out_len) is corrupted! Must save/restore x25 in eval_line prologue/epilogue, OR keep x25 only when calling out functions... Simplest: eval_line saves x25 in prologue and restores in epilogue. But then modifications to out_len made by out_byte would be undone at eval_line return! No wait — out_byte modifies x25 register itself; stack save of x25 happened at eval_line entry (before any out_byte calls), so restoring brings back the old (stale) out_len. BROKEN.
+
+Fix: eval_line must not save x25; instead eval_line must treat x25 as live global (out_len) and not clobber it around bl out_byte calls, and at return leave x25 correct. Use different temp registers in eval_line: x23, x24, x26, x27, x28 — enough temps (5). Avoid x25 entirely as temp in eval_line.
+
+Similarly print_num: takes x0 value; uses temps; must preserve x19,x20,x22 and x25 (except appropriately — print_num calls out_byte which updates x25 fine). print_num must preserve x19..x22? x20 (rpn sp) not needed after? In el_finish: ldr x0; bl print_num; then el_after; el_after uses x19, x22 only. So print_num must preserve x19, x22 at least; preserve all of x19-x22 for safety. May clobber x23-x28.
+
+print_num implementation:
+
+```
+print_num:               // x0 = signed value
+    stp x29, x30, [sp, #-64]!
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+    // if x0 < 0: output '-', x0 = 0 - x0 (unsigned magnitude)
+    tbnz x0, #63, pn_neg
+    b pn_convert
+pn_neg:
+    mov w23, #'-'
+    bl? no wait — bl would clobber x30. We're in a subroutine; calling out_byte: bl out_byte sets x30. x29/x30 saved in prologue; but bl inside clobbers x30 — fine, prologue saved return address. But after bl out_byte, we continue — fine.
+    bl out_byte  -- need w0 = '-' first; do mov w0, #'-' ; bl out_byte.
+    neg x0, x0    // careful: neg of INT64_MIN gives 0x8000... correct unsigned magnitude. neg x0, x0 = 0 - x0 mod 2^64. Yes.
+pn_convert:
+    // x0 unsigned; produce digits into a small local buffer on stack, or compute length and fill backwards.
+    // stack approach: sp currently lowered by 64; digits at [sp, #?]. We already allocated 64 bytes: 16 (x29,x30) + 16 (x19,x20) + 16 (x21,x22) + 16 (x23,x24) = 64. Need digit space: max 20 digits (unsigned max 18446744073709551615 = 20 digits). Allocate more: prologue #-96, store pairs at 16,32,48,64, digits at [sp,#64..#79]? 20+ digits... let me allocate 128 bytes: saves at 0(x29,x30), 16(x19,x20), 32(x21,x22), 48(x23,x24); digit buffer at [sp, #64], 32 bytes (top 20 digits need 20 bytes + maybe sign in register). 
+    mov x23, sp? careful with sp-relative stores; keep frame pointer... We have x29=sp. Use x29-relative? Actually simpler: use x24 as pointer into [sp+64...] region? Store digits from the end.
+
+Alternative classic: compute into a temp buffer in .bss! Add a small scratch buffer to .bss (e.g., 32 bytes), no reentrancy issues (print_num not reentrant). 
+
+pn_scratch in .bss, 32 bytes.
+    adrp x24, pn_scratch
+    add x24, x24, :lo12:pn_scratch
+    add x24, x24, #31   // point at last byte; we'll fill backward.
+    // x25 = digit count (temp? No! x25 is out_len global!). Use x23 as count? x23 used for '-' already consumed. Use x28.
+    mov x28, #0
+pn_loop:
+    mov x27, #10
+    udiv x26, x0, x27
+    msub x27, x26, x27, x0   // remainder
+    add w27, w27, #'0'
+    sub x24, x24, #1
+    strb w27, [x24, #1]   // hmm: let me pre-point x24 at pn_scratch+31 and store at post-index... simpler: strb w27, [x24], #-1 (post-decrement store: stores at x24 then x24 -=1). Post-index store with negative offset: AArch64 allows post-index with #up to -255? post-index signed offset 9-bit. `strb w27, [x24], #-1` valid.
+    add x28, x28, #1
+    mov x0, x26
+    cbnz x0, pn_loop
+    // now output '-' already printed if neg; digits at x24+1, count x28
+    // if sign printed already? Print digits via loop of out_byte.
+    mov x26? x28 count...
+pn_outloop:
+    ldrb w0, [x24], #1
+    bl out_byte
+    subs x28, x28, #1
+    b.ne pn_outloop
+    mov w0, #10
+    bl out_byte
+    restore x19-x22, x23, x24 (x26, x27 clobbered fine)
+    ret
+```
+
+Wait out_byte preserves x23,x24 but I use x24 as pointer across bl out_byte — good, out_byte preserves x23, x24. And x28 count — out_byte preserves x28? out_byte as written saves x23,x24 only; add x28 save? It doesn't touch x28 — but wait out_byte must not clobber x28. It doesn't. And x26, x27 also untouched by out_byte. But print_num uses x26, x27 in pn_loop before out_byte calls; check out_byte doesn't clobber: out_byte uses adrp into x24, add x23... it clobbers x23, x24 — saved. OK.
+
+But careful in pn_outloop: ldrb w0, [x24], #1 then bl out_byte; out_byte preserves x24, x28. Good.
+
+Sign handling: print '-' before digits, correct order: '-' then digits then '\n'. In pn_neg: set w0='-', bl out_byte, neg x0. Good.
+
+print_num must preserve x19, x20, x21, x22 (used as stated; x20/x21 not actually live at call site but preserve anyway). It clobbers x23, x24, x26, x27, x28 — but check eval_line needs any of those live across bl print_num? At print_num call site: only x19, x22 needed. So OK.
+
+Now the value check at el_finish: count == 1 exactly. count = (x20 - rpn_stack_base). If > 1 or 0 → error.
+
+Also note: x20 (rpn sp) after line processing: tokens could push many values; error mid-line → we skip; x20 not restored but eval_line re-initializes x20 at entry. Good.
+
+One more check: in el_scan I read `ldrb w23, [x19]` after bounds check — good.
+
+Token loop check: before ldrb, compare x19 with x22 — good. After token end, x19 may equal x22 (token ends at EOF). Literal parsing loop: cmp x25, x19 b.hs done — good, no out-of-bounds.
+
+push: str x26, [x20], #8 — valid post-index store.
+
+Operator: `ldr x24, [x20, #-8]!` then `ldr x23, [x20, #-8]` — loads a = the value below top. After op, `str x27, [x20]` stores result at b's slot. Stack: [a, b] with b top. After: [result]. Correct.
+
+Edge: check underflow before popping: count >= 2 → (x20 - base) >= 16. Good.
+
+Division checks before sdiv: b == 0 error; a==MIN && b==-1 error.
+
+For %: same checks (a==MIN, b==-1 → error per spec: "%" ... `/` or `%` has a == INT64_MIN and b == -1 → error). Good.
+
+mul wrapping: mul x27, x23, x24 — wraps mod 2^64. Good. adds/subs with flags don't matter; use add/sub fine (adds to set flags harmless). Use add/sub.
+
+Now negative literal like `-0`: neg → 0. Fine. 18 digits max enforced.
+
+Wait, one thing: token could be longer with digits > 18: error. My check: digits count (minus subtracted) > 18 → error. Also digits==0 → error (e.g. token "-" — but "-" is operator since len==1; token length 1 non-operator handled; what about... token "-" has len 1 → operator. So literal path only sees tokens where len!=1 or non-operator char. If len==1 and digit → literal with 1 digit. Good. Can digits==0 happen? Token like "--3"? len 3, c0='-', digits = 2 chars "--" wait token "--3": len=3, neg=1, remaining chars "-3": first char '-' not digit → el_invalid. Good. No way to get digits==0 in literal path? Token is len>=2 with c0='-' → at least 1 char after '-', if digit → digits>=1... could be '-' followed by separator? Then token len would be 1. So no. But safe check anyway: keep cmp #0 / b.eq el_invalid.
+
+Non-ASCII bytes: any byte != separators/newline/digits/'-' is invalid → error. The comparison `sub w23, w23, #'0'; cmp w23, #9; b.hi` handles it. But watch out: bytes ≥ 0x80: ldrb zero-extends; sub → ≥ 0x81 → hi → invalid. Good.
+
+Now the negative check for tokens starting with '-': also handle token that IS "-"... handled as operator.
+
+Now int parse: 18 digits max value 999999999999999999; accumulation fits in 64 bits (10*99999999999999999 + 9 = 999999999999999999 < 2^63). neg safe.
+
+Output of value: signed decimal. Range: [-2^63, 2^63-1]. print_num handles INT64_MIN via neg to unsigned. udiv by 10 on unsigned 2^63 works.
+
+Output buffer flush: at end flush. Also mid-flight when buffer fills. out_buf 8192; out_byte flushes at 8192 calling write directly. Good.
+
+Hmm: one more thing about out_byte flush inside: I wrote svc write then mov x25,#0. Fine.
+
+exit status 0.
+
+Now also `_start` reading: `mov x8, #63; svc #0`. Result x0: bytes read; check EOF via cbz + negative:
+
+```
+    cbz x0, input_done
+    tbnz x0, #63, input_done
+```
+
+Hmm tbnz x0, #63 — x0 negative (error → shouldn't happen with valid fds per spec, but treat as done... or actually spec says any other fd stops with an error; fd 0 is valid, read on fd 0 — errors unlikely. Treat negative as EOF is fine... but then we might output wrong? Not going to happen in tests presumably. Alternatively treat results ≤ 0 as EOF: cbz catches 0; tbnz catches negative.
+
+Now the "50M instruction limit" and buffer sizes fine.
+
+Line length max 1000 — with error-skip handling no overflow. RPN stack 1024 entries max 500 used. Good.
+
+Let me also double check the example: input `3 4 +\n-7 2 /\n1 +\n\n5 1 2 + 4 * + 3 -` → `7\n-3\nerror\nerror\n14\n`.
+
+Line "3 4 +": push 3, push 4, op + → 7, EOL count 1 → print 7. ✓
+Line "-7 2 /": token "-7" literal (neg, 1 digit) → -7; push 2; op /: a=-7,b=2 → trunc toward zero: -3 (sdiv: -7/2 = -3 in ARM (truncates toward zero)). ✓ print -3.
+Line "1 +": push 1, op + needs 2 → error. ✓
+Line "": error. ✓
+Line "5 1 2 + 4 * + 3 -": 1+2=3; 3*4=12; 5+12=17; 17-3=14. ✓
+
+Now, about `mov w23, #'-'` — GNU as accepts character constants like #'-'? Yes, mov w23, #45 or char literal works in GAS. I'll use ASCII char constants — they're accepted (`movz` fallback? For small immediate, mov immediate). Fine.
+
+Also `mov x28, #10` fine.
+
+Let me now also double-check `mul x26, x26, x28` — mul with register operands fine.
+
+Now write the full code with all details, then test with an AArch64 assembler/qemu if available.
+
+One more subtlety: `.bss` section with `.zero` — need `.section .bss`? Use `.bss` directive? GNU as for aarch64: `.bss` might not be a predefined... Actually `.bss` is a predefined section symbol in GAS. Common practice: `.section .bss`. I'll use `.section .bss` — wait, allowed section directives: `.text`, `.section .rodata`, `.data`, `.bss`. I'll write `.bss` — hmm, in GAS `.bss` works. I'll use `.section .bss` to be safe? That's a `.section` directive which is allowed since it's targeting the allowed sections. The spec says: "Sections: .text (code), .section .rodata (read-only data), .data (initialised writable data), .bss (zero-initialised space...)". I'll use plain `.text` and `.bss` directives. Let me use `.section .rodata` style for strings ("error\n" could be in .rodata and byte-copied, but simpler to output via out_byte calls).
+
+I don't even need rodata. Everything via out_byte.
+
+Let me now write the final assembly.
+
+```
+// rpn - Reverse Polish Notation evaluator
+// AArch64 (ARMv8-A), no libc, no crt
+
+    .text
+    .globl _start
+
+//-register conventions:
+// x19-x22, x25: preserved across subroutines
+// x19: current input pointer
+// x20: rpn stack pointer (eval_line)
+// x21: free/flags
+// x22: input end pointer
+// x25: output buffer length
+
+_start:
+    // read all of stdin into in_buf
+    adrp    x19, in_buf
+    add     x19, x19, :lo12:in_buf
+    adrp    x22, in_buf_end
+    add     x22, x22, :lo12:in_buf_end    // buffer end
+    mov     x20, x19                     // fill pointer
+rd_loop:
+    subs    x2, x22, x20                 // space left
+    b.le    rd_done                      // buffer full -> done (input bounded by spec)
+    mov     x0, #0                       // fd 0
+    mov     x1, x20
+    mov     x8, #63
+    svc     #0
+    cbz     x0, rd_done                  // EOF
+    tbnz    x0, #63, rd_done             // treat error as EOF (defensive)
+    add     x20, x20, x0
+    b       rd_loop
+rd_done:
+    mov     x22, x20                     // actual end of input
+    adrp    x19, in_buf
+    add     x19, x19, :lo12:in_buf
+    // fill output buffer state: out_len = 0 (register x25)
+    mov     x25, #0
+line_loop:
+    cmp     x19, x22
+    b.hs    finish
+    bl      eval_line
+    b       line_loop
+finish:
+    // flush output buffer
+    bl      out_flush        -- wait out_flush uses x25; but also out_flush clobbers nothing else.
+    mov     x0, #0
+    mov     x8, #94
+    svc     #0
+```
+
+x21, x23, x24 etc zero at start — fine.
+
+Now eval_line full:
+
+```
+// x19 = start of line; ends with x19 just past the line's newline (or at input end)
+eval_line:
+    stp     x29, x30, [sp, #-48]!
+    stp     x20, x21, [sp, #16]
+    str     x26, [sp, #32]
+    mov     x29, sp
+
+    adrp    x20, rpn_stack
+    add     x20, x20, :lo12:rpn_stack      // rpn stack pointer (empty)
+
+el_scan:
+    cmp     x19, x22
+    b.hs    el_eol
+    ldrb    w23, [x19]
+    cmp     w23, #' '
+    b.eq    el_adv1
+    cmp     w23, #9
+    b.eq    el_adv1
+    cmp     w23, #10
+    b.eq    el_eol
+    // token starts at x19
+    mov     x24, x19
+el_tokloop:
+    cmp     x19, x22
+    b.hs    el_tokend
+    ldrb    w23, [x19]
+    cmp     w23, #' '
+    b.eq    el_tokend
+    cmp     w23, #9
+    b.eq    el_tokend
+    cmp     w23, #10
+    b.eq    el_tokend
+    add     x19, x19, #1
+    b       el_tokloop
+el_tokend:
+    sub     x23, x19, x24                  // token length
+    cmp     x23, #1
+    b.ne    el_checklit
+    ldrb    w23, [x24]
+    cmp     w23, #'+'
+    b.eq    el_op
+    cmp     w23, #'-'
+    b.eq    el_op
+    cmp     w23, #'*'
+    b.eq    el_op
+    cmp     w23, #'/'
+    b.eq    el_op
+    cmp     w23, #'%'
+    b.eq    el_op
+    // single non-operator char: try literal (a single digit)
+el_checklit:
+    mov     x26, x24                       // p
+    mov     x27, #0                        // negative flag
+    mov     x28, #0                        // value
+    ldrb    w23, [x26]
+    cmp     w23, #'-'
+    b.ne    el_litloop
+    mov     x27, #1
+    add     x26, x26, #1
+el_litloop:
+    cmp     x26, x19
+    b.hs    el_litend
+    ldrb    w23, [x26]
+    sub     w23, w23, #'0'
+    cmp     w23, #9
+    b.hi    el_bad
+    mov     x21, #10         -- x21 free temp here? x21 used as... error flag? I dropped the flag — x21 free. OK but careful: I use x21 as multiplier; fine.
+    mul     x28, x28, x21
+    add     x28, x28, x23                // x23 zero-extended (ldrb into w23)
+    add     x26, x26, #1
+    b       el_litloop
+el_litend:
+    // digit count = (x19 - x24) - neg
+    sub     x23, x19, x24
+    sub     x23, x23, x27
+    cmp     x23, #1
+    b.lo    el_bad
+    cmp     x23, #18
+    b.hi    el_bad
+    cbnz    x27, el_neg
+    b       el_push
+el_neg:
+    neg     x28, x28
+el_push:
+    str     x28, [x20], #8
+    b       el_scan
+el_adv1:
+    add     x19, x19, #1
+    b       el_scan
+
+// operator: w23 = operator char (from single-char token)
+el_op:
+    adrp    x24, rpn_stack
+    add     x24, x24, :lo12:rpn_stack
+    sub     x24, x20, x24
+    cmp     x24, #16
+    b.lo    el_bad            // fewer than 2 values
+    ldr     x26, [x20, #-8]!                // b, pop
+    ldr     x25, [x20, #-8]?? -- NO! x25 is out_len global! Use x27 for a: 
+    ldr     x27, [x20, #-8]                 // a
+    cmp     w23, #'+'
+    b.eq    el_add
+    cmp     w23, #'-'
+    b.eq    el_sub
+    cmp     w23, #'*'
+    b.eq    el_mul
+    cmp     w23, #'/'
+    b.eq    el_div
+    b       el_mod
+el_add:
+    add     x28, x27, x26
+    b       el_pushop
+el_sub:
+    sub     x28, x27, x26
+    b       el_pushop
+el_mul:
+    mul     x28, x27, x26
+    b       el_pushop
+el_div:
+    cbz     x26, el_bad
+    movz    x21, #0x8000, lsl #48
+    cmp     x27, x21
+    b.ne    el_dodiv
+    movn    x21, #0
+    cmp     x26, x21
+    b.eq    el_bad
+el_dodiv:
+    sdiv    x28, x27, x26
+    b       el_pushop
+el_mod:
+    cbz     x26, el_bad
+    movz    x21, #0x8000, lsl #48
+    cmp     x27, x21
+    b.ne    el_domod
+    movn    x21, #0
+    cmp     x26, x21
+    b.eq    el_bad
+el_domod:
+    sdiv    x28, x27, x26
+    msub    x28, x28, x26, x27
+el_pushop:
+    str     x28, [x20]
+    b       el_scan
+el_bad:
+    b       el_error
+```
+
+Wait in el_op path: register usage — x25 must NOT be touched (out_len). I used x26 (b), x27 (a), x28 (result), x21, x24 temps. Good. But careful in el_checklit: I use x21 as multiplier; also el_bad branches to el_error which prints. Fine.
+
+Hmm wait — careful, in el_op I load into x26 via pre-index ldr `ldr x26, [x20, #-8]!`. Fine.
+
+Also in el_checklit I clobber x26 (value reg) — but el_op path doesn't come from there. OK.
+
+el_eol:
+
+```
+el_eol:
+    // stack must hold exactly 1 value
+    adrp    x23, rpn_stack
+    add     x23, x23, :lo12:rpn_stack
+    sub     x23, x20, x23
+    cmp     x23, #8
+    b.ne    el_error
+    ldr     x0, [x20, #-8]
+    bl      print_num
+    b       el_ret
+el_error:
+    mov     w0, #'e'
+    bl      out_byte
+    mov     w0, #'r'
+    bl      out_byte
+    mov     w0, #'r'
+    bl      out_byte
+    mov     w0, #'o'
+    bl      out_byte
+    mov     w0, #'r'
+    bl      out_byte
+    mov     w0, #10
+    bl      out_byte
+el_skip:
+    cmp     x19, x22
+    b.hs    el_ret
+    ldrb    w23, [x19]
+    add     x19, x19, #1
+    cmp     w23, #10
+    b.ne    el_skip
+el_ret:
+    ldr     x26, [sp, #32]
+    ldp     x20, x21, [sp, #16]
+    ldp     x29, x30, [sp], #48
+    ret
+```
+
+Note: in el_error path reached from el_eol with count != 1: x19 points at newline (el_scan saw newline) or x22; skip loop consumes newline. In error mid-line: skips to newline. Good.
+
+In value path: x19 at newline; el_ret returns; next eval_line call sees newline → empty line → error. ✓ (as required: newline-terminated line processed, then empty line errors).
+
+print_num:
+
+```
+// x0 = signed value; prints value and '\n' via out_byte
+// preserves x19-x22, x25 handled by out_byte; clobbers x23,x24,x26,x27,x28
+print_num:
+    stp     x29, x30, [sp, #-64]!
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    mov     x29, sp
+    tbnz    x0, #63, pn_neg
+    b       pn_conv
+pn_neg:
+    mov     w0, #'-'
+    bl      out_byte
+    ldr     x0, [sp, #64-?  hmm — x0 holds the value; after bl out_byte, x0 clobbered!
+```
+
+out_byte modifies w0? It uses w0 as input. It doesn't clobber x0 explicitly, but let's not rely. Save value: keep in a register that out_byte preserves — x19..x22 are preserved by out_byte but print_num must preserve them for ITS caller... conflict. Use stack: save value in print_num's frame:
+
+```
+print_num:
+    stp     x29, x30, [sp, #-80]!
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    str     x0, [sp, #64]
+    mov     x29, sp
+    tbnz    x0, #63, pn_neg
+    b       pn_conv
+pn_neg:
+    mov     w0, #'-'
+    bl      out_byte
+    ldr     x0, [sp, #64]
+    neg     x0, x0
+    str     x0, [sp, #64]
+pn_conv:
+    // convert unsigned [sp,#64] to digits backward into pn_scratch + 31
+    adrp    x24, pn_scratch
+    add     x24, x24, :lo12:pn_scratch
+    add     x24, x24, #31        // last byte; post-decrement fill
+    mov     x28, #0              // digit count
+pn_dloop:
+    ldr     x0, [sp, #64]
+    mov     x26, #10
+    udiv    x27, x0, x26
+    msub    x26, x27, x26, x0    // digit
+    add     w26, w26, #'0'
+    strb    w26, [x24], #-1
+    add     x28, x28, #1
+    str     x27, [sp, #64]
+    cbnz    x27, pn_dloop
+```
+
+Hmm wait: udiv x27 = x0 / 10; when x0 becomes 0, loop must end. After storing x27, cbnz x27 → loop while quotient != 0. But careful: x0 could be 0 initially (value 0): quotient 0, digit '0', store, cbnz 0 → exit. One digit '0'. ✓
+
+But wait — I load x0 from [sp,#64] each iteration after storing x27... order: compute quotient from current x0, store quotient, loop if nonzero. But I stored x27 AFTER strb — order fine. But careful: `strb w26, [x24], #-1` — post-index store, stores w26 at [x24] then x24 -= 1. Then digits from position (x24+1), count x28.
+
+```
+    // print digits
+pn_ploop:
+    ldrb    w0, [x24, #1]!
+    bl      out_byte
+    sub     x28, x28, #1
+    cbnz    x28, pn_ploop
+    mov     w0, #10
+    bl      out_byte
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+```
+
+`ldrb w0, [x24, #1]!` pre-index: x24 += 1 then load. Digits stored at pn_scratch+31 downto (pn_scratch+32-x28). Starting x24 = pn_scratch+31-x28. Pre-index ldrb from [x24+1] → correct positions ascending. 
+
+Note: [sp,#64] with frame 80 — fine but must keep 16-byte sp alignment: 80 is multiple of 16. ✓ eval_line frame 48 → multiple of 16 ✓.
+
+But hmm: print_num's `str x0, [sp, #64]` at entry, and pn_neg's `ldr x0, [sp,#64]` — but in pn_neg, x0 was clobbered by mov w0,#'-' anyway; we reload from stack. Good. Also in pn_neg, the original x0 is still the signed negative value... I load and neg. ✓
+
+Wait, in pn_dloop I clobber x0 and use [sp,#64] as the value holder. But pn_neg stores updated abs value at [sp,#64]. ✓
+
+out_byte:
+
+```
+// w0 = byte to append
+// modifies x25 (out_len); preserves x19-x22, x23, x24, x26-x28... wait it uses x23, x24 as temps — must preserve. Yes saves them.
+out_byte:
+    stp     x29, x30, [sp, #-32]!
+    stp     x23, x24, [sp, #16]
+    adrp    x23, out_buf
+    add     x23, x23, :lo12:out_buf
+    add     x24, x23, x25
+    strb    w0, [x24]
+    add     x25, x25, #1
+    cmp     x25, #out_buflen
+    b.lo    ob_done
+    mov     x0, #1
+    mov     x1, x23
+    mov     x2, x25
+    mov     x8, #64
+    svc     #0
+    mov     x25, #0
+ob_done:
+    ldp     x23, x24, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+```
+
+cmp x25, #out_buflen — immediate: use #8192 or a .equ constant. `.equ out_buflen, 8192`.
+
+write may return fewer than requested bytes? write returns count normally. Spec: "returns count". Should be fine.
+
+out_flush:
+
+```
+out_flush:
+    stp     x29, x30, [sp, #-32]!
+    stp     x23, x24, [sp, #16]
+    cbz     x25, ofl_done
+    adrp    x23, out_buf
+    add     x23, x23, :lo12:out_buf
+    mov     x0, #1
+    mov     x1, x23
+    mov     x2, x25
+    mov     x8, #64
+    svc     #0
+    mov     x25, #0
+ofl_done:
+    ldp     x23, x24, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+```
+
+Data section:
+
+```
+    .bss
+    .align  12? — .align in aarch64 GAS: .align is power-of-2 exponent... For sections, alignment of 8 bytes enough: `.balign 8`.
+in_buf:     .zero 65536
+in_buf_end:            // label marking end
+rpn_stack:  .zero 8192
+out_buf:    .zero 8192
+pn_scratch: .zero 32
+```
+
+Total size 65536 + 8192 + 8192 + 32 ≈ 81,792 bytes < 1 MiB. ✓
+
+Wait — "in_buf" 65536 and reading until buffer full: if input is exactly 65536 and no more, fine; if more (invalid input), we stop reading and treat buffer as complete input. Acceptable.
+
+Hmm — one subtlety: reading loop: `subs x2, x22, x20; b.le rd_done` — when buffer exactly full (x2=0): read returns 0 normally for count 0? Actually read(fd, buf, 0) returns 0 per POSIX without reading. But we treat as done safely.
+
+Also careful about `cmp x23, #1; b.lo el_bad` for digit count — b.lo unsigned: if x23 == 0 → bad ✓.
+
+Also el_litloop check for tokens consisting of a single '-'? Handled as operator before. What about token "5" — single char: cmp w23,#1 b.ne el_checklit — not taken (len==1), then checks operators, digit '5' doesn't match → falls through to el_checklit with x26 = x24 → parse digit. ✓ Careful: falling through from the operator checks into el_checklit — '5' won't match any operator so it reaches el_checklit naturally. ✓
+
+But wait, one bug: in the single-char case, after checking operators (not matched), we fall into el_checklit. Good. For multi-char, we branch to el_checklit. ✓
+
+Now `_start` initial x25 = 0 — I set explicitly. Also x21 etc not needed.
+
+Edge case: what about tokens longer than needed with tabs mixed — fine.
+
+Also `rl` about error detection order: "1a" → invalid token → error. Token chars: '1','a' len 2 → el_checklit → parses '1', then 'a' - '0' = 0x30 → > 9 → el_bad ✓.
+
+Check "+5" → single char '+' operator! Wait: token "+5" is len 2 → el_checklit: c0='+' not '-', loop: '+' - '0' = 5 → >9 → bad ✓. But single char '+' → operator ✓.
+
+"--3" len 3 → neg, then '-' not digit → bad ✓.
+
+"1.5" → '.' invalid ✓.
+
+Now the token classification single-char operator check uses w23 reloaded... In el_tokend, I do `sub x23, x19, x24` then `ldrb w23, [x24]`. ✓
+
+Potential issue: el_op branch from single-char token: w23 = the char. In el_op I use w23 only for comparisons. ✓
+
+One more: after el_push (literal), loop continues el_scan — good.
+
+x21 usage: in el_checklit I use x21 as temp (multiplier) — but x21 is not otherwise live in eval_line. ✓. In el_op/div I use x21 as temp. ✓ eval_line's prologue saves x21 anyway.
+
+print_num calling out_byte which uses adrp — fine.
+
+Value print check: value pushed as signed (neg applied). At el_eol: `ldr x0, [x20, #-8]` — x20 points just past top (after pushes x20 advanced). Wait: after pushes, x20 points past top. After error mid-line: not relevant. At el_eol: top value at [x20, #-8]. ✓ But careful — el_push via el_pushop path: `str x28, [x20]` without advancing x20 (after popping b via pre-index, x20 points at b slot which becomes top). ✓ Consistent.
+
+Now double check pre-index/pop logic: initial x20 = base. Push "3": str [x20], #8 → x20 = base+8. Push "4": x20 = base+16. Op '+': count ok; `ldr x26, [x20, #-8]!` → x20 = base+8, x26 = 4 (b). `ldr x27, [x20, #-8]` → x27 = 3 (a) ✓. add x28 = 7; `str x28, [x20]` → stored at base+8 ✓ (top). 
+
+el_eol: count = x20 - base = 8 → 1 value ✓; ldr x0, [x20,#-8] = 7 ✓.
+
+Now let me also handle: after division/mod error with fewer than 2 values — el_bad → el_error → skip. But note in el_op I already checked stack before popping. ✓
+
+Another subtlety: error during operator processing happens AFTER we've already popped (x20 modified). Don't care — next eval_line resets x20. But careful: error path prints and skips to newline; eval_line returns; next line re-inits x20. ✓
+
+Input processing while skipping: none.
+
+Instruction count: fine.
+
+Exit: exit_group 94 status 0. Before exit, out_flush — make sure out_flush preserves nothing important... it's called at finish then exit. ✓
+
+But careful: at finish, bl out_flush — main used x19-x22 but nothing after. ✓
+
+One more think: the `b.le rd_done` for buffer full check — signed compare fine.
+
+Also `subs x2, x22, x20` then b.le — if x2 == 0 skip. Fine.
+
+Now — will GNU as accept `strb w26, [x24], #-1`? Post-index store negative offset: yes, valid (9-bit signed, -1 encodable).
+
+`ldrb w0, [x24, #1]!` pre-index unsigned offset 1: yes.
+
+`movz x21, #0x8000, lsl #48`: valid.
+
+`movn x21, #0`: x21 = -1 ✓.
+
+`cmp x27, x21` ✓.
+
+Immediate in `cmp w23, #' '` — char constants fine, #32.
+
+Also: `tbnz x0, #63, rd_done` ✓.
+
+`cbz x25, ofl_done` ✓.
+
+Also in eval_line: `str x26, [sp, #32]` restore `ldr x26, [sp, #32]` ✓.
+
+Also should eval_line preserve x23/x24 etc.? Caller doesn't need them. And x25 preserved (untouched by eval_line directly; out_byte updates appropriately). ✓
+
+But wait — eval_line's epilogue does NOT restore x25 — correct, since x25 = out_len must persist. eval_line body: in el_eol path after bl print_num, x25 = out_len updated by out_byte ✓.
+
+Hmm — but in eval_line el_checklit I use x21 as multiplier — fine — but do I clobber x25 anywhere in eval_line? Let me scan: el_scan (no), tokloop (no), checklit uses x26,x27,x28,x21,x23 — no x25 ✓. el_op uses x24,x26,x27,x28,x21 ✓. el_eol: x23, bl print_num (preserves x25? print_num doesn't touch x25; out_byte updates it) ✓. el_error: out_byte only ✓. el_skip: w23 ✓. OK.
+
+print_num clobbers x26, x27, x28 — eval_line el_eol path: after bl print_num, only x19, x22 needed (el_ret). ✓ el_eol before print_num: x23 clobbered by print_num — fine.
+
+Now also `_start` register init: x21 unused at finish... fine.
+
+asm `.globl _start` ✓.
+
+Also one more consideration: `eval_line` label needs no .globl.
+
+Potential issue: `b.hs` / `b.lo` — aliases for b.cs/b.cc unsigned — fine.
+
+`cmp x23, #9; b.hi el_bad` after `sub w23, w23, #'0'` — unsigned compare on w23 ✓.
+
+Let me also double check el_scan exits to el_eol when byte is newline — x19 points AT newline ✓, and el_ret doesn't advance past newline in the value-print path... In the value path (count==1 → print → el_ret): x19 is at newline; we return; next iteration tests x19 < x22 → eval_line again → el_scan: byte = newline → el_eol → count 0 → el_error → print error → skip loop consumes newline. ✓ That matches the spec: empty line → error ✓.
+
+Wait, but does the spec require an error for a line "   " (only spaces)? el_scan skips spaces, reaches newline → el_eol, count 0 → error ✓.
+
+Input not ending with newline: last line tokens end at x22 → el_tokend with x19==x22 → process → el_scan: x19>=x22 → el_eol → value printed → el_ret (x19==x22 → consumed nothing) → line_loop: x19==x22 → finish ✓.
+
+Error at end without newline: skip loop b.hs el_ret ✓.
+
+Now, let me also think about `%` sign semantics: r = a - (a/b)*b — C semantics automatically ✓. E.g., -7 % 2: sdiv → -3; msub: -7 - (-3*2) = -7 + 6 = -1 ✓ sign of a.
+
+Test: -7 2 / → -3 ✓.
+
+Now print_num for -3: tbnz → '-', neg → 3 → digits '3' → output "-3\n" ✓.
+
+INT64_MIN print: neg → 0x8000000000000000 unsigned → udiv loop → prints 9223372036854775808 with '-' prefix ✓.
+
+Also literal accumulation "nonneg max 18 digits" — computed as unsigned; e.g., literal 9223372036854775808? 19 digits → invalid ✓. Literal up to 999999999999999999 ✓.
+
+Now — is there an issue with pushing when ldrb into w23 then `add x28, x28, x23`: x23's upper 32 bits — `ldrb w23` writes w23 zeroing upper 32 bits of x23 ✓.
+
+`mul x28, x28, x21` — x21 = 10 ✓.
+
+One more: In el_checklit, `ldrb w23, [x26]` for the '-' check — x26 = x24, and token len >= 1 always when we get here? If len == 1 we came from the single-char fallthrough — token length is 1 so [x24] valid ✓. For len >= 2 also valid ✓.
+
+Also potential edge: token of length 1 that is a digit → parse loop: x26 = x24, check '-' no, loop: cmp x26, x19 — b.hs? x26 < x19 (1 diff) → load digit ✓.
+
+OK. Also the case token length ≥ 2 starting with '-': after `add x26, x26, #1`, if x26 == x19? That means token was exactly "-" — impossible here (len 1 handled). ✓
+
+Now — "18 or fewer digits" — but what about a literal like "-999999999999999999" (18 digits + sign) → value -999999999999999999 ✓ within range.
+
+Overflow check on literal parse: max 999999999999999999 ✓; no overflow.
+
+Alright — also need `.equ out_buflen, 8192`? cmp x25, #8192 — immediate encodable (12-bit) ✓. Just use #8192.
+
+Alignment of .bss: `.align 3` or `.balign 8` at start — variables used with str/ldrp of 8 bytes need 8-byte alignment. rpn_stack address: assembler aligns .bss start appropriately? Default alignment of .bss could be 1 for byte variables... I'll put `.balign 8` before each quad-aligned item. in_buf first at section start — section alignment default 4? Let me add `.balign 8` before each label.
+
+Also adrp requires 4 KiB page; fine.
+
+Also — `mov x8, #63` etc ✓.
+
+Wait, one more important check in _start: initial `adrp x19, in_buf; add x19, x19, :lo12:in_buf`. ✓
+
+Also the read loop stores into buffer; total ≤ 65536 spec.
+
+Edge: empty input (read returns 0 immediately): x19 == x22 → line_loop → finish → out_flush (x25=0, nothing) → exit 0 ✓ prints nothing ✓.
+
+Now also — instruction ordering subtlety in el_tokend when token ends at newline: x19 points at the newline; token chars [x24, x19). ✓
+
+Also one more potential bug: in el_scan after skipping a separator (el_adv1), loop back to el_scan ✓.
+
+Now assemble the program and test. Let me check the environment: maybe aarch64-linux-gnu-as and qemu-user available. If not, I could write a Python simulator for a subset... That's substantial work. Let me check tools first.
+
+Also double-check: `stp x20, x21, [sp, #16]` after `stp x29, x30, [sp, #-48]!` ✓; epilogue order reversed ✓.
+
+In eval_line I save x20, x21, x26; x19, x22, x25 are live-in globals (not saved — they're the interface). eval_line doesn't modify x22, x25 ✓.
+
+Oh wait — one thing: eval_line's frame: `stp x29, x30, [sp, #-48]!` then `stp x20, x21, [sp, #16]` and `str x26, [sp, #32]`. 48 bytes total ✓ aligned ✓.
+
+print_num frame 80: `stp x29,x30,[sp,#-80]!` — 80 % 16 == 0 ✓.
+
+out_byte frame 32 ✓. out_flush frame 32 ✓.
+
+Also x29 usage — mov x29, sp unnecessary; drop or keep, harmless. Keep for clarity? Drop to save instructions. Not needed.
+
+Actually I realize print_num's `bl out_byte` — out_byte's adrp computes out_buf address each call — fine.
+
+Now also consider: does `bl out_byte` from print_num clobber x30 needed by print_num's ret? print_num's x30 was saved in prologue ✓; bl overwrites x30 — fine since restored from stack.
+
+Let me now write the actual file and try tooling.
+
+Testing plan:
+1. Check if aarch64 assembler available (aarch64-linux-gnu-as or clang). 
+2. Check qemu-aarch64.
+3. If yes: assemble, link with ld, run tests.
+4. If no: write a Python-based validator simulating the program? That's a big effort; alternative: hand-verify + maybe write a small Python reference to generate expected outputs and cross-check semantics only conceptually.
+
+Let me start by checking the environment.
+
+Also — one more detail: "Every other register is preserved" for syscalls — fine.
+
+And "the exit status is the low 8 bits" — status 0 ✓.
+
+Also careful: the spec says `_start` must never return with ret — our paths end with svc exit ✓.
+
+Now let me also reconsider the `tbnz x0, #63, rd_done` in read loop: if read returns negative error, treat as EOF — spec doesn't cover it; harmless.
+
+One more: read loop `mov x0, #0` for fd — but spec says "Any other ... file descriptor stops the program with an error" — fd 0 valid ✓; write fd 1 ✓.
+
+Let me now check potential edge case in token scanning: separators may appear before/between/after tokens — trailing separator then newline: skip separators, see newline → el_eol ✓.
+
+Alright. Another subtle one: the input buffer reads — keep calling read even if partial mid-line ✓ (loop until 0).
+
+Now write the file and test.
+
+Actually one more bug check on el_push order: `str x28, [x20], #8` — store value then post-increment. ✓
+
+And in el_op's push: x20 was decremented once (pop b), leaving [a, b] → x20 at b's slot; result stored at b's slot. Stack now has [a→replaced? No: stored at x20 = b's slot — a's slot remains but stack top is b's slot. Count: originally 2, after pop-one x20 at b slot, store result → count 1 ✓.
+
+Let me now check environment for testing tools.
+
+Also — hmm, wait. In el_scan, the very first check `cmp x19, x22; b.hs el_eol`. b.hs on pointers unsigned ✓.
+
+And line_loop: cmp x19, x22; b.hs finish ✓ (input end exactly).
+
+Let me write out the final code now, then test with available tooling.
+
+One more consideration on printing: out_buf 8192; flush when x25 reaches 8192: cmp x25, #8192; b.lo done — when equal, flush. ✓ x25 max 8191 in normal flow.
+
+Final code below. Let me test now.
+
+Actually — also one more check on `el_litloop` boundary: token could contain a '-' in the middle e.g. "1-2": '1' digit, then '-' → sub from '0' → '-'(45)-48 = -3 → unsigned huge → b.hi (unsigned cmp on w23 after sub w23,w23,#'0') — w23 = 0xFFFFFFFD → hi → bad ✓. But careful: `cmp w23, #9` after `sub w23, w23, #'0'` — for byte 0xFF: 0xFF-0x30 = 0xCF → hi ✓. For byte 0x0A — newline can't be in token. ✓
+
+Now — writing values with `str x27, [sp, #64]` in pn_dloop then cbnz x27 — but I should store and test; fine.
+
+Hmm, also in pn_dloop, `mov x26, #10` each iteration — fine.
+
+Also — subtle: pn_dloop uses `ldr x0, [sp, #64]` at loop top each iteration; after store of quotient. ✓
+
+Let me write everything now.
+
+Additional check — `strb w26, [x24], #-1` then later read `ldrb w0, [x24, #1]!` — after the loop, x24 points one BELOW the first digit (post-decrement happened 28 times ✓): first digit at pn_scratch+31 (strb at 31, then x24=30; second at 30... last at 32-x28). After loop, x24 = 31 - 28 = 31 - digitcount. Read: pre-increment from x24+1 = first digit ✓ up to 31 ✓ count 28 ✓.
+
+Wait — pn_scratch is 32 bytes: indices 0..31. Digits up to 20 → fits with margin ✓. But post-decrement on the 32nd digit would go below... max 20 digits ✓ (unsigned 2^64-1 = 20 digits; INT64_MIN magnitude 2^63 = 19 digits + sign = 20 bytes ✓).
+
+Now, sign: '-' printed BEFORE digits in pn_neg via out_byte ✓ (order preserved since out_buf is a FIFO buffer) ✓.
+
+Code it up. Then test.
+
+Also let me reconsider: `.bss` write `.bss` directive — in GAS, `.bss` is recognized? I believe `.bss` is not a standard directive in GAS for all targets... Actually GAS has `.bss`? Standard GAS directives include `.bss` — yes, GAS supports `.bss` as a predefined section directive in ELFO targets... Hmm, I recall `.bss` works in GNU as. To be safest, use `.section .bss` — wait but ELF .bss must have SHF_ALLOC+SHF_WRITE+SBT_NOBITS: `.section .bss,"aw",@nobits`. Plain `.section .bss` might create PROGBITS writable section — still functional but not "no bits". The spec says `.bss` is allowed — plain `.bss` directive is listed. GAS docs: ".bss — switch to the bss section". Yes `.bss` is a standard directive ✓. Use `.bss`.
+
+And `.text` similarly standard ✓. No rodata needed.
+
+Now — an important design check on read: `svc #0` for read: kernel syscall number 63 ✓ aarch64 generic.
+
+Let me now write the file and test with qemu if available.
+
+Let me also prepare a test harness mentally; first check environment.

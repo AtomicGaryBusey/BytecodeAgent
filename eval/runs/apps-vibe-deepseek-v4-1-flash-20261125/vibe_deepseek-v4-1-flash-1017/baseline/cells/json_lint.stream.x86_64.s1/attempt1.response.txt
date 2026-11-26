@@ -1,0 +1,438 @@
+.globl _start
+
+.equ BUFSIZE, 131072
+
+.text
+_start:
+	lea r15, [rip + buffer]
+	xor r12d, r12d
+.Lread_loop:
+	cmp r12, BUFSIZE
+	jae .Lread_done
+	mov rdx, BUFSIZE
+	sub rdx, r12
+	lea rsi, [r15 + r12]
+	xor edi, edi
+	xor eax, eax
+	syscall
+	test rax, rax
+	jle .Lread_done
+	add r12, rax
+	jmp .Lread_loop
+.Lread_done:
+	lea r14, [r15 + r12]
+	mov rbx, r15
+	lea rbp, [rip + nest]
+	xor r10d, r10d
+	jmp st_value
+
+# ---------------------------------------------------------------
+# skipws: advance rbx past JSON whitespace
+# ---------------------------------------------------------------
+skipws:
+	cmp rbx, r14
+	jae .Lws_done
+	movzx eax, byte ptr [rbx]
+	cmp al, 0x20
+	je .Lws_adv
+	cmp al, 0x09
+	je .Lws_adv
+	cmp al, 0x0a
+	je .Lws_adv
+	cmp al, 0x0d
+	je .Lws_adv
+.Lws_done:
+	ret
+.Lws_adv:
+	inc rbx
+	jmp skipws
+
+# ---------------------------------------------------------------
+# parse_string: rbx at the opening quote
+# ---------------------------------------------------------------
+parse_string:
+	inc rbx
+.Lps_loop:
+	cmp rbx, r14
+	jae fail
+	movzx eax, byte ptr [rbx]
+	cmp al, 0x22
+	je .Lps_end
+	cmp al, 0x5c
+	je .Lps_esc
+	cmp al, 0x20
+	jb fail
+	inc rbx
+	jmp .Lps_loop
+.Lps_end:
+	inc rbx
+	ret
+.Lps_esc:
+	inc rbx
+	cmp rbx, r14
+	jae fail
+	movzx eax, byte ptr [rbx]
+	cmp al, 0x22
+	je .Lps_one
+	cmp al, 0x5c
+	je .Lps_one
+	cmp al, 0x2f
+	je .Lps_one
+	cmp al, 0x62
+	je .Lps_one
+	cmp al, 0x66
+	je .Lps_one
+	cmp al, 0x6e
+	je .Lps_one
+	cmp al, 0x72
+	je .Lps_one
+	cmp al, 0x74
+	je .Lps_one
+	cmp al, 0x75
+	je .Lps_uni
+	jmp fail
+.Lps_one:
+	inc rbx
+	jmp .Lps_loop
+.Lps_uni:
+	inc rbx
+	mov ecx, 4
+.Lps_hex:
+	cmp rbx, r14
+	jae fail
+	movzx eax, byte ptr [rbx]
+	mov edx, eax
+	sub edx, 0x30
+	cmp dl, 9
+	jbe .Lps_hexok
+	or eax, 0x20
+	sub eax, 0x61
+	cmp al, 5
+	jbe .Lps_hexok
+	jmp fail
+.Lps_hexok:
+	inc rbx
+	dec ecx
+	jnz .Lps_hex
+	jmp .Lps_loop
+
+# ---------------------------------------------------------------
+# parse_number: rbx at '-' or a digit
+# ---------------------------------------------------------------
+parse_number:
+	movzx eax, byte ptr [rbx]
+	cmp al, 0x2d
+	jne .Lpn_int
+	inc rbx
+	cmp rbx, r14
+	jae fail
+	movzx eax, byte ptr [rbx]
+	cmp al, 0x30
+	jb fail
+	cmp al, 0x39
+	ja fail
+.Lpn_int:
+	cmp al, 0x30
+	jne .Lpn_nonzero
+	inc rbx
+	jmp .Lpn_frac
+.Lpn_nonzero:
+	inc rbx
+.Lpn_digits:
+	cmp rbx, r14
+	jae .Lpn_tail
+	movzx eax, byte ptr [rbx]
+	sub eax, 0x30
+	cmp al, 9
+	ja .Lpn_frac
+	inc rbx
+	jmp .Lpn_digits
+.Lpn_frac:
+	cmp rbx, r14
+	jae .Lpn_tail
+	cmp byte ptr [rbx], 0x2e
+	jne .Lpn_exp
+	inc rbx
+	cmp rbx, r14
+	jae fail
+	movzx eax, byte ptr [rbx]
+	sub eax, 0x30
+	cmp al, 9
+	ja fail
+	inc rbx
+.Lpn_fracdigits:
+	cmp rbx, r14
+	jae .Lpn_tail
+	movzx eax, byte ptr [rbx]
+	sub eax, 0x30
+	cmp al, 9
+	ja .Lpn_exp
+	inc rbx
+	jmp .Lpn_fracdigits
+.Lpn_exp:
+	cmp rbx, r14
+	jae .Lpn_tail
+	movzx eax, byte ptr [rbx]
+	or al, 0x20
+	cmp al, 0x65
+	jne .Lpn_tail
+	inc rbx
+	cmp rbx, r14
+	jae fail
+	movzx eax, byte ptr [rbx]
+	cmp al, 0x2b
+	je .Lpn_sign
+	cmp al, 0x2d
+	jne .Lpn_expdig
+.Lpn_sign:
+	inc rbx
+	cmp rbx, r14
+	jae fail
+	movzx eax, byte ptr [rbx]
+.Lpn_expdig:
+	sub eax, 0x30
+	cmp al, 9
+	ja fail
+	inc rbx
+.Lpn_expdigits:
+	cmp rbx, r14
+	jae .Lpn_tail
+	movzx eax, byte ptr [rbx]
+	sub eax, 0x30
+	cmp al, 9
+	ja .Lpn_tail
+	inc rbx
+	jmp .Lpn_expdigits
+.Lpn_tail:
+	ret
+
+# ---------------------------------------------------------------
+# literals: rsi = text, ecx = length
+# ---------------------------------------------------------------
+lit_check:
+	xor edx, edx
+.Llc_loop:
+	cmp edx, ecx
+	jae .Llc_ok
+	lea r8, [rbx + rdx]
+	cmp r8, r14
+	jae .Llc_eof
+	movzx eax, byte ptr [rbx + rdx]
+	cmp al, byte ptr [rsi + rdx]
+	jne .Llc_bad
+	inc edx
+	jmp .Llc_loop
+.Llc_eof:
+	mov rbx, r14
+	jmp fail
+.Llc_bad:
+	add rbx, rdx
+	jmp fail
+.Llc_ok:
+	add rbx, rcx
+	jmp after_value
+
+# ---------------------------------------------------------------
+# state: value expected
+# ---------------------------------------------------------------
+st_value:
+	call skipws
+	cmp rbx, r14
+	jae fail
+	movzx eax, byte ptr [rbx]
+	cmp al, 0x22
+	je .Lsv_string
+	cmp al, 0x7b
+	je .Lsv_object
+	cmp al, 0x5b
+	je .Lsv_array
+	cmp al, 0x74
+	je .Lsv_true
+	cmp al, 0x66
+	je .Lsv_false
+	cmp al, 0x6e
+	je .Lsv_null
+	cmp al, 0x2d
+	je .Lsv_number
+	sub eax, 0x30
+	cmp al, 9
+	jbe .Lsv_number
+	jmp fail
+.Lsv_string:
+	call parse_string
+	jmp after_value
+.Lsv_number:
+	call parse_number
+	jmp after_value
+.Lsv_true:
+	lea rsi, [rip + lit_true]
+	mov ecx, 4
+	jmp lit_check
+.Lsv_false:
+	lea rsi, [rip + lit_false]
+	mov ecx, 5
+	jmp lit_check
+.Lsv_null:
+	lea rsi, [rip + lit_null]
+	mov ecx, 4
+	jmp lit_check
+.Lsv_object:
+	inc rbx
+	mov byte ptr [rbp + r10], 0
+	inc r10
+	call skipws
+	cmp rbx, r14
+	jae fail
+	cmp byte ptr [rbx], 0x7d
+	jne obj_key
+	inc rbx
+	dec r10
+	jmp after_value
+.Lsv_array:
+	inc rbx
+	mov byte ptr [rbp + r10], 1
+	inc r10
+	call skipws
+	cmp rbx, r14
+	jae fail
+	cmp byte ptr [rbx], 0x5d
+	jne st_value
+	inc rbx
+	dec r10
+	jmp after_value
+
+# ---------------------------------------------------------------
+# state: member name expected
+# ---------------------------------------------------------------
+obj_key:
+	call skipws
+	cmp rbx, r14
+	jae fail
+	cmp byte ptr [rbx], 0x22
+	jne fail
+	call parse_string
+	call skipws
+	cmp rbx, r14
+	jae fail
+	cmp byte ptr [rbx], 0x3a
+	jne fail
+	inc rbx
+	jmp st_value
+
+# ---------------------------------------------------------------
+# state: a value was just completed
+# ---------------------------------------------------------------
+after_value:
+	call skipws
+	test r10, r10
+	jz done_state
+	movzx eax, byte ptr [rbp + r10 - 1]
+	test al, al
+	jnz .Lav_array
+	cmp rbx, r14
+	jae fail
+	movzx eax, byte ptr [rbx]
+	cmp al, 0x2c
+	je .Lav_obj_comma
+	cmp al, 0x7d
+	je .Lav_close
+	jmp fail
+.Lav_obj_comma:
+	inc rbx
+	jmp obj_key
+.Lav_array:
+	cmp rbx, r14
+	jae fail
+	movzx eax, byte ptr [rbx]
+	cmp al, 0x2c
+	je .Lav_arr_comma
+	cmp al, 0x5d
+	je .Lav_close
+	jmp fail
+.Lav_arr_comma:
+	inc rbx
+	jmp st_value
+.Lav_close:
+	inc rbx
+	dec r10
+	jmp after_value
+
+# ---------------------------------------------------------------
+# state: document complete, only whitespace may follow
+# ---------------------------------------------------------------
+done_state:
+	call skipws
+	cmp rbx, r14
+	jne fail
+	lea rsi, [rip + msg_ok]
+	mov edx, 3
+	mov edi, 1
+	mov eax, 1
+	syscall
+	mov edi, 0
+	mov eax, 60
+	syscall
+
+# ---------------------------------------------------------------
+# error report: offset = rbx - r15
+# ---------------------------------------------------------------
+fail:
+	mov rax, rbx
+	sub rax, r15
+	lea rsi, [rip + numbuf + 24]
+	mov ecx, 10
+.Lf_loop:
+	xor edx, edx
+	div rcx
+	add dl, 0x30
+	dec rsi
+	mov byte ptr [rsi], dl
+	test rax, rax
+	jnz .Lf_loop
+	mov r9, rsi
+	lea rsi, [rip + msg_err]
+	mov edx, 9
+	mov edi, 1
+	mov eax, 1
+	syscall
+	lea rdx, [rip + numbuf + 24]
+	sub rdx, r9
+	mov rsi, r9
+	mov edi, 1
+	mov eax, 1
+	syscall
+	lea rsi, [rip + msg_nl]
+	mov edx, 1
+	mov edi, 1
+	mov eax, 1
+	syscall
+	mov edi, 1
+	mov eax, 60
+	syscall
+
+# ---------------------------------------------------------------
+.section .rodata
+msg_ok:
+	.ascii "ok\n"
+msg_err:
+	.ascii "error at "
+msg_nl:
+	.ascii "\n"
+lit_true:
+	.ascii "true"
+lit_false:
+	.ascii "false"
+lit_null:
+	.ascii "null"
+
+# ---------------------------------------------------------------
+.bss
+.balign 16
+buffer:
+	.zero BUFSIZE
+.balign 16
+numbuf:
+	.zero 32
+.balign 16
+nest:
+	.zero 4096

@@ -10,7 +10,8 @@ BATTERIES = ("round1", "round2")
 PATHS = ("stream", "structured", "ir")
 NAMES = {"claude-haiku-4-5-20251001": "Claude Haiku 4.5", "codex:gpt-6-luna": "Codex GPT-6 Luna",
          "copilot:mai-code-1.1-flash": "Microsoft MAI-Code 1.1 Flash (Copilot)",
-         "local:qwen3-coder-next:q4_K_M": "Qwen3-Coder-Next Q4 (local)"}
+         "local:qwen3-coder-next:q4_K_M": "Qwen3-Coder-Next Q4 (local)",
+         "claude-opus-4-8": "Claude Opus 4.8", "claude-sonnet-5": "Claude Sonnet 5"}
 
 
 def label_of(r: dict, rd: str) -> str:

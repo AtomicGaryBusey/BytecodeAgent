@@ -1,0 +1,278 @@
+```
+# rpn: one RPN expression per input line, one result line per input line.
+# Freestanding x86-64 Linux program, no libc, entry at _start.
+
+.equ SYS_read,  0
+.equ SYS_write, 1
+.equ SYS_exit,  60
+
+.equ INBUF_SIZE, 65536
+.equ VSTACK_SLOTS, 2048
+
+.text
+.globl _start
+
+_start:
+    # ---- read all of standard input into the buffer ----
+    xor r12, r12                     # total bytes read so far
+rd_next:
+    mov eax, SYS_read
+    xor edi, edi                     # fd 0
+    mov edx, INBUF_SIZE
+    sub rdx, r12                     # space remaining in buffer
+    jz rd_done
+    lea rsi, [rip + input_buf]
+    add rsi, r12                     # fill position
+    syscall
+    test rax, rax                    # 0 = end of input
+    jz rd_done
+    add r12, rax
+    jmp rd_next
+rd_done:
+    # ---- process lines: r13 = pos, r14 = start of current line ----
+    xor r13, r13
+    xor r14, r14
+main_loop:
+    cmp r13, r12
+    jae main_final
+    lea rbx, [rip + input_buf]
+    cmp byte ptr [rbx + r13], 10     # newline?
+    jne main_skip
+    lea rsi, [rbx + r14]             # line start
+    lea rdi, [rbx + r13]             # line end (at the newline)
+    call eval_line
+    lea r14, [r13 + 1]               # next line starts past the newline
+    mov r13, r14
+    jmp main_loop
+main_skip:
+    inc r13
+    jmp main_loop
+main_final:
+    # trailing bytes without a final newline form one more line, if any
+    cmp r14, r12
+    jae prog_end
+    lea rbx, [rip + input_buf]
+    lea rsi, [rbx + r14]
+    lea rdi, [rbx + r12]
+    call eval_line
+prog_end:
+    mov eax, SYS_exit
+    xor edi, edi                     # exit status 0
+    syscall
+
+# ---------------------------------------------------------------
+# eval_line: rsi = first byte of line, rdi = one past last byte.
+# Prints one result line, returns with ret.
+# Value stack pointer kept in r15 (address of next free slot).
+eval_line:
+    lea r15, [rip + vstack]
+el_token:
+    cmp rsi, rdi
+    jae el_done
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x20                     # space
+    je el_sep
+    cmp al, 0x09                     # tab
+    je el_sep
+    mov r8, rsi                      # token start
+el_scan:
+    inc rsi
+    cmp rsi, rdi
+    jae el_tend
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x20
+    je el_tend
+    cmp al, 0x09
+    je el_tend
+    jmp el_scan
+el_sep:
+    inc rsi
+    jmp el_token
+
+el_tend:
+    # token bytes are [r8, rsi)
+    movzx r9d, byte ptr [r8]         # first byte of token
+    mov rcx, rsi
+    sub rcx, r8                      # token length
+    cmp rcx, 1
+    jne el_literal
+    cmp r9b, 43                      # '+'
+    je el_op
+    cmp r9b, 45                      # '-'
+    je el_op
+    cmp r9b, 42                      # '*'
+    je el_op
+    cmp r9b, 47                      # '/'
+    je el_op
+    cmp r9b, 37                      # '%'
+    je el_op
+    jmp el_literal                   # single byte that is not an operator
+
+# ---- operator: pop b (top) then a, push a op b ----
+el_op:
+    lea rdx, [rip + vstack]
+    mov rax, r15
+    sub rax, rdx                     # stack depth in bytes
+    cmp rax, 16                      # need at least two values
+    jb line_error
+    sub r15, 8
+    mov rcx, [r15]                   # b
+    sub r15, 8
+    mov rax, [r15]                   # a
+    cmp r9b, 43
+    je op_add
+    cmp r9b, 45
+    je op_sub
+    cmp r9b, 42
+    je op_mul
+    cmp r9b, 47
+    je op_div
+    jmp op_mod                       # '%'
+
+op_add:
+    add rax, rcx                     # wraps modulo 2^64
+    jmp push_res
+op_sub:
+    sub rax, rcx                     # wraps
+    jmp push_res
+op_mul:
+    imul rax, rcx                    # wraps
+    jmp push_res
+op_div:
+    test rcx, rcx
+    jz line_error                    # b == 0
+    cmp rcx, -1
+    je div_neg1                      # avoid idiv overflow case
+    cqo
+    idiv rcx                         # quotient truncated toward zero
+    jmp push_res
+div_neg1:
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    je line_error                    # a == INT64_MIN, b == -1
+    neg rax
+    jmp push_res
+op_mod:
+    test rcx, rcx
+    jz line_error                    # b == 0
+    cmp rcx, -1
+    je mod_neg1
+    cqo
+    idiv rcx                         # remainder has the sign of a
+    mov rax, rdx
+    jmp push_res
+mod_neg1:
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    je line_error                    # a == INT64_MIN, b == -1
+    xor eax, eax                     # a % -1 == 0
+    jmp push_res
+
+push_res:
+    mov [r15], rax
+    add r15, 8
+    jmp el_token
+
+# ---- literal: optional '-' then 1..18 digits ----
+el_literal:
+    mov r10, r8
+    cmp r9b, 45                      # leading '-'?
+    jne lit_calc
+    inc r10                          # skip the sign
+lit_calc:
+    mov rax, rsi
+    sub rax, r10                     # digit count
+    test rax, rax
+    jz line_error
+    cmp rax, 18
+    ja line_error                    # more than 18 digits
+    xor edx, edx                     # magnitude accumulator
+lit_loop:
+    cmp r10, rsi
+    jae lit_end
+    movzx eax, byte ptr [r10]
+    sub eax, 48
+    cmp eax, 9
+    ja line_error                    # not a decimal digit
+    imul rdx, rdx, 10
+    add rdx, rax
+    inc r10
+    jmp lit_loop
+lit_end:
+    mov rax, rdx
+    cmp r9b, 45
+    jne lit_push
+    neg rax                          # magnitude < 2^63, safe
+lit_push:
+    mov [r15], rax
+    add r15, 8
+    jmp el_token
+
+el_done:
+    lea rdx, [rip + vstack]
+    mov rax, r15
+    sub rax, rdx
+    cmp rax, 8                       # exactly one value must remain
+    jne line_error
+    mov rax, [rdx]
+    call print_value
+    ret
+
+line_error:
+    mov eax, SYS_write
+    mov edi, 1
+    lea rsi, [rip + err_msg]
+    mov edx, 6                       # "error\n"
+    syscall
+    ret
+
+# ---------------------------------------------------------------
+# print_value: print signed 64-bit value in rax as decimal plus newline.
+print_value:
+    lea r8, [rip + scratch]
+    add r8, 31                       # last character slot
+    xor r9d, r9d                     # negative flag
+    test rax, rax
+    jns pv_abs
+    mov r9d, 1
+    neg rax                          # INT64_MIN -> 9223372036854775808 unsigned
+pv_abs:
+    mov r10, 10
+pv_loop:
+    xor edx, edx
+    div r10                          # unsigned divide
+    add dl, 48
+    dec r8
+    mov byte ptr [r8], dl
+    test rax, rax
+    jnz pv_loop
+    test r9d, r9d
+    jz pv_out
+    dec r8
+    mov byte ptr [r8], 45            # '-'
+pv_out:
+    lea rax, [rip + scratch]
+    add rax, 32
+    mov byte ptr [rax], 10           # newline after the digits
+    mov rdx, rax
+    sub rdx, r8                      # (scratch+32) - first char
+    inc rdx                          # + newline = total length
+    mov rsi, r8
+    mov eax, SYS_write
+    mov edi, 1
+    syscall
+    ret
+
+.section .rodata
+err_msg:
+    .ascii "error\n"
+
+.bss
+    .balign 8
+input_buf:
+    .zero 65536
+vstack:
+    .zero 16384                      # VSTACK_SLOTS * 8
+scratch:
+    .zero 64
+```

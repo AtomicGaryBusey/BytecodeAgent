@@ -74,9 +74,13 @@ its plan quota is spent.
 | Model | Round 1 (48) | Round 2 (62) | Long (54) | Adversarial (60) | Pass@1 | Within 4 | Mean attempts |
 |---|---|---|---|---|---|---|---|
 | Gemini 4 Hydrogen High (Antigravity) | 48 | 62 | 54 | 60 | **224/224 (100%)** | 224/224 (100%) | 1.00 |
+| Codex GPT-6.2 Astra | 48 | 62 | 52 | 60 | **222/224 (99%)** | 224/224 (100%) | 1.01 |
 | Codex GPT-6 Astra | 46 | 61 | 54 | 60 | **221/224 (99%)** | 224/224 (100%) | 1.01 |
+| Gemini 4 Neon High (Antigravity) | 48 | 62 | 54 | 56 | **220/224 (98%)** | 224/224 (100%) | 1.03 |
 | Claude Mythos 5.2 | 47 | 61 | 53 | 59 | **220/224 (98%)** | 224/224 (100%) | 1.02 |
+| Codex GPT-6.2 Sol | 47 | 61 | 53 | 59 | **220/224 (98%)** | 224/224 (100%) | 1.02 |
 | Claude Fable 5.2 | 47 | 62 | 50 | 60 | **219/224 (98%)** | 224/224 (100%) | 1.02 |
+| Claude Opus 4.5 | 48 | 62 | 51 | 57 | **218/224 (97%)** | 223/224 (100%) | 1.04 |
 | Claude Mythos 5.1 | 47 | 59 | 54 | 57 | **217/224 (97%)** | 224/224 (100%) | 1.04 |
 | Codex GPT-6.1 Sol | 44 | 60 | 53 | 59 | **216/224 (96%)** | 224/224 (100%) | 1.04 |
 | Claude Opus 5.5 | 45 | 60 | 53 | 57 | **215/224 (96%)** | 224/224 (100%) | 1.04 |
@@ -100,6 +104,8 @@ its plan quota is spent.
 | Claude Fable 5 | 45 | 58 | 45 | 51 | **199/224 (89%)** | 203/224 (91%) | 1.30 |
 | Claude Opus 5 | 40 | 57 | 50 | 51 | **198/224 (88%)** | 224/224 (100%) | 1.12 |
 | Grok 4.5 | 47 | 55 | 41 | 54 | **197/224 (88%)** | 222/224 (99%) | 1.16 |
+| Claude Sonnet 4.6 | 45 | 57 | 37 | 57 | **196/224 (88%)** | 213/224 (95%) | 1.26 |
+| Claude Opus 4.6 | 42 | 51 | 49 | 51 | **193/224 (86%)** | 224/224 (100%) | 1.16 |
 | Gemini 4 Argon High (Antigravity) | 47 | 60 | 26 | 58 | **191/224 (85%)** | 205/224 (92%) | 1.35 |
 | DeepSeek V4.1 Flash (Fireworks) | 41 | 53 | 46 | 50 | **190/224 (85%)** | 224/224 (100%) | 1.19 |
 | Codex GPT-5.6 Terra | 41 | 55 | 38 | 55 | **189/224 (84%)** | 223/224 (100%) | 1.19 |
@@ -127,10 +133,18 @@ its plan quota is spent.
 
 † Gemini 3.8 Flash High's function batteries were quota-paced on Google AI Plus from 2026-09-28; its last cell (`stats_f.ir.aarch64`) ran on 2026-11-15 (Google AI Pro, Antigravity 1.5.7), so the row is now complete: 210/224 first attempt, 224 within four (211 before one output-limit attempt was scored under the 2026-11-15 rule; see the methodology notes).
 
-**Gemini 4 Hydrogen High (Antigravity; added 2026-11-15) is the first model at 224/224 on the first attempt**, and
-leads the app battery (93/96). Gemini 4 Argon High (Antigravity, Google AI Pro; added 2026-11-14) is 191/224: Gemini's safety filter blocked 29
+**Codex GPT-6.2 Astra and GPT-6.2 Sol (added 2026-11-22)** score 222/224 and 220/224 on functions first attempt at their
+default `low` effort (Astra the best Codex row so far), at a median 8 s a call, usually with no reasoning tokens. Codex sends our system prompt first for GPT-6.2 despite the new `instructions` placement
+(re-audited). **Gemini 4 Neon High (Antigravity, Google AI Pro; added 2026-11-22) is the first model to pass every app cell and
+every hex-program cell on the first attempt** (96/96 and 16/16), with 16/16 hex functions and 220/224 functions (224
+within four). **Gemini 4 Hydrogen High (Antigravity; added 2026-11-15) is the first model at 224/224 on the first
+attempt** (93/96 on apps). Gemini 4 Argon High (Antigravity, Google AI Pro; added 2026-11-14) is 191/224: Gemini's safety filter blocked 29
 cells on the first attempt, 28 of them in the long battery; on the 195 it could answer first time it passed 191.
-In progress and not in the tables until complete: Claude Sonnet 4.6, Opus 4.6 and Opus 4.5, Kimi K2.7 Code
+Claude Sonnet 4.6 (finished 2026-11-19) is 196/224 on functions but 58/96 on apps and 0/16 on hex programs: on whole
+programs it spends Claude Code's 32,000-token output cap thinking and writes nothing.
+Claude Opus 4.5 (finished 2026-11-19) is 218/224 on functions, 91/96 on apps and 2/16 (12 within four) on hex programs.
+Claude Opus 4.6 (finished 2026-11-25) is 193/224 on functions (224 within four), 80/96 on apps and 9/16 (12 within four) on hex programs.
+In progress and not in the tables until complete: Kimi K2.7 Code
 Highspeed (running between Kimi's usage caps; K3.1 Pro Highspeed is complete: 86/96 apps first attempt).
 
 Added 2026-11-11 and 11-12: five Codex models (GPT-6.1 Sol and Terra; GPT-5.6 Sol, Terra and Luna), Claude Opus 5,
@@ -158,10 +172,15 @@ Local models are reported separately. Apple's on-device model (AFM 3 Core Advanc
 stream and IR paths only) passed 0 of 32 cells. On this DGX Spark, the open-weight Qwen models (Qwen3-Coder-Next,
 Qwen3-30B-A3B, Qwen2.5-14B, Qwen3.6) score 3-8% first try; Aleph Alpha Kolibri-1 (FP8, vLLM, given an
 output-token budget equal to the most any vendor model used per call) scores 58/224 (26%), 97/224 (43%)
-within four, and no QBE cell: [Local models](reports/live-model-eval-cross-vendor.md#local-models-dgx-spark-and-apples-on-device-model-on-a-mac).
+within four, and no QBE cell. Qwen3.8-Flash-Next (NVFP4, served on the user's two-Spark DGX cluster, same
+token-budget rule) scores 93/224 (42%) first attempt, 170/224 (76%) within four, apps 41/96
+(77 within four). Xiaomi MiMo-V2.6-Flash-MOPD (FP8, same cluster and rule) is now the best local model: 103/224 (46%), 187/224
+(83%) within four, apps 49/96 (all 96 within four). ServiceNow Apriel-1.6-15B-Thinker (BF16, this machine, token budget): 44/224 (20%), 101/224
+(45%) within four, apps 0/96: [Local models](reports/live-model-eval-cross-vendor.md#local-models-dgx-spark-and-apples-on-device-model-on-a-mac).
 An opt-in `assisted` variant (notes on AArch64 constants, x86 addressing, a QBE cheat sheet, structured
 examples, and explained failures; same rules and checks) lifts weaker models a lot on rounds 1 + 2: Haiku 4.5
 58% to 89%, MAI-Code 55% to 89%, GPT-6 Luna 67% to 80%, Qwen3-Coder-Next 9% to 24%, almost all of it on QBE.
+Strong models gain too (added 2026-11-25): Opus 4.8 75% to 92% (QBE 19/36 to 36/36), Sonnet 5 81% to 85%.
 Baseline stays the headline: [`reports/live-model-eval-assisted.md`](reports/live-model-eval-assisted.md).
 
 Raw assembly is easy for nearly
@@ -189,14 +208,20 @@ interpreter and a JSON validator, asm and stream paths, both ISAs, 3 samples, up
 
 | Model | First attempt | Within 4 | Mean attempts |
 |---|---|---|---|
+| Gemini 4 Neon High (Antigravity) | **96/96 (100%)** | 96/96 (100%) | 1.00 |
 | Grok 4.6 | **95/96 (99%)** | 96/96 (100%) | 1.01 |
 | Codex GPT-6 Astra | **94/96 (98%)** | 96/96 (100%) | 1.02 |
+| Gemini 4 Hydrogen High (Antigravity) | **93/96 (97%)** | 96/96 (100%) | 1.04 |
 | Codex GPT-6.1 Terra | **92/96 (96%)** | 96/96 (100%) | 1.05 |
+| Claude Opus 4.5 | **91/96 (95%)** | 96/96 (100%) | 1.05 |
+| Codex GPT-6.2 Astra | **91/96 (95%)** | 96/96 (100%) | 1.05 |
+| Codex GPT-6.2 Sol | **91/96 (95%)** | 96/96 (100%) | 1.05 |
 | Claude Mythos 5.1 | **90/96 (94%)** | 96/96 (100%) | 1.06 |
 | Claude Opus 5.5 | **89/96 (93%)** | 96/96 (100%) | 1.07 |
 | Codex GPT-6.1 Sol | **89/96 (93%)** | 96/96 (100%) | 1.07 |
 | Grok 4.7 | **89/96 (93%)** | 96/96 (100%) | 1.08 |
 | Grok 4.7 build-fast | **89/96 (93%)** | 96/96 (100%) | 1.08 |
+| Gemini 3.8 Flash High (Antigravity) | **88/96 (92%)** | 96/96 (100%) | 1.09 |
 | Claude Haiku 5.5 | **88/96 (92%)** | 96/96 (100%) | 1.09 |
 | Claude Opus 4.8 | **88/96 (92%)** | 96/96 (100%) | 1.08 |
 | Kimi K3.1 Pro Highspeed | **86/96 (90%)** | 96/96 (100%) | 1.10 |
@@ -209,28 +234,39 @@ interpreter and a JSON validator, asm and stream paths, both ISAs, 3 samples, up
 | Claude Fable 5.2 | **83/96 (86%)** | 96/96 (100%) | 1.15 |
 | Kimi K3 | **83/96 (86%)** | 96/96 (100%) | 1.15 |
 | Claude Opus 4.7 | **81/96 (84%)** | 96/96 (100%) | 1.16 |
+| Claude Opus 4.6 | **80/96 (83%)** | 96/96 (100%) | 1.18 |
 | Codex GPT-5.6 Sol | **80/96 (83%)** | 96/96 (100%) | 1.17 |
 | Codex GPT-6 Sol | **78/96 (81%)** | 95/96 (99%) | 1.21 |
 | Claude Sonnet 5 | **76/96 (79%)** | 95/96 (99%) | 1.27 |
 | Grok 4.5 | **76/96 (79%)** | 96/96 (100%) | 1.25 |
 | Codex GPT-5.6 Terra | **68/96 (71%)** | 96/96 (100%) | 1.33 |
+| Mistral Large 4 | **67/96 (70%)** | 91/96 (95%) | 1.55 |
 | DeepSeek V4.1 Flash (Fireworks) | **65/96 (68%)** | 93/96 (97%) | 1.44 |
+| Claude Sonnet 4.6 | **58/96 (60%)** | 72/96 (75%) | 1.93 |
 | Claude Sonnet 4.5 | **54/96 (56%)** | 93/96 (97%) | 1.64 |
+| Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | **49/96 (51%)** | 96/96 (100%) | 1.66 |
+| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | **41/96 (43%)** | 77/96 (80%) | 2.08 |
 | Codex GPT-5.6 Luna | **31/96 (32%)** | 80/96 (83%) | 2.31 |
 | MiniMax M3 (Fireworks) | **29/96 (30%)** | 62/96 (65%) | 2.59 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | **23/96 (24%)** | 64/96 (67%) | 2.61 |
+| Codex GPT-6 Luna | **20/96 (21%)** | 79/96 (82%) | 2.57 |
+| Claude Haiku 4.5 | **15/96 (16%)** | 59/96 (61%) | 2.98 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | **14/96 (15%)** | 59/96 (61%) | 3.04 |
 | OpenAI gpt-oss-120b (Fireworks) | **10/96 (10%)** | 32/96 (33%) | 3.38 |
 | Qwen 3.8 27B (Cerebras) | **9/96 (9%)** | 29/96 (30%) | 3.46 |
 | OpenAI gpt-oss-120b (Cerebras) | **8/96 (8%)** | 34/96 (35%) | 3.45 |
 | Aleph Alpha Kolibri-1 FP8, token budget (local) | **3/96 (3%)** | 16/96 (17%) | 3.78 |
+| ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | **0/96 (0%)** | 4/96 (4%) | 3.98 |
 
-Grok 4.6 and Astra are one cell apart, which is within noise. Twelve models were added on 2026-11-11 and 11-12:
-Codex GPT-6.1 Terra (96%) is third here although it trails GPT-6.1 Sol on functions; Claude Fable 5, Opus 5 and
+Gemini 4 Neon High is the only model to pass all 96 on the first attempt; Grok 4.6 (95), Codex GPT-6 Astra (94) and
+Gemini 4 Hydrogen High (93) follow, one cell apart each, which is within noise. Codex GPT-6.2 Sol and Astra (91 each,
+added 2026-11-22) do not improve on GPT-6 Astra here. Codex GPT-6 Luna (added 2026-11-23, 20/96) completes the Luna
+line below GPT-5.6 Luna (31). Twelve models were added on 2026-11-11 and 11-12:
+Codex GPT-6.1 Terra (96%) is fifth here although it trails GPT-6.1 Sol on functions; Claude Fable 5, Opus 5 and
 Opus 4.7 sit together at 84-88%; Grok 4.5 (79%) completes the Grok line; the open-weight gpt-oss-120b and Qwen 3.8
 27B pass 8-10 of 96. Opus 4.8, Sonnet 5 and 4.5, GPT-6 Sol, Kimi K3.1 Pro
 and three Fireworks models were added on 2026-11-10/11; Opus 4.8 (92%) is level with Opus 5.5 here although QBE
-holds it to 78% on functions, and GPT-6 Sol (81%) trails Astra by 16 cells although the two are tied on functions. Of the local models only Kolibri-1 runs the app battery (token-budget mode); the Ollama-served Qwen models do not, by decision. The frontier models' most common first-attempt error is an AArch64
+holds it to 78% on functions, and GPT-6 Sol (81%) trails Astra by 16 cells although the two are tied on functions. Of the local models, MiMo-V2.6-Flash-MOPD (51%), Qwen3.8-Flash-Next (43%), Kolibri-1 and Apriel-1.6 run the app battery (token-budget mode); the Ollama-served Qwen models do not, by decision. The frontier models' most common first-attempt error is an AArch64
 `mov` of an immediate no single instruction can encode. Report, including the sandbox-escape fix and the
 asm/stream acceptance parity work: [`reports/live-model-eval-apps.md`](reports/live-model-eval-apps.md).
 

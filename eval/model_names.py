@@ -6,6 +6,7 @@ NEW_NAMES = {
     "codex:gpt-6.1-sol": "Codex GPT-6.1 Sol", "codex:gpt-6.1-terra": "Codex GPT-6.1 Terra",
     "codex:gpt-5.6-sol": "Codex GPT-5.6 Sol", "codex:gpt-5.6-terra": "Codex GPT-5.6 Terra",
     "codex:gpt-5.6-luna": "Codex GPT-5.6 Luna",
+    "codex:gpt-6.2-sol": "Codex GPT-6.2 Sol", "codex:gpt-6.2-astra": "Codex GPT-6.2 Astra",
     "cerebras:gpt-oss-120b": "OpenAI gpt-oss-120b (Cerebras)", "fireworks:gpt-oss-120b": "OpenAI gpt-oss-120b (Fireworks)",
     "cerebras:qwen-3.8-27b": "Qwen 3.8 27B (Cerebras)",
     "kimi:kimi-code/k3.1-pro-highspeed": "Kimi K3.1 Pro Highspeed",
@@ -15,14 +16,28 @@ NEW_NAMES = {
     "claude-sonnet-4-6": "Claude Sonnet 4.6",
     "agy:gemini-4-argon-high": "Gemini 4 Argon High (Antigravity)",
     "agy:gemini-4-hydrogen-high": "Gemini 4 Hydrogen High (Antigravity)",
+    "agy:gemini-4-neon-high": "Gemini 4 Neon High (Antigravity)",
+    "agy:gemini-4-carbon-high": "Gemini 4 Carbon High (Antigravity)",
     "copilot:kimi-k3": "Kimi K3 via Copilot",
     "vibe:mistral-large-4-0-3": "Mistral Large 4 (Vibe harness)", "vibe:mistral-medium-3.5": "Mistral Medium 3.5 (Vibe harness)",
+    "vibe:zai-glm-5-3-flash": "GLM-5.3 Flash (Vibe harness)",
+    "vibe:glm-5-3": "GLM-5.3 (Vibe harness)",
+    "vibe:deepseek-v4-1-flash-1017": "DeepSeek V4.1 Flash (Vibe harness)",
     "mistral:mistral-large-4": "Mistral Large 4",
+    "mistral:mistral-medium-3-5": "Mistral Medium 3.5",
     "muse:muse-spark-1.3-contributor": "Meta Muse Spark 1.3 (Muse Code harness)",
     "muse:muse-wonder-full-1.0-contributor": "Meta Muse Wonder Full 1.0 (Muse Code harness)",
     "muse:muse-wonder-1.0-contributor": "Meta Muse Wonder 1.0 (Muse Code harness)",
     "muse:muse-ember-1.0-contributor": "Meta Muse Ember 1.0 (Muse Code harness)",
     "local:vllm:Qwen3.8-Flash-Next": "Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster)",
+    "Aleph-Alpha/Kolibri-1": "Aleph Alpha Kolibri-1 FP8, token budget (local)",  # hex tables' key
+    "Qwen3.8-Flash-Next": "Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster)",  # hex tables' key
+    "local:vllm:MiMo-V2.6-Flash-MOPD": "Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster)",
+    "MiMo-V2.6-Flash-MOPD": "Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster)",
+    "local:vllm:Muse-Glimmer-30B-BF16": "Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster)",
+    "Muse-Glimmer-30B-BF16": "Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster)",  # hex tables' key
+    "local:vllm:ServiceNow-AI/Apriel-1.6-15b-Thinker": "ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local)",
+    "ServiceNow-AI/Apriel-1.6-15b-Thinker": "ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local)",
 }
 
 # Models that run on the user's own hardware through a vendor's route: local models in every table and in the
@@ -37,22 +52,30 @@ def is_local(label: str) -> bool:
 
 # Run directories (prefixes under eval/runs/) whose battery is not complete yet: unreported until it is.
 IN_PROGRESS = (
-    # Qwen3.8-Flash-Next on the user's DGX Spark cluster (jumps the queue, user 11-16), started 2026-11-16
-    "qwen38-flash-next-budget-20261116", "hex-qwen38-flash-next-budget-20261116",
-    "apps-qwen38-flash-next-budget-20261116", "apps-hex-qwen38-flash-next-budget-20261116",
-    "claude-sonnet-4-6-20261111", "hex-claude-sonnet-4-6-20261111", "apps-claude-sonnet-4-6-20261111",
-    "apps-hex-claude-sonnet-4-6-20261111",
-    "claude-opus-4-6-20261111", "hex-claude-opus-4-6-20261111", "apps-claude-opus-4-6-20261111",
-    "apps-hex-claude-opus-4-6-20261111",
-    "claude-opus-4-5-20251101-20261111", "hex-claude-opus-4-5-20251101-20261111",
-    "apps-claude-opus-4-5-20251101-20261111", "apps-hex-claude-opus-4-5-20251101-20261111",
+    "smoke-agy-neon-high-20261121",  # Gemini 4 Neon High smoke check (the full benchmark is reported)
+    "smoke-agy-carbon-high-20261125", "agy-carbon-high-20261125", "hex-agy-carbon-high-20261125",  # user 11-25
+    "apps-agy-carbon-high-20261125", "apps-hex-agy-carbon-high-20261125",
+    # Mistral Medium 3.5 tool-free on the last of November's API allowance (user 11-25): rounds 1-2 + part of long
+    "mistral-medium-3-5-r1-20261125", "mistral-medium-3-5-r2-20261125",
+    "mistral-medium-3-5-long-20261125", "mistral-medium-3-5-adv-20261125",
+    # Vibe harness study rows (user 11-25): reported apart, never main-table rows (all three complete 11-26)
+    "smoke-vibe-glm-5-3-flash-20261125",  # its smoke check (the full GLM-5.3 Flash study is reported)
+    "smoke-vibe-glm-5-3-20261125",  # smoke (the full GLM-5.3 study is reported)
+    "smoke-vibe-deepseek-v4-1-flash-20261125",  # smoke (the full DeepSeek V4.1 Flash study is reported)
+    # Codex GPT-6.2 Sol and Astra (user 2026-11-22), Codex 0.171.0
+    "smoke-codex-gpt-6.2-sol-20261122", "smoke-codex-gpt-6.2-astra-20261122",  # smoke checks (full runs reported)
+    "smoke-mimo-flash-mopd-20261122",  # MiMo-V2.6-Flash-MOPD smoke check (the full benchmark is reported)
+    # Meta Muse Glimmer 30B BF16 on the DGX Spark cluster (user 2026-11-25; live 11-26): FP8 follows
+    "smoke-glimmer-30b-bf16-budget-20261126", "glimmer-30b-bf16-budget-20261126", "hex-glimmer-30b-bf16-budget-20261126",
+    "apps-glimmer-30b-bf16-budget-20261126", "apps-hex-glimmer-30b-bf16-budget-20261126",
+    # The declared study rerun (user go-ahead 2026-11-25; complete, reported in live-model-eval-declared.md by
+    # eval/declared_tables.py): kept here for good so neither arm becomes a hex-table row
+    "apps-hex-declared-opus-20261125",
+    "apps-hex-declared-baseline-opus-20261125",  # its baseline arm (3 samples): a study, never a hex-table row
     "kimi-kimi-for-coding-highspeed-20261111", "hex-kimi-kimi-for-coding-highspeed-20261111",
     "apps-kimi-kimi-for-coding-highspeed-20261111", "apps-hex-kimi-kimi-for-coding-highspeed-20261111",
     "copilot-kimi-k3-20261112", "hex-copilot-kimi-k3-20261112", "apps-copilot-kimi-k3-20261112",  # started 11-12
     "apps-hex-copilot-kimi-k3-20261112",
-    # Apriel-1.6-15B-Thinker local baseline, started 11-13
-    "apriel-budget-20261113", "hex-apriel-budget-20261113", "apps-apriel-budget-20261113",
-    "apps-hex-apriel-budget-20261113",
     # the paid-tier half of the Muse tier comparison (complete 11-16): a study pair in effort_tables.py, never a row
     "muse-tier-paid-spark-1.3-20261113", "apps-muse-tier-paid-spark-1.3-20261113",
     # Grok 4.7 misleading_hint / terse on the adversarial battery (user 11-16): a variant study, never a row
@@ -60,6 +83,7 @@ IN_PROGRESS = (
     "mai-code-foundry-adv-variants-20261116",  # MAI-Code via Foundry, baseline + both variants: a study, not a row
     # second long-battery samples (run-to-run variation; reported apart once written up, never a model's row)
     "long-s2-grok-4.7-build-fast-20261113", "long-s2-grok-4.7-20261113", "long-s2-grok-4.6-20261113",
+    "long-s2-gpt-6-astra-20261121", "long-s2-gpt-6-sol-20261121",  # Codex second samples (user 11-21)
 )
 
 

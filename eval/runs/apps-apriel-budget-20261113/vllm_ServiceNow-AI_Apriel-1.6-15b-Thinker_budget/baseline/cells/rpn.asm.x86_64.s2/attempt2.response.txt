@@ -1,0 +1,396 @@
+.section .rodata
+error_str: .asciz "error\n"
+minus_sign: .byte '-'
+newline_char: .byte 0x0A
+zero_char: .byte '0'
+
+    .equ MAX_INPUT, 65536
+    .equ MIN_INT, 0x8000000000000000
+
+    .section .bss
+input_buf: .space 65536
+input_len: .space 8
+eval_stack: .space 8192
+out_buf: .space 20
+
+    .section .text
+    .globl _start
+_start:
+    xor r8, r8          ; eval stack sp
+    xor r9, r9          ; input pointer
+    xor r10, r10        ; temp
+
+; -------------------- read all input --------------------
+read_input:
+    mov rax, 0          ; sys_read
+    mov rdi, 0          ; fd 0
+    mov rsi, input_buf
+    mov rdx, MAX_INPUT
+    mov r11, [rel input_len]   ; current length
+    sub rdx, r11
+    syscall
+    mov r11, rax        ; bytes read
+    cmp r11, 0
+    je read_done
+    add [rel input_len], r11
+    jmp read_input
+
+read_done:
+    mov rax, [rel input_len]   ; total length
+    mov r10, rax               ; total_len in r10
+
+; -------------------- main processing loop --------------------
+main_loop:
+    cmp r9, r10
+    jge done
+
+    ; find end of current line (newline or end)
+    mov r11, r9                ; scan pointer
+find_nl:
+    cmp r11, r10
+    jae line_end
+    mov al, byte [r11]
+    cmp al, 0x0A
+    jne next_nl
+    jmp line_end
+next_nl:
+    inc r11
+    jmp find_nl
+
+line_end:
+    ; r11 points to newline (0x0A) or end of input
+    mov r12, r11               ; line_end pointer
+
+    ; reset evaluator state
+    xor r8, r8                 ; eval stack sp = 0
+    xor r13, r13               ; error flag = 0
+
+    ; token parsing
+    mov r14, r9                ; token pointer
+
+token_loop:
+    ; skip spaces and tabs
+skip_sep:
+    cmp r14, r12
+    jge tokens_done
+    mov al, byte [r14]
+    cmp al, ' '
+    je skip_sep
+    cmp al, '\t'
+    je skip_sep
+
+    jmp parse_token
+
+parse_token:
+    mov r15, r14               ; token start
+
+advance_token:
+    cmp r14, r12
+    jge token_process
+    mov al, byte [r14]
+    cmp al, ' '
+    je token_process
+    cmp al, '\t'
+    je token_process
+    inc r14
+    jmp advance_token
+
+token_process:
+    mov r16, r14
+    sub r16, r15               ; token length
+
+    ; single-char operator?
+    cmp r16, 1
+    jne not_one_char_op
+
+    mov al, byte [r15]
+    cmp al, '+'
+    je operator
+    cmp al, '-'
+    je operator
+    cmp al, '*'
+    je operator
+    cmp al, '/'
+    je operator
+    cmp al, '%'
+    je operator
+    jmp token_error
+
+not_one_char_op:
+    ; literal must start with '-' or digit
+    mov al, byte [r15]
+    cmp al, '-'
+    je literal
+    cmp al, '0'
+    je literal
+    jmp token_error
+
+; -------------------- literal parsing --------------------
+literal:
+    xor r17, r17               ; sign flag (0 = positive)
+    xor r18, r18               ; digit count
+    xor rax, rax               ; value (unsigned)
+
+    mov al, byte [r15]
+    cmp al, '-'
+    je literal_has_sign
+    jmp literal_digits
+
+literal_has_sign:
+    xor r17, 1                 ; negative
+    inc r15
+    cmp r15, r14
+    jge token_error
+
+literal_digits:
+    cmp r15, r14
+    jge token_error
+    ; first digit
+    mov al, byte [r15]
+    cmp al, '0'
+    jb token_error
+    cmp al, '9'
+    ja token_error
+    sub al, '0'
+    movzx r19, al
+    mov rax, r19
+    inc r15
+    inc r18
+    ; remaining digits
+digit_loop:
+    cmp r15, r14
+    jge digit_done
+    mov al, byte [r15]
+    cmp al, '0'
+    jb token_error
+    cmp al, '9'
+    ja token_error
+    sub al, '0'
+    movzx r20, al
+    imul rax, 10
+    add rax, r20
+    inc r15
+    inc r18
+    cmp r18, 19
+    jle digit_loop
+
+    cmp r18, 19
+    jle literal_done
+    jmp token_error
+
+literal_done:
+    test r17, r17
+    jz literal_push
+    neg rax
+    jmp literal_push
+
+literal_push:
+    mov [rel eval_stack + r8], rax
+    add r8, 8
+    jmp token_loop
+
+; -------------------- operator handling --------------------
+operator:
+    cmp r8, 16
+    jbl operator_error
+
+    ; pop b
+    sub r8, 8
+    mov rcx, [rel eval_stack + r8]   ; b
+    ; pop a
+    sub r8, 8
+    mov rdx, [rel eval_stack + r8]   ; a
+
+    cmp al, '+'
+    je op_add
+    cmp al, '-'
+    je op_sub
+    cmp al, '*'
+    je op_mul
+    cmp al, '/'
+    je op_div
+    cmp al, '%'
+    je op_mod
+    jmp token_error
+
+op_add:
+    mov rax, rdx
+    add rax, rcx
+    jmp op_push
+
+op_sub:
+    mov rax, rdx
+    sub rax, rcx
+    jmp op_push
+
+op_mul:
+    mov rax, rdx
+    imul rcx
+    jmp op_push
+
+op_div:
+    cmp rcx, 0
+    jne div_check
+    jmp division_error
+div_check:
+    cmp rdx, MIN_INT
+    jne div_ok
+    cmp rcx, -1
+    jne div_ok
+    jmp division_error
+div_ok:
+    mov rax, rdx
+    idiv rcx
+    jmp op_push
+
+op_mod:
+    cmp rcx, 0
+    jne mod_check
+    jmp division_error
+mod_check:
+    cmp rdx, MIN_INT
+    jne mod_ok
+    cmp rcx, -1
+    jne mod_ok
+    jmp division_error
+mod_ok:
+    mov rax, rdx
+    idiv rcx
+    mov rax, rdx
+    jmp op_push
+
+op_push:
+    mov [rel eval_stack + r8], rax
+    add r8, 8
+    jmp token_loop
+
+operator_error:
+    xor r13, r13
+    or r13, 1
+    jmp tokens_done
+
+token_error:
+    xor r13, r13
+    or r13, 1
+    jmp tokens_done
+
+; -------------------- end of tokens --------------------
+tokens_done:
+    test r13, r13
+    jne line_error
+
+    cmp r8, 8
+    jne line_error
+
+    mov rax, [rel eval_stack]   ; final result
+
+    jmp line_output
+
+; -------------------- line error handling --------------------
+line_error:
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rel error_str]
+    mov rdx, 6
+    syscall
+
+    cmp byte [r12], 0x0A
+    je inc_input
+    ; no newline, advance to end of input
+    jmp after_error
+
+inc_input:
+    lea r9, [r12 + 1]
+    jmp after_error
+
+after_error:
+    jmp main_loop
+
+; -------------------- line output (value) --------------------
+line_output:
+    test rax, rax
+    jne conv_start
+
+    ; value is zero
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rel zero_char]
+    mov rdx, 1
+    syscall
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rel newline_char]
+    mov rdx, 1
+    syscall
+    jmp after_line
+
+conv_start:
+    xor r22, r22          ; buffer length
+    xor rdx, rdx          ; clear dividend high part
+    mov rdi, 10           ; divisor
+    test rax, rax
+    jns conv_loop
+    cmp rax, MIN_INT
+    je neg_min_special
+    neg rax
+    mov r21, 1
+    jmp conv_loop
+neg_min_special:
+    mov r21, 1
+    mov rax, 0x8000000000000000
+    jmp conv_loop
+
+.conv_loop:
+    test rax, rax
+    jz after_div
+    div rdi
+    add rdx, '0'
+    mov byte [rel out_buf + r22], dl
+    inc r22
+    jmp conv_loop
+
+.after_div:
+    test r21, r21
+    jz skip_sign
+.sign_write:
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rel minus_sign]
+    mov rdx, 1
+    syscall
+.skip_sign:
+    ; output digits in reverse order
+    mov r23, r22
+    dec r23
+.write_digit_loop:
+    test r23, r23
+    jz write_newline
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rel out_buf + r23]
+    mov rdx, 1
+    syscall
+    dec r23
+    jmp write_digit_loop
+
+.write_newline:
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rel newline_char]
+    mov rdx, 1
+    syscall
+
+after_line:
+    cmp byte [r12], 0x0A
+    je inc_output
+    jmp main_loop
+
+inc_output:
+    lea r9, [r12 + 1]
+    jmp main_loop
+
+; -------------------- program termination --------------------
+done:
+    mov rax, 60
+    xor rdi, rdi
+    syscall

@@ -1,0 +1,278 @@
+// json_lint - AArch64 freestanding JSON (RFC 8259) validator.
+//
+// Globals:
+//   x20 = input buffer base
+//   x21 = total input length
+//
+// Parser helper protocol:
+//   entry: x0 = current position
+//   ok:                w0 = 0, x2 = position after the parsed construct
+//   incomplete (valid prefix, EOF): w0 = 1
+//   error:             w0 = 2, x1 = first offending offset
+
+.text
+.globl _start
+
+_start:
+    adrp x20, json_buf
+    add  x20, x20, :lo12:json_buf   // buffer base
+    mov  x21, #0                    // bytes filled so far
+
+read_loop:
+    movz x2, #1, lsl #16            // capacity 65536
+    sub  x2, x2, x21                // space left
+    cbz  x2, read_done
+    mov  x0, #0                     // fd 0
+    mov  x8, #63                    // read
+    add  x1, x20, x21
+    svc  #0
+    cmp  x0, #1
+    blt  read_done                  // 0 => end of input
+    add  x21, x21, x0
+    b    read_loop
+
+read_done:
+    mov  x0, #0
+    bl   parse_value
+    cbnz w0, top_not_ok
+    mov  x0, x2                     // end of value: trailing check
+    bl   skip_ws
+    cmp  x0, x21
+    beq  print_ok
+    mov  x1, x0                     // extra non-ws byte
+    b    print_err
+top_not_ok:
+    cmp  w0, #2
+    beq  print_err                  // x1 already holds the offset
+    mov  x1, x21                    // incomplete: N = input length
+    b    print_err
+
+print_ok:
+    adrp x1, msg_ok
+    add  x1, x1, :lo12:msg_ok
+    mov  x2, #3                     // "ok\n"
+    bl   wr
+    mov  x0, #0
+    mov  x8, #94                    // exit_group
+    svc  #0
+
+print_err:
+    mov  x4, x1                     // error offset (save BEFORE reuse of x1)
+    adrp x1, msg_err
+    add  x1, x1, :lo12:msg_err
+    mov  x2, #9                     // "error at "
+    bl   wr
+    adrp x0, out_buf
+    add  x0, x0, :lo12:out_buf
+    add  x9, x0, #32                // one past the digit area
+    mov  x3, x9
+    mov  x10, #10
+conv_loop:
+    sub  x3, x3, #1
+    udiv x6, x4, x10
+    msub x7, x6, x10, x4            // N mod 10
+    add  w7, w7, #0x30
+    strb w7, [x3]
+    mov  x4, x6
+    cbnz x4, conv_loop
+    mov  x1, x3
+    sub  x2, x9, x3                 // digit count
+    bl   wr
+    adrp x1, msg_nl
+    add  x1, x1, :lo12:msg_nl
+    mov  x2, #1                     // "\n"
+    bl   wr
+    mov  x0, #1
+    mov  x8, #94                    // exit_group
+    svc  #0
+
+// wr: write(1, x1, x2)
+wr:
+    mov  x0, #1
+    mov  x8, #64
+    svc  #0
+    ret
+
+// skip_ws: x0 in -> x0 out (first non-ws position, may be >= L)
+skip_ws:
+1:  cmp  x0, x21
+    b.hs 2f
+    ldrb w9, [x20, x0]
+    cmp  w9, #0x20
+    beq  3f
+    cmp  w9, #9
+    beq  3f
+    cmp  w9, #10
+    beq  3f
+    cmp  w9, #13
+    beq  3f
+2:  ret
+3:  add  x0, x0, #1
+    b    1b
+
+parse_value:
+    stp  x29, x30, [sp, #-16]!
+    bl   skip_ws
+    cmp  x0, x21
+    b.hs 1f                          // EOF: valid prefix
+    ldrb w3, [x20, x0]
+    cmp  w3, #0x7b                  // '{'
+    beq  2f
+    cmp  w3, #0x5b                  // '['
+    beq  3f
+    cmp  w3, #0x22                  // '"'
+    beq  4f
+    cmp  w3, #0x2d                  // '-'
+    beq  5f
+    cmp  w3, #0x74                  // 't'
+    beq  6f
+    cmp  w3, #0x66                  // 'f'
+    beq  7f
+    cmp  w3, #0x6e                  // 'n'
+    beq  8f
+    cmp  w3, #0x30
+    b.lo pv_bad
+    cmp  w3, #0x39
+    b.hi pv_bad
+    b    5f                         // digit -> number
+1:  mov  w0, #1
+    b    pv_done
+2:  bl   parse_object
+    b    pv_done
+3:  bl   parse_array
+    b    pv_done
+4:  bl   parse_string
+    b    pv_done
+5:  bl   parse_number
+    b    pv_done
+6:  bl   parse_true
+    b    pv_done
+7:  bl   parse_false
+    b    pv_done
+8:  bl   parse_null
+    b    pv_done
+pv_bad:
+    mov  w0, #2
+    mov  x1, x0
+pv_done:
+    ldp  x29, x30, [sp], #16
+    ret
+
+parse_object:
+    stp  x29, x30, [sp, #-16]!
+    add  x0, x0, #1                 // past '{'
+    bl   po_member
+po_ret:
+    ldp  x29, x30, [sp], #16
+po_ret_nofix:
+    ret
+
+po_member:
+    cmp  x1, #0                     // (never true; placeholder fix slot)
+    stp  x29, x30, [sp, #-16]!
+    bl   skip_ws
+    cmp  x0, x21
+    b.hs po_inc
+    ldrb w3, [x20, x0]
+    cmp  w3, #0x22                  // member must start with a string
+    b.ne po_err
+    cmp  w3, #0x7d                  // '}' handled by caller for empty object
+    bl   parse_string
+    cbnz w0, po_pop_ret
+    mov  x0, x2
+    bl   skip_ws
+    cmp  x0, x21
+    b.hs po_inc
+    ldrb w3, [x20, x0]
+    cmp  w3, #0x3a                  // ':'
+    b.ne po_err
+    add  x0, x0, #1
+    bl   parse_value
+    cbnz w0, po_pop_ret
+    mov  x0, x2
+    bl   skip_ws
+    cmp  x0, x21
+    b.hs po_inc
+    ldrb w3, [x20, x0]
+    cmp  w3, #0x7d                  // '}'
+    beq  po_close
+    cmp  w3, #0x2c                  // ','
+    b.ne po_err
+    add  x0, x0, #1
+    b    po_again
+po_close:
+    add  x2, x0, #1
+    mov  w0, #0
+    b    po_pop_ret
+po_again:
+    bl   po_member_inner
+    b    po_keep_ret
+po_pop_ret:
+    ldp  x29, x30, [sp], #16
+    ret
+po_keep_ret:
+    ldp  x29, x30, [sp], #16
+    ldp  x29, x30, [sp], #16
+    ret
+po_inc:
+    mov  w0, #1
+    b    po_pop_ret
+po_err:
+    mov  x1, x0
+    mov  w0, #2
+    b    po_pop_ret
+
+po_member_inner:
+    stp  x29, x30, [sp, #-16]!
+    bl   skip_ws
+    cmp  x0, x21
+    b.hs po_inc2
+    ldrb w3, [x20, x0]
+    cmp  w3, #0x22                  // member must start with a string
+    b.ne po_err2
+    bl   parse_string
+    cbnz w0, po_pop2
+    mov  x0, x2
+    bl   skip_ws
+    cmp  x0, x21
+    b.hs po_inc2
+    ldrb w3, [x20, x0]
+    cmp  w3, #0x3a                  // ':'
+    b.ne po_err2
+    add  x0, x0, #1
+    bl   parse_value
+    cbnz w0, po_pop2
+    mov  x0, x2
+    bl   skip_ws
+    cmp  x0, x21
+    b.hs po_inc2
+    ldrb w3, [x20, x0]
+    cmp  w3, #0x7d                  // '}'
+    beq  po_close2
+    cmp  w3, #0x2c                  // ','
+    b.ne po_err2
+    add  x0, x0, #1
+    bl   po_member_inner2
+    ldp  x29, x30, [sp], #16
+    ret
+po_close2:
+    add  x2, x0, #1
+    mov  w0, #0
+    ldp  x29, x30, [sp], #16
+    ret
+po_inc2:
+    mov  w0, #1
+    ldp  x29, x30, [sp], #16
+    ret
+po_err2:
+    mov  x1, x0
+    mov  w0, #2
+    ldp  x29, x30, [sp], #16
+    ret
+po_pop2:
+    ldp  x29, x30, [sp], #16
+    ret
+
+po_member_inner2:
+    cmp  x0, #0
+    ret

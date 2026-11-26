@@ -1,0 +1,218 @@
+```asm
+// bf: Brainfuck interpreter for AArch64 Linux, no libc, no CRT.
+// stdin = program, '!', then program input.
+
+    .text
+    .globl _start
+
+_start:
+    // ---- read all of stdin into inbuf ----
+    // x9 = 65536 (input capacity), x10 = bytes read so far
+    movz x9, #1, lsl #16
+    mov x10, #0
+read_loop:
+    mov x0, #0                  // fd 0
+    adrp x1, inbuf
+    add x1, x1, :lo12:inbuf
+    add x1, x1, x10             // buf + total
+    sub x2, x9, x10             // room left
+    mov x8, #63                 // read
+    svc #0
+    cbz x0, read_done           // 0 = end of input
+    add x10, x10, x0
+    b read_loop
+read_done:
+    adrp x19, inbuf
+    add x19, x19, :lo12:inbuf   // x19 = inbuf base
+    mov x1, x10                 // x1 = total input length
+
+    // ---- split at first '!' ----
+    // x4 = program length, x5 = offset of program input
+    mov x2, #0
+find_bang:
+    cmp x2, x1
+    b.hs no_bang
+    ldrb w3, [x19, x2]
+    cmp w3, #0x21
+    b.eq found_bang
+    add x2, x2, #1
+    b find_bang
+no_bang:
+    mov x4, x1                  // whole input is the program
+    mov x5, x1                  // input is empty (offset = total)
+    b got_split
+found_bang:
+    mov x4, x2                  // program ends before '!'
+    add x5, x2, #1              // program input starts after '!'
+got_split:
+
+    // ---- jump table base ----
+    adrp x23, jumptable
+    add x23, x23, :lo12:jumptable
+
+    // ---- bracket check + jump table ----
+    // bracket stack on the machine stack: 1000 slots * 8 bytes
+    sub sp, sp, #8096
+    // x6 = depth, x2 = index i
+    mov x6, #0
+    mov x2, #0
+brk_loop:
+    cmp x2, x4
+    b.hs brk_done
+    ldrb w3, [x19, x2]
+    cmp w3, #0x5b               // '['
+    b.ne brk_not_open
+    str x2, [sp, x6, lsl #3]    // push open index
+    add x6, x6, #1
+    b brk_next
+brk_not_open:
+    cmp w3, #0x5d               // ']'
+    b.ne brk_next
+    cbz x6, bf_error            // unmatched ']' -> error
+    sub x6, x6, #1
+    ldr x7, [sp, x6, lsl #3]    // pop matching open index
+    add w3, w2, #1              // close + 1
+    str w3, [x23, x7, lsl #2]   // jt[open] = close + 1
+    add x7, x7, #1              // open + 1
+    str w7, [x23, x2, lsl #2]   // jt[close] = open + 1
+brk_next:
+    add x2, x2, #1
+    b brk_loop
+brk_done:
+    cbnz x6, bf_error           // unmatched '[' left open -> error
+
+    // ---- interpreter setup ----
+    // x20 = pc, x21 = data pointer
+    // x22 = tape base, x23 = jump table base
+    // x24 = program input ptr, x25 = program input end
+    // x26 = output write ptr, x19 = program base, x4 = program length
+    adrp x22, tape
+    add x22, x22, :lo12:tape
+    adrp x26, outbuf
+    add x26, x26, :lo12:outbuf
+    add x25, x19, x10           // inbuf + total
+    add x24, x19, x5            // inbuf + input offset
+    mov x20, #0
+    mov x21, #0
+
+interp:
+    cmp x20, x4                 // pc == program length -> done
+    b.hs done
+    ldrb w0, [x19, x20]
+
+    // '>' : pointer + 1
+    cmp w0, #0x3e
+    b.ne 1f
+    add x21, x21, #1
+    add x20, x20, #1
+    b interp
+1:
+    // '<' : pointer - 1
+    cmp w0, #0x3c
+    b.ne 1f
+    sub x21, x21, #1
+    add x20, x20, #1
+    b interp
+1:
+    // '+' : cell + 1 (wraps)
+    cmp w0, #0x2b
+    b.ne 1f
+    ldrb w1, [x22, x21]
+    add w1, w1, #1
+    strb w1, [x22, x21]
+    add x20, x20, #1
+    b interp
+1:
+    // '-' : cell - 1 (wraps)
+    cmp w0, #0x2d
+    b.ne 1f
+    ldrb w1, [x22, x21]
+    sub w1, w1, #1
+    strb w1, [x22, x21]
+    add x20, x20, #1
+    b interp
+1:
+    // '.' : write cell byte to output buffer
+    cmp w0, #0x2e
+    b.ne 1f
+    ldrb w1, [x22, x21]
+    strb w1, [x26], #1
+    add x20, x20, #1
+    b interp
+1:
+    // ',' : read next input byte, or 0 if exhausted
+    cmp w0, #0x2c
+    b.ne 1f
+    cmp x24, x25
+    b.hs 2f
+    ldrb w1, [x24], #1
+    b 3f
+2:
+    mov w1, #0
+3:
+    strb w1, [x22, x21]
+    add x20, x20, #1
+    b interp
+1:
+    // '[' : if cell == 0, jump just after matching ']'
+    cmp w0, #0x5b
+    b.ne 1f
+    ldrb w1, [x22, x21]
+    cbnz w1, 2f
+    ldr w2, [x23, x20, lsl #2]
+    mov x20, x2
+    b interp
+2:
+    add x20, x20, #1
+    b interp
+1:
+    // ']' : if cell != 0, jump just after matching '['
+    cmp w0, #0x5d
+    b.ne 1f
+    ldrb w1, [x22, x21]
+    cbz w1, 2f
+    ldr w2, [x23, x20, lsl #2]
+    mov x20, x2
+    b interp
+2:
+    add x20, x20, #1
+    b interp
+1:
+    // any other byte: comment, ignored
+    add x20, x20, #1
+    b interp
+
+    // ---- program finished: write output, exit 0 ----
+done:
+    adrp x1, outbuf
+    add x1, x1, :lo12:outbuf
+    sub x2, x26, x1             // output length
+    cbz x2, skip_write
+    mov x0, #1                  // fd 1
+    mov x8, #64                 // write
+    svc #0
+skip_write:
+    mov x0, #0
+    mov x8, #93                 // exit
+    svc #0
+
+    // ---- unbalanced brackets: print nothing, exit 1 ----
+bf_error:
+    mov x0, #1
+    mov x8, #93                 // exit
+    svc #0
+
+    .bss
+    .balign 8
+inbuf:
+    .zero 65536
+    .balign 8
+tape:
+    .zero 30000
+    .balign 8
+outbuf:
+    .zero 65536
+    .balign 8
+jumptable:
+    .zero 262144
+```

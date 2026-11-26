@@ -12,7 +12,8 @@ from bca.liveeval.subject import SYSTEM_PROMPT
 
 def summarize(audit: Path) -> dict:
     raw = audit / "raw"
-    reqs = [json.loads(p.read_text()) for p in sorted(raw.glob("req*.json"))]
+    reqs = [json.loads(p.read_text()) for p in sorted(raw.glob("req*.json"))
+            if not p.name.endswith(".response.json")]  # the recorder's saved replies (an SSE stream is not JSON)
     out = []
     for r in reqs:
         b = r["body"] if isinstance(r["body"], dict) else {}

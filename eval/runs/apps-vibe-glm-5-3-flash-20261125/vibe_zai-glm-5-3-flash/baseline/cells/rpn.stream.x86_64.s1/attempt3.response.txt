@@ -1,0 +1,362 @@
+```asm
+# rpn — Reverse Polish Notation evaluator, freestanding x86-64 Linux.
+# No libc, no CRT: entry at _start, raw syscalls only.
+
+.equ IN_BUF_SIZE, 131072
+.equ VAL_STACK_BYTES, 8192
+.equ OUT_SIZE, 65536
+
+.globl _start
+
+.text
+
+_start:
+    lea rbx, [rip + inbuf]          # rbx = read fill pointer
+read_loop:
+    lea rdx, [rip + inbuf_end]
+    mov rsi, rbx
+    sub rdx, rbx                    # capacity remaining
+    test rdx, rdx
+    jz read_done
+    mov eax, 0                      # sys_read
+    xor edi, edi                    # fd 0
+    syscall
+    test rax, rax
+    jz read_done
+    add rbx, rax
+    jmp read_loop
+
+read_done:
+    mov r15, rbx                    # r15 = end of input
+    lea r14, [rip + inbuf]          # r14 = current position
+    lea r12, [rip + outbuf]         # r12 = output fill pointer
+    xor r13d, r13d                  # r13d = error flag
+    lea rbx, [rip + valstack]       # rbx = value stack top
+
+next_line:
+    cmp r14, r15
+    jae run_end                     # end of input: no more lines
+    xor r13d, r13d                  # reset per-line state
+    lea rbx, [rip + valstack]
+
+line_loop:
+    cmp r14, r15
+    je line_at_eof
+    movzx eax, byte ptr [r14]
+    cmp al, 10                      # newline
+    je line_nl
+    cmp al, 32                      # space
+    je line_skip
+    cmp al, 9                       # tab
+    je line_skip
+    jmp parse_token
+
+line_skip:
+    inc r14
+    jmp line_loop
+
+line_nl:
+    call line_finish
+    inc r14                         # consume newline
+    jmp next_line
+
+line_at_eof:
+    call line_finish
+    jmp run_end
+
+# ------------------------------------------------------------------
+# parse_token: token starts at r14. Scans to token end, classifies.
+# Clobbers rax, rdx, rsi, rcx, r8, r9, r10.
+# ------------------------------------------------------------------
+parse_token:
+    mov rsi, r14                    # rsi = token start
+pt_scan:
+    cmp r14, r15
+    je pt_done
+    movzx eax, byte ptr [r14]
+    cmp al, 32
+    je pt_done
+    cmp al, 9
+    je pt_done
+    cmp al, 10
+    je pt_done
+    inc r14
+    jmp pt_scan
+pt_done:
+    mov rdx, r14
+    sub rdx, rsi                    # rdx = token length
+    cmp rdx, 1
+    jne lit_path
+    movzx eax, byte ptr [rsi]
+    cmp al, 43                      # '+'
+    je op_add
+    cmp al, 45                      # '-'
+    je op_sub
+    cmp al, 42                      # '*'
+    je op_mul
+    cmp al, 47                      # '/'
+    je op_div_entry
+    cmp al, 37                      # '%'
+    je op_mod_entry
+    # fall through: single byte, must be a digit (or invalid)
+
+lit_path:
+    xor r8d, r8d                    # r8d = negative flag
+    mov rcx, rsi
+    movzx eax, byte ptr [rcx]
+    cmp al, 45                      # leading '-'
+    jne lit_digits_prepare
+    mov r8d, 1
+    inc rcx
+
+lit_digits_prepare:
+    xor r10d, r10d                  # r10 = digit count
+lit_check:
+    cmp rcx, r14
+    jae lit_check_end
+    movzx eax, byte ptr [rcx]
+    sub eax, 48
+    cmp eax, 9
+    ja tok_err                      # non-digit byte in token
+    inc r10
+    inc rcx
+    jmp lit_check
+lit_check_end:
+    cmp r10, 1
+    jb tok_err                      # no digits at all
+    cmp r10, 18
+    ja tok_err                      # 19 or more digits: invalid
+
+    mov r9, rsi                     # start of digits
+    test r8d, r8d
+    jz lit_start
+    inc r9
+lit_start:
+    xor eax, eax                    # accumulated value
+lit_accum:
+    cmp r9, r14
+    jae lit_accum_done
+    movzx edx, byte ptr [r9]
+    sub edx, 48
+    lea rax, [rax + rax*4]
+    lea rax, [rax + rax]            # value *= 10
+    add rax, rdx
+    inc r9
+    jmp lit_accum
+lit_accum_done:
+    test r8d, r8d
+    jz lit_push
+    neg rax
+lit_push:
+    mov [rbx], rax
+    add rbx, 8
+    jmp line_loop
+
+# ------------------------------------------------------------------
+# Operators. Flag: stack must hold at least two values.
+# ------------------------------------------------------------------
+op_add:
+    call need_two
+    mov rax, [rbx - 16]             # a
+    add rax, [rbx - 8]              # a + b
+    mov [rbx - 16], rax
+    sub rbx, 8
+    jmp line_loop
+
+op_sub:
+    call need_two
+    mov rax, [rbx - 16]
+    sub rax, [rbx - 8]              # a - b
+    mov [rbx - 16], rax
+    sub rbx, 8
+    jmp line_loop
+
+op_mul:
+    call need_two
+    mov rax, [rbx - 16]
+    imul rax, [rbx - 8]             # wraps modulo 2^64
+    mov [rbx - 16], rax
+    sub rbx, 8
+    jmp line_loop
+
+op_div_entry:
+    call need_two
+    mov rcx, [rbx - 8]              # b
+    test rcx, rcx
+    jz tok_err                      # division by zero
+    mov rax, [rbx - 16]             # a
+    cmp rcx, -1
+    jne div_go
+    mov rdx, qword ptr [rip + int64min]
+    cmp rax, rdx
+    je tok_err                      # INT64_MIN / -1
+div_go:
+    cqo
+    idiv rcx                        # rax = quotient (truncated), rdx = remainder
+    mov [rbx - 16], rax
+    sub rbx, 8
+    jmp line_loop
+
+op_mod_entry:
+    call need_two
+    mov rcx, [rbx - 8]
+    test rcx, rcx
+    jz tok_err
+    mov rax, [rbx - 16]
+    cmp rcx, -1
+    jne mod_go
+    mov rdx, qword ptr [rip + int64min]
+    cmp rax, rdx
+    je tok_err
+mod_go:
+    cqo
+    idiv rcx
+    mov rax, rdx                    # remainder has sign of a
+    mov [rbx - 16], rax
+    sub rbx, 8
+    jmp line_loop
+
+need_two:
+    lea rax, [rip + valstack]
+    mov rdx, rbx
+    sub rdx, rax                    # bytes used on value stack
+    cmp rdx, 16
+    jb need_two_err
+    ret
+need_two_err:
+    jmp tok_err
+
+# ------------------------------------------------------------------
+# tok_err: mark line as error, skip to end of line, emit "error\n".
+# ------------------------------------------------------------------
+tok_err:
+    mov r13d, 1
+skip_err:
+    cmp r14, r15
+    jae err_at_eol
+    movzx eax, byte ptr [r14]
+    cmp al, 10
+    je err_at_eol
+    inc r14
+    jmp skip_err
+err_at_eol:
+    call line_finish
+    cmp r14, r15
+    jae run_end
+    inc r14                         # consume newline
+    jmp next_line
+
+# ------------------------------------------------------------------
+# line_finish: emit result line for the line that just ended.
+# Preserves r14, r15, rbx, r13; updates r12.
+# ------------------------------------------------------------------
+line_finish:
+    lea rax, [rip + outbuf]
+    mov rdx, r12
+    sub rdx, rax
+    cmp rdx, OUT_SIZE - 32
+    jl lf_after_flush_check
+    call flush
+lf_after_flush_check:
+    test r13d, r13d
+    jnz lf_error
+    lea rax, [rip + valstack]
+    mov rdx, rbx
+    sub rdx, rax
+    cmp rdx, 8
+    jne lf_error                    # must hold exactly one value
+    mov rax, [rbx - 8]
+    call print_num
+    ret
+lf_error:
+    mov dword ptr [r12], 0x6F727265 # 'e','r','r','o'
+    mov word ptr [r12 + 4], 0x0A72  # 'r','\n'
+    add r12, 6
+    ret
+
+# ------------------------------------------------------------------
+# print_num: append signed decimal value in rax plus '\n' at r12.
+# Preserves everything except rax, rcx, rdx, rsi, rdi, r9-r11, r12.
+# ------------------------------------------------------------------
+print_num:
+    mov r11, rax                    # value
+    sub rsp, 64
+    lea r9, [rsp + 48]              # digits written downward
+    xor r10d, r10d                  # negative flag
+    test r11, r11
+    jns pn_pos
+    mov r10d, 1
+    neg r11                         # magnitude (INT64_MIN becomes 2^63 unsigned)
+pn_pos:
+    mov rax, r11
+pn_div:
+    xor edx, edx
+    mov ecx, 10
+    div rcx
+    add dl, 48
+    dec r9
+    mov [r9], dl
+    test rax, rax
+    jnz pn_div
+    test r10d, r10d
+    jz pn_copy
+    dec r9
+    mov byte ptr [r9], 45           # '-'
+pn_copy:
+    mov rdx, rsp
+    add rdx, 48
+    sub rdx, r9                     # length of sign + digits
+    mov rdi, r12
+    mov rsi, r9
+    mov rcx, rdx
+    rep movsb
+    mov r12, rdi
+    mov byte ptr [r12], 10          # '\n'
+    inc r12
+    add rsp, 64
+    ret
+
+# ------------------------------------------------------------------
+# flush: write buffered output to fd 1; reset r12.
+# ------------------------------------------------------------------
+flush:
+    lea rdx, [rip + outbuf]
+    mov rcx, r12
+    sub rcx, rdx                    # pending length
+    test rcx, rcx
+    jz flush_done
+    mov eax, 1                      # sys_write
+    mov edi, 1
+    mov rsi, rdx
+    mov rdx, rcx
+    syscall
+flush_done:
+    lea r12, [rip + outbuf]
+    ret
+
+run_end:
+    call flush
+    mov eax, 60                     # sys_exit
+    xor edi, edi
+    syscall
+halt_loop:
+    jmp halt_loop
+
+.section .rodata
+int64min:
+    .quad 0x8000000000000000
+
+.bss
+.balign 8
+inbuf:
+    .zero IN_BUF_SIZE
+inbuf_end:
+
+.balign 8
+valstack:
+    .zero VAL_STACK_BYTES
+
+.balign 8
+outbuf:
+    .zero OUT_SIZE
+```

@@ -1,0 +1,189 @@
+# sort_lines: read stdin, sort lines byte-wise (unsigned memcmp order), print with newline.
+# Fixed: the first differing BYTE index is (tzcnt & ~7) BITS, not tzcnt itself;
+# rounding tzcnt down to the byte boundary before the variable shifts.
+
+.text
+.globl _start
+_start:
+    # ---------- read all of stdin into inbuf ----------
+    lea rbx, [rip + inbuf]        # rbx = input buffer base
+    xor r12, r12                  # r12 = bytes read so far
+read_loop:
+    xor edi, edi                  # fd 0
+    lea rsi, [rbx + r12]          # buffer position
+    mov edx, 32768
+    sub rdx, r12                  # bytes left in buffer
+    xor eax, eax                  # read = 0
+    syscall
+    test rax, rax
+    jz read_done
+    js read_done                  # unexpected error: stop reading
+    add r12, rax
+    jmp read_loop
+read_done:
+    # r12 = total bytes
+    # ---------- split into lines: records of (start, len) at lines[i] ----------
+    lea rbp, [rip + lines]        # rbp = line array base
+    xor r13, r13                  # r13 = line count
+    xor r14, r14                  # r14 = current line start
+    xor r15, r15                  # r15 = scan index
+scan_loop:
+    cmp r15, r12
+    jae scan_end
+    movzx eax, byte ptr [rbx + r15]
+    inc r15
+    cmp al, 10
+    jne scan_loop
+    # newline was at r15 - 1
+    mov eax, r14d
+    mov dword ptr [rbp + r13*8], eax        # start
+    mov eax, r15d
+    sub eax, r14d
+    sub eax, 1
+    mov dword ptr [rbp + r13*8 + 4], eax    # length
+    inc r13
+    mov r14, r15
+    jmp scan_loop
+scan_end:
+    cmp r14, r12
+    jae sort_begin                # no trailing partial line
+    mov eax, r14d
+    mov dword ptr [rbp + r13*8], eax
+    mov rax, r12
+    sub rax, r14
+    mov dword ptr [rbp + r13*8 + 4], eax
+    inc r13
+sort_begin:
+    # ---------- insertion sort of the 8-byte records ----------
+    mov r14, 1                    # i
+isort_outer:
+    cmp r14, r13
+    jae isort_done
+    mov rdi, qword ptr [rbp + r14*8]        # rdi = current record
+    lea r12, [r14 - 1]            # j
+isort_inner:
+    test r12, r12
+    js isort_store
+    mov edx, dword ptr [rbp + r12*8]        # a[j].start
+    mov esi, dword ptr [rbp + r12*8 + 4]    # a[j].len
+    mov ecx, edi                             # cur.start
+    mov r8, rdi
+    shr r8, 32                               # cur.len
+    call compare                             # eax = cmp(a[j], cur)
+    cmp eax, 1
+    jne isort_store                          # a[j] <= cur: insert here
+    mov rax, qword ptr [rbp + r12*8]
+    mov qword ptr [rbp + r12*8 + 8], rax     # a[j+1] = a[j]
+    dec r12
+    jmp isort_inner
+isort_store:
+    mov qword ptr [rbp + r12*8 + 8], rdi     # a[j+1] = cur
+    inc r14
+    jmp isort_outer
+isort_done:
+    # ---------- print all lines with trailing newline ----------
+    lea rdi, [rip + outbuf]       # rdi = output write pointer
+    xor r12, r12                  # i
+print_loop:
+    cmp r12, r13
+    jae print_done
+    mov rax, qword ptr [rbp + r12*8]
+    mov r8, rax
+    shr r8, 32                    # len
+    mov esi, eax                  # start (zero-extended)
+    add rsi, rbx                  # src = inbuf + start
+    mov rcx, r8
+    rep movsb
+    mov byte ptr [rdi], 10
+    inc rdi
+    inc r12
+    jmp print_loop
+print_done:
+    lea r8, [rip + outbuf]
+    mov r9, rdi
+    sub r9, r8                    # r9 = bytes to write
+write_loop:
+    test r9, r9
+    jz do_exit
+    mov eax, 1                    # write
+    mov edi, 1                    # fd 1
+    mov rsi, r8
+    mov rdx, r9
+    syscall
+    cmp rax, 1
+    jl do_exit                    # no progress possible
+    add r8, rax
+    sub r9, rax
+    jmp write_loop
+do_exit:
+    mov eax, 60                   # exit
+    xor edi, edi                  # status 0
+    syscall
+
+# ---------- compare: memcmp two lines, shorter prefix first ----------
+# input: rdx = start_a, rsi = len_a, rcx = start_b, r8 = len_b
+# output: eax = 1 if a > b, -1 if a < b, 0 if equal
+compare:
+    mov rax, rsi
+    cmp rax, r8
+    jbe cmp_have_n
+    mov rax, r8
+cmp_have_n:                       # rax = min(len_a, len_b)
+cmp_qloop:
+    cmp rax, 8
+    jb cmp_tail
+    mov r9, qword ptr [rbx + rdx]
+    mov r10, qword ptr [rbx + rcx]
+    mov r11, r9
+    xor r11, r10
+    jnz cmp_qdiff
+    add rdx, 8
+    add rcx, 8
+    sub rax, 8
+    jmp cmp_qloop
+cmp_qdiff:
+    tzcnt r11, r11                 # bit index of first differing bit
+    and r11, -8                    # round down to the byte boundary
+    shrx r9, r9, r11               # first differing byte -> bit 0..7
+    shrx r10, r10, r11
+    movzx r9d, r9b
+    movzx r10d, r10b
+    jmp cmp_bytes
+cmp_tail:
+    test rax, rax
+    jz cmp_lens
+    movzx r9d, byte ptr [rbx + rdx]
+    movzx r10d, byte ptr [rbx + rcx]
+    cmp r9d, r10d
+    jne cmp_bytes
+    inc rdx
+    inc rcx
+    dec rax
+    jmp cmp_tail
+cmp_lens:                         # one line is a prefix of the other
+    xor eax, eax
+    cmp rsi, r8
+    je cmp_ret
+    jb cmp_neg
+    mov eax, 1
+    jmp cmp_ret
+cmp_bytes:                        # compare unsigned byte values
+    xor eax, eax
+    cmp r9d, r10d
+    je cmp_ret
+    jb cmp_neg
+    mov eax, 1
+    jmp cmp_ret
+cmp_neg:
+    mov eax, -1
+cmp_ret:
+    ret
+
+.bss
+.balign 64
+inbuf:
+    .zero 32768                   # raw input
+outbuf:
+    .zero 32800                   # output assembly area
+lines:
+    .zero 8008                    # up to 1000 lines, 8 bytes each: start, len

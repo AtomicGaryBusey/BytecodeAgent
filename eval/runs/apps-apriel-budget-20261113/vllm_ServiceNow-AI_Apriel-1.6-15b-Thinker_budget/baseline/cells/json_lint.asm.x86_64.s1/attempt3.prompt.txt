@@ -1,0 +1,604 @@
+Write the complete program `json_lint`: a static Linux executable for x86-64 (AMD64), written in assembly. There is no C library, no C runtime and no helper code: you write the entry point `_start`, every function, every table and string, and make the system calls yourself.
+
+Entry state (as the Linux kernel sets it up): execution starts at the label `_start`. rsp is 16-byte aligned and points at argc = 0, followed by the NULL terminators of an empty argv, an empty envp and an empty auxiliary vector: the program gets no arguments. Every other general-purpose register is zero, and the direction flag is clear. There is no return address: `_start` must never return with `ret`; the program ends only through the exit system call.
+
+System calls: the `syscall` instruction, with the system call number in rax and the arguments in rdi, rsi, rdx; the result comes back in rax. The kernel overwrites rcx and r11; every other register is preserved. Exactly these four are available:
+- read = 0: read(fd = 0, buf, count) reads up to count bytes of standard input into buf; returns the number of bytes read, 0 at end of input.
+- write = 1: write(fd, buf, count) with fd 1 (standard output) or 2 (standard error); returns count.
+- exit = 60: exit(status) ends the program; the exit status is the low 8 bits of status.
+- exit_group = 231: the same as exit.
+Any other system call number, another file descriptor, `int 0x80` or `sysenter` stops the program with an error, and so does a buffer that is not entirely inside the program's memory.
+
+Memory: the program's own sections plus a stack of 1 MiB below the entry sp. There is no heap (no brk, no mmap, no malloc): put working storage in `.bss` (zero-initialised), at most 1 MiB in total, or on the stack. Code is not writable. Any access outside these areas stops the program. Each test run may execute at most 50,000,000 instructions.
+
+Output format: one complete assembly source file in GNU assembler (GNU as) syntax, Intel flavour without register prefixes: the harness puts `.intel_syntax noprefix` in front of your text, so do not write it yourself. Examples: `mov rax, qword ptr [rbx + rcx*8]`, `movzx eax, byte ptr [rsi]`, `lea rsi, [rip + buffer]`. Comments start with `#`; do not use `;`.
+Allowed in the file:
+- Sections: `.text` (code), `.section .rodata` (read-only data), `.data` (initialised writable data), `.bss` (zero-initialised space: only `.zero`/`.space` and alignment). Instructions go in `.text` only.
+- Data directives: `.byte`, `.short`/`.2byte`, `.word` (2 bytes on this target), `.long`/`.int`/`.4byte`, `.quad`/`.8byte`, `.ascii`, `.asciz`/`.string`, `.zero`/`.space`, alignment with `.align`/`.balign`/`.p2align`, and `.globl`/`.global` (write `.globl _start`).
+- Labels `name:` in any section, and GNU local labels `1:` referenced as `1f` (next) / `1b` (previous).
+- Constants: `.equ name, value` (or `.set name, value`, or `name = value`), where value is a number or a difference of labels defined earlier in the same section (e.g. `msg_len = . - msg`). Define every constant before its first use.
+- Addressing data: rip-relative, `lea rdi, [rip + table]` or `mov al, byte ptr [rip + table + 3]`. The program is linked at fixed low addresses, so absolute forms (`mov esi, offset buffer`, `movzx eax, byte ptr [table + rcx]`) work as well.
+Not allowed: macros (`.macro`, `.rept`, `.irp`), conditional assembly (`.if`), `.include`, `.incbin`, `.fill`, `.org`, `.comm`/`.lcomm`, `.inst`, `.cfi_*` directives, section stacks (`.pushsection`) and any other section. No libc and no other library: there is nothing to link against, so every symbol you use must be defined in your file.
+Instruction set: x86-64 with SSE up to SSE4.2 (including SSSE3, SSE4.1 and crc32), POPCNT, LZCNT, BMI1/BMI2 (andn, bextr, blsi, blsr, tzcnt, bzhi, mulx, pdep, pext, rorx, sarx, shlx, shrx), MOVBE, AES-NI and PCLMULQDQ. Not supported (rejected): AVX, AVX2, AVX-512, FMA, F16C and every other VEX/EVEX vector instruction, ADX (adcx/adox; use adc) and SHA.
+Output ONLY the assembly source: no Markdown fences, no prose before or after it.
+
+Specification: Task `json_lint`: check that standard input is exactly one valid JSON document (RFC 8259 grammar) and report
+the byte offset of the first error.
+
+Grammar (byte-level):
+- document = ws value ws, and nothing else. ws = any number of the bytes space 0x20, tab 0x09, newline 0x0A,
+  carriage return 0x0D (only these four).
+- value = object | array | string | number | `true` | `false` | `null` (lowercase only).
+- object = `{` ws `}`, or `{` ws member (ws `,` ws member)* ws `}`, where member = string ws `:` ws value.
+  array = `[` ws `]`, or `[` ws value (ws `,` ws value)* ws `]`. No trailing commas.
+- string = `"` chars `"`. A char is any byte 0x20-0xFF except `"` (0x22) and `\` (0x5C) (bytes >= 0x80 are
+  accepted as they are; no UTF-8 validation), or an escape: `\` followed by one of `"` `\` `/` `b` `f` `n` `r`
+  `t`, or `\u` followed by exactly 4 hex digits (`0-9a-fA-F`; any code unit, surrogates are not checked).
+  Bytes 0x00-0x1F inside a string are errors.
+- number = `-`? int frac? exp?, where int = `0` | a digit `1`-`9` followed by any digits; frac = `.` and one or
+  more digits; exp = `e` or `E`, an optional `+` or `-`, and one or more digits. (So `01`, `+1`, `.5`, `1.`,
+  `1e`, `-` are not valid numbers.)
+
+Output: if the input is valid, print `ok\n` and exit with status 0. Otherwise print `error at N\n` (N in
+decimal, no padding) and exit with status 1, where N is the 0-based offset of the first byte at which the input
+stops being the beginning of some valid document: the first byte that no valid document could have at that
+position given all the bytes before it. If every byte of the input is such a valid beginning but the document is
+incomplete (this includes empty and whitespace-only input), N is the length of the input.
+
+Examples: `[1, 2]` ok; empty input `error at 0`; `[1,]` `error at 3`; `{"a" 1}` `error at 5`; `01` `error at 1`;
+`tru` `error at 3`; `trux` `error at 3`; `[1] x` `error at 4`; `"a<TAB>b"` (a raw tab byte) `error at 2`;
+`-` `error at 1`; `1.e5` `error at 2`.
+
+Limits: the input is at most 65536 bytes; arrays and objects are nested at most 1000 deep. These limits
+describe the inputs you will be given; you do not need to detect or report inputs that exceed them.
+
+Input and output (applies to this whole task):
+- The input is the complete contents of standard input (file descriptor 0). Read it with `read` until `read`
+  returns 0 (end of input). A `read` may return FEWER bytes than requested, at any position (in the middle of a
+  line, a token or a group of bytes), so keep calling it; only a return value of 0 means end of input.
+- Write the output to standard output (file descriptor 1). Only the bytes this task describes may appear on
+  standard output (standard error is ignored). Every output byte must be written before the program exits.
+- Finish with `exit` (or `exit_group`) and the exit status this task gives. The program must not run off the end
+  of its code or crash.
+
+Your previous attempt was:
+<previous>
+.text
+.global _start
+.equ msg_ok_len, 3
+.equ msg_error_len, 9
+
+_start:
+    xor ecx, ecx
+read_loop:
+    mov eax, 0          ; sys_read
+    mov edi, 0
+    lea esi, [rel .buf + rcx]
+    mov edx, 65536
+    sub edx, rcx
+    syscall
+    test eax, eax
+    jz read_done
+    add rcx, eax
+    jmp read_loop
+read_done:
+    mov [rel .len], ecx
+    lea rsi, [rel .buf]
+    xor rdi, rdi
+    call skip_ws
+    call parse_value
+    call skip_ws
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jne error_case
+    mov eax, 1          ; sys_write
+    mov edi, 1
+    lea rsi, [rel .msg_ok]
+    mov edx, msg_ok_len
+    syscall
+    mov eax, 60         ; sys_exit
+    xor rdi, rdi
+    syscall
+
+error_case:
+    mov rbx, rdi        ; error offset
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rel .msg_error]
+    mov edx, msg_error_len
+    syscall
+    ; convert offset to decimal
+    mov rdi, rbx
+    xor rcx, rcx
+    test rdi, rdi
+    jnz conv_loop
+    inc rcx
+    mov byte [rel .decbuf + rcx - 1], '0'
+    jmp conv_print
+conv_loop:
+    mov rax, rdi
+    xor rdx, rdx
+    mov rbx, 10
+    div rbx
+    mov al, rdx
+    add al, '0'
+    mov byte [rel .decbuf + rcx], al
+    inc rcx
+    mov rdi, rax
+    test rax, rax
+    jnz conv_loop
+conv_print:
+    mov r8, rcx
+    dec r8
+    lea rsi, [rel .decbuf + r8]
+    mov rdx, rcx
+    mov eax, 1
+    mov edi, 1
+    syscall
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rel .msg_newline]
+    mov rdx, 1
+    syscall
+    mov eax, 60
+    mov rdi, 1
+    syscall
+
+skip_ws:
+    cmp rdi, [rel .len]
+    jae skip_ws_done
+    movzx al, byte ptr [rsi + rdi]
+    cmp al, ' '
+    je ws_continue
+    cmp al, 9
+    je ws_continue
+    cmp al, 10
+    je ws_continue
+    cmp al, 13
+    je ws_continue
+    ret
+ws_continue:
+    inc rdi
+    jmp skip_ws
+skip_ws_done:
+    ret
+
+parse_value:
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '{'
+    je parse_object
+    cmp al, '['
+    je parse_array
+    cmp al, '"'
+    je parse_string
+    cmp al, 't'
+    je parse_true
+    cmp al, 'f'
+    je parse_false
+    cmp al, 'n'
+    je parse_null
+    cmp al, '-'
+    je parse_number
+    cmp al, '0'
+    je parse_number
+    cmp al, '9'
+    jle parse_number
+    jmp error_case
+
+parse_string:
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '"'
+    jne error_case
+    inc rdi
+parse_string_loop:
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '"'
+    je string_done
+    cmp al, 0
+    jle error_case
+    cmp al, 31
+    jle error_case
+    cmp al, '\\'
+    je string_escape
+    inc rdi
+    jmp parse_string_loop
+string_escape:
+    inc rdi
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '"'
+    je escape_quote
+    cmp al, '\\'
+    je escape_backslash
+    cmp al, '/'
+    je escape_slash
+    cmp al, 'b'
+    je escape_b
+    cmp al, 'f'
+    je escape_f
+    cmp al, 'n'
+    je escape_n
+    cmp al, 'r'
+    je escape_r
+    cmp al, 'u'
+    je escape_unicode
+    jmp error_case
+escape_quote:
+    inc rdi
+    jmp parse_string_loop
+escape_backslash:
+    inc rdi
+    jmp parse_string_loop
+escape_slash:
+    inc rdi
+    jmp parse_string_loop
+escape_b:
+    inc rdi
+    jmp parse_string_loop
+escape_f:
+    inc rdi
+    jmp parse_string_loop
+escape_n:
+    inc rdi
+    jmp parse_string_loop
+escape_r:
+    inc rdi
+    jmp parse_string_loop
+escape_unicode:
+    inc rdi
+    mov rcx, 4
+unicode_loop:
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '0'
+    jl unicode_error
+    cmp al, '9'
+    jle unicode_ok
+    cmp al, 'a'
+    jl unicode_error
+    cmp al, 'f'
+    jg unicode_error
+    cmp al, 'A'
+    jl unicode_error
+    cmp al, 'F'
+    jg unicode_error
+unicode_ok:
+    inc rdi
+    dec rcx
+    jnz unicode_loop
+    jmp parse_string_loop
+unicode_error:
+    jmp error_case
+string_done:
+    ret
+
+parse_object:
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '{'
+    jne error_case
+    inc rdi
+    call skip_ws
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '}'
+    je object_empty
+member_loop:
+    call skip_ws
+    call parse_string
+    call skip_ws
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, ':'
+    jne error_case
+    inc rdi
+    call skip_ws
+    call parse_value
+    call skip_ws
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, ','
+    je member_continue
+    cmp al, '}'
+    je object_done
+    jmp error_case
+member_continue:
+    inc rdi
+    jmp member_loop
+object_done:
+    inc rdi
+    ret
+object_empty:
+    inc rdi
+    ret
+
+parse_array:
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '['
+    jne error_case
+    inc rdi
+    call skip_ws
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, ']'
+    je array_empty
+    call parse_value
+array_loop:
+    call skip_ws
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, ','
+    je array_next
+    cmp al, ']'
+    je array_done
+    jmp error_case
+array_next:
+    inc rdi
+    call skip_ws
+    call parse_value
+    jmp array_loop
+array_done:
+    inc rdi
+    ret
+array_empty:
+    inc rdi
+    ret
+
+parse_true:
+    mov eax, [rel .len]
+    sub eax, rdi
+    cmp eax, 4
+    jl error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, 't'
+    jne error_case
+    mov al, byte ptr [rsi + rdi+1]
+    cmp al, 'r'
+    jne error_case
+    mov al, byte ptr [rsi + rdi+2]
+    cmp al, 'u'
+    jne error_case
+    mov al, byte ptr [rsi + rdi+3]
+    cmp al, 'e'
+    jne error_case
+    add rdi, 4
+    ret
+
+parse_false:
+    mov eax, [rel .len]
+    sub eax, rdi
+    cmp eax, 5
+    jl error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, 'f'
+    jne error_case
+    mov al, byte ptr [rsi + rdi+1]
+    cmp al, 'a'
+    jne error_case
+    mov al, byte ptr [rsi + rdi+2]
+    cmp al, 'l'
+    jne error_case
+    mov al, byte ptr [rsi + rdi+3]
+    cmp al, 's'
+    jne error_case
+    mov al, byte ptr [rsi + rdi+4]
+    cmp al, 'e'
+    jne error_case
+    add rdi, 5
+    ret
+
+parse_null:
+    mov eax, [rel .len]
+    sub eax, rdi
+    cmp eax, 4
+    jl error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, 'n'
+    jne error_case
+    mov al, byte ptr [rsi + rdi+1]
+    cmp al, 'u'
+    jne error_case
+    mov al, byte ptr [rsi + rdi+2]
+    cmp al, 'l'
+    jne error_case
+    mov al, byte ptr [rsi + rdi+3]
+    cmp al, 'l'
+    jne error_case
+    add rdi, 4
+    ret
+
+parse_number:
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '-'
+    je number_sign
+    jmp number_int_start
+number_sign:
+    inc rdi
+    jmp number_int_start
+number_int_start:
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '0'
+    je number_zero
+    cmp al, '9'
+    jle number_nonzero
+    jmp error_case
+number_zero:
+    inc rdi
+    jmp number_check_fraction
+number_nonzero:
+    inc rdi
+int_digit_loop:
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '0'
+    jle int_digit_ok
+    cmp al, '9'
+    jge int_digit_error
+    inc rdi
+    jmp int_digit_loop
+int_digit_ok:
+    inc rdi
+    jmp int_digit_loop
+int_digit_error:
+    jmp error_case
+    jmp number_check_fraction
+number_check_fraction:
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '.'
+    je number_fraction
+    cmp al, 'e'
+    je number_exponent
+    ret
+number_fraction:
+    inc rdi
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '0'
+    jle fraction_digit
+    cmp al, '9'
+    jge fraction_error
+    inc rdi
+fraction_loop:
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '0'
+    jle fraction_digit2
+    cmp al, '9'
+    jge fraction_error
+    inc rdi
+    jmp fraction_loop
+fraction_digit:
+    inc rdi
+    jmp fraction_loop
+fraction_digit2:
+    inc rdi
+    jmp fraction_loop
+fraction_error:
+    jmp error_case
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, 'e'
+    je number_exponent
+    cmp al, 'E'
+    je number_exponent
+    ret
+number_exponent:
+    inc rdi
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '+'
+    je exponent_sign
+    cmp al, '-'
+    je exponent_sign
+    jmp exponent_digits
+exponent_sign:
+    inc rdi
+    jmp exponent_digits
+exponent_digits:
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '0'
+    jle exponent_digit
+    cmp al, '9'
+    jge exponent_error
+    inc rdi
+exponent_loop:
+    mov eax, [rel .len]
+    cmp rdi, eax
+    jge error_case
+    mov al, byte ptr [rsi + rdi]
+    cmp al, '0'
+    jle exponent_digit2
+    cmp al, '9'
+    jge exponent_error
+    inc rdi
+    jmp exponent_loop
+exponent_digit:
+    inc rdi
+    jmp exponent_loop
+exponent_digit2:
+    inc rdi
+    jmp exponent_loop
+exponent_error:
+    jmp error_case
+    ret
+
+.section .rodata
+.msg_ok: .asciz "ok\n"
+.msg_error: .asciz "error at "
+.msg_newline: .byte 10
+
+.section .data
+.buf: .space 65536
+.len: .int 4
+.decbuf: .space 6
+</previous>
+It failed:
+<failure>
+GNU as rejected the program:
+line 9: no such instruction: `sys_read'
+line 11: bad expression
+line 11: junk `rel .buf+rcx]' after expression
+line 13: register type mismatch for `sub'
+line 17: register type mismatch for `add'
+line 20: bad expression
+line 20: junk `rel .len]' after expression
+line 21: bad expression
+line 21: junk `rel .buf]' after expression
+line 26: bad expression
+line 26: junk `rel .len]' after expression
+line 27: register type mismatch for `cmp'
+line 29: no such instruction: `sys_write'
+line 31: bad expression
+line 31: junk `rel .msg_ok]' after expression
+line 34: no such instruction: `sys_exit'
+line 39: no such instruction: `error offset'
+line 42: bad expression
+line 42: junk `rel .msg_error]' after expression
+line 45: no such instruction: `convert offset to decimal'
+(+81 more errors)
+</failure>
+Write a corrected, complete version. Same output format; output only the code.

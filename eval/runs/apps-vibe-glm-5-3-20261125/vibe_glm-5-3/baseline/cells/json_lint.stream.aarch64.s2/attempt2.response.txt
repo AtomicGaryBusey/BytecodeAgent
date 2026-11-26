@@ -1,0 +1,490 @@
+```asm
+// json_lint - AArch64 Linux, freestanding (no libc, syscalls only)
+// Reads one JSON document from stdin, prints "ok\n" (exit 0) or
+// "error at N\n" (exit 1) where N is the first bad byte offset.
+// Fixed: the "error at " write used count 10 instead of 9, which
+// leaked the following "\n" byte into the output.
+
+.text
+.globl _start
+
+_start:
+    // global state in registers:
+    //   x24 = input buffer base, x25 = input length, x22 = error offset
+    adrp x24, input
+    add  x24, x24, :lo12:input
+    mov  x25, #0
+
+rd_loop:
+    cmp  x25, #65536
+    b.hs rd_done
+    mov  x0, #0                    // fd 0 = stdin
+    add  x1, x24, x25              // buffer + bytes already read
+    mov  x2, #65536
+    sub  x2, x2, x25               // room left
+    mov  x8, #63                   // SYS_read
+    svc  #0
+    cbz  x0, rd_done               // 0 = end of input
+    add  x25, x25, x0
+    b    rd_loop
+
+rd_done:
+    mov  x20, #0
+    bl   skip_ws20                 // document = ws value ws
+    mov  x0, x20
+    bl   parse_value
+    cmp  x0, #-1
+    b.eq out_fail
+    mov  x20, x0
+    bl   skip_ws20
+    cmp  x20, x25
+    b.lo out_trail                 // trailing garbage at x20
+
+    // ---- ok path
+    mov  x0, #1                    // fd 1 = stdout
+    adr  x1, msg_ok
+    mov  x2, #3
+    bl   sys_write
+    mov  x0, #0
+    b    do_exit
+
+out_trail:
+    mov  x22, x20
+out_fail:
+    mov  x0, #1
+    adr  x1, msg_err
+    mov  x2, #9                    // "error at " is exactly 9 bytes
+    bl   sys_write
+    // convert x22 to decimal, written backwards at numbuf+32
+    mov  x0, x22
+    adrp x4, numbuf
+    add  x4, x4, :lo12:numbuf
+    add  x4, x4, #32               // one past the last slot used
+    mov  x5, #0                    // digit count
+    mov  x7, #10
+cn_loop:
+    udiv x6, x0, x7
+    msub x8, x6, x7, x0            // x8 = x0 mod 10
+    add  x8, x8, #48
+    sub  x4, x4, #1
+    strb w8, [x4]
+    add  x5, x5, #1
+    mov  x0, x6
+    cbnz x0, cn_loop
+    mov  x0, #1
+    mov  x1, x4
+    mov  x2, x5
+    bl   sys_write
+    mov  x0, #1
+    adr  x1, msg_nl
+    mov  x2, #1
+    bl   sys_write
+    mov  x0, #1
+    b    do_exit
+
+do_exit:
+    mov  x8, #94                   // SYS_exit_group
+    svc  #0
+hang:
+    b    hang
+
+// write(fd=x0, buf=x1, count=x2)
+sys_write:
+    mov  x8, #64
+    svc  #0
+    ret
+
+// skip whitespace starting at x20, result in x20
+skip_ws20:
+sws_loop:
+    cmp  x20, x25
+    b.hs sws_done
+    ldrb w1, [x24, x20]
+    cmp  w1, #32
+    b.eq sws_adv
+    cmp  w1, #9
+    b.eq sws_adv
+    cmp  w1, #10
+    b.eq sws_adv
+    cmp  w1, #13
+    b.eq sws_adv
+sws_done:
+    ret
+sws_adv:
+    add  x20, x20, #1
+    b    sws_loop
+
+// parse a value at x0, return new position in x0, or -1 (x22 = error)
+parse_value:
+    cmp  x0, x25
+    b.hs pv_eof
+    ldrb w1, [x24, x0]
+    cmp  w1, #123                  // '{'
+    b.eq parse_object
+    cmp  w1, #91                   // '['
+    b.eq parse_array
+    cmp  w1, #34                   // '"'
+    b.eq parse_string
+    cmp  w1, #45                   // '-'
+    b.eq parse_number
+    cmp  w1, #48                   // below '0'
+    b.lo pv_err
+    cmp  w1, #57
+    b.ls parse_number              // '0'-'9'
+    cmp  w1, #116                  // 't'
+    b.eq parse_true
+    cmp  w1, #110                  // 'n'
+    b.eq parse_null
+    cmp  w1, #102                  // 'f'
+    b.eq parse_false
+pv_err:
+    mov  x22, x0
+    mov  x0, #-1
+    ret
+pv_eof:
+    mov  x22, x25
+    mov  x0, #-1
+    ret
+
+// object, x0 = position of '{'
+parse_object:
+    stp  x30, xzr, [sp, #-16]!
+    add  x20, x0, #1
+    bl   skip_ws20
+    cmp  x20, x25
+    b.hs po_eof
+    ldrb w1, [x24, x20]
+    cmp  w1, #125                  // '}'
+    b.eq po_close
+po_mem:
+    cmp  x20, x25
+    b.hs po_eof
+    ldrb w1, [x24, x20]
+    cmp  w1, #34                   // member key must be a string
+    b.ne po_err
+    mov  x0, x20
+    bl   parse_string
+    cmp  x0, #-1
+    b.eq po_prop
+    mov  x20, x0
+    bl   skip_ws20
+    cmp  x20, x25
+    b.hs po_eof
+    ldrb w1, [x24, x20]
+    cmp  w1, #58                   // ':'
+    b.ne po_err
+    add  x20, x20, #1
+    bl   skip_ws20
+    mov  x0, x20
+    bl   parse_value
+    cmp  x0, #-1
+    b.eq po_prop
+    mov  x20, x0
+    bl   skip_ws20
+    cmp  x20, x25
+    b.hs po_eof
+    ldrb w1, [x24, x20]
+    cmp  w1, #44                   // ','
+    b.eq po_comma
+    cmp  w1, #125                  // '}'
+    b.ne po_err
+po_close:
+    add  x20, x20, #1
+    mov  x0, x20
+    b    po_prop
+po_comma:
+    add  x20, x20, #1
+    bl   skip_ws20
+    b    po_mem
+po_eof:
+    mov  x22, x25
+    mov  x0, #-1
+    b    po_prop
+po_err:
+    mov  x22, x20
+    mov  x0, #-1
+po_prop:
+    ldp  x30, xzr, [sp], #16
+    ret
+
+// array, x0 = position of '['
+parse_array:
+    stp  x30, xzr, [sp, #-16]!
+    add  x20, x0, #1
+    bl   skip_ws20
+    cmp  x20, x25
+    b.hs pa_eof
+    ldrb w1, [x24, x20]
+    cmp  w1, #93                   // ']'
+    b.eq pa_close
+pa_val:
+    mov  x0, x20
+    bl   parse_value
+    cmp  x0, #-1
+    b.eq pa_prop
+    mov  x20, x0
+    bl   skip_ws20
+    cmp  x20, x25
+    b.hs pa_eof
+    ldrb w1, [x24, x20]
+    cmp  w1, #44                   // ','
+    b.eq pa_comma
+    cmp  w1, #93                   // ']'
+    b.ne pa_err
+pa_close:
+    add  x20, x20, #1
+    mov  x0, x20
+    b    pa_prop
+pa_comma:
+    add  x20, x20, #1
+    bl   skip_ws20
+    b    pa_val
+pa_eof:
+    mov  x22, x25
+    mov  x0, #-1
+    b    pa_prop
+pa_err:
+    mov  x22, x20
+    mov  x0, #-1
+pa_prop:
+    ldp  x30, xzr, [sp], #16
+    ret
+
+// string, x0 = position of opening '"'
+parse_string:
+    add  x0, x0, #1
+ps_loop:
+    cmp  x0, x25
+    b.hs ps_eof
+    ldrb w1, [x24, x0]
+    cmp  w1, #34                   // closing '"'
+    b.eq ps_close
+    cmp  w1, #92                   // backslash
+    b.eq ps_esc
+    cmp  w1, #32                   // control byte
+    b.lo ps_err
+ps_next:
+    add  x0, x0, #1
+    b    ps_loop
+ps_close:
+    add  x0, x0, #1
+    ret
+ps_esc:
+    add  x0, x0, #1
+    cmp  x0, x25
+    b.hs ps_eof
+    ldrb w1, [x24, x0]
+    cmp  w1, #117                  // 'u'
+    b.eq ps_uni
+    cmp  w1, #34                   // '"'
+    b.eq ps_next
+    cmp  w1, #92                   // '\'
+    b.eq ps_next
+    cmp  w1, #47                   // '/'
+    b.eq ps_next
+    cmp  w1, #98                   // 'b'
+    b.eq ps_next
+    cmp  w1, #102                  // 'f'
+    b.eq ps_next
+    cmp  w1, #110                  // 'n'
+    b.eq ps_next
+    cmp  w1, #114                  // 'r'
+    b.eq ps_next
+    cmp  w1, #116                  // 't'
+    b.eq ps_next
+    b    ps_err
+ps_uni:
+    mov  x3, #4                    // 4 hex digits
+ps_uni_loop:
+    cbz  x3, ps_next
+    add  x0, x0, #1
+    cmp  x0, x25
+    b.hs ps_eof
+    ldrb w1, [x24, x0]
+    cmp  w1, #48
+    b.lo ps_err
+    cmp  w1, #57
+    b.ls ps_uni_ok
+    cmp  w1, #65
+    b.lo ps_err
+    cmp  w1, #70
+    b.ls ps_uni_ok
+    cmp  w1, #97
+    b.lo ps_err
+    cmp  w1, #102
+    b.hi ps_err
+ps_uni_ok:
+    sub  x3, x3, #1
+    b    ps_uni_loop
+ps_eof:
+    mov  x22, x25
+    mov  x0, #-1
+    ret
+ps_err:
+    mov  x22, x0
+    mov  x0, #-1
+    ret
+
+// number, x0 = position of first byte ('-' or digit)
+parse_number:
+    cmp  x0, x25
+    b.hs pn_eof
+    ldrb w1, [x24, x0]
+    cmp  w1, #45                   // '-'
+    b.ne pn_int
+    add  x0, x0, #1
+    cmp  x0, x25
+    b.hs pn_eof
+    ldrb w1, [x24, x0]
+pn_int:
+    cmp  w1, #48
+    b.eq pn_zero
+    cmp  w1, #49
+    b.lo pn_err
+    cmp  w1, #57
+    b.hi pn_err
+pn_digits:
+    add  x0, x0, #1
+    cmp  x0, x25
+    b.hs pn_frac
+    ldrb w1, [x24, x0]
+    cmp  w1, #48
+    b.lo pn_frac
+    cmp  w1, #57
+    b.hi pn_frac
+    b    pn_digits
+pn_zero:
+    add  x0, x0, #1
+pn_frac:
+    cmp  x0, x25
+    b.hs pn_exp
+    ldrb w1, [x24, x0]
+    cmp  w1, #46                   // '.'
+    b.ne pn_exp
+    add  x0, x0, #1
+    cmp  x0, x25
+    b.hs pn_err
+    ldrb w1, [x24, x0]
+    cmp  w1, #48
+    b.lo pn_err
+    cmp  w1, #57
+    b.hi pn_err
+pn_fdigits:
+    add  x0, x0, #1
+    cmp  x0, x25
+    b.hs pn_exp
+    ldrb w1, [x24, x0]
+    cmp  w1, #48
+    b.lo pn_exp
+    cmp  w1, #57
+    b.hi pn_exp
+    b    pn_fdigits
+pn_exp:
+    cmp  x0, x25
+    b.hs pn_ret
+    ldrb w1, [x24, x0]
+    cmp  w1, #101                  // 'e'
+    b.eq pn_e
+    cmp  w1, #69                   // 'E'
+    b.ne pn_ret
+pn_e:
+    add  x0, x0, #1
+    cmp  x0, x25
+    b.hs pn_err
+    ldrb w1, [x24, x0]
+    cmp  w1, #43                   // '+'
+    b.eq pn_sign
+    cmp  w1, #45                   // '-'
+    b.eq pn_sign
+    b    pn_dcheck
+pn_sign:
+    add  x0, x0, #1
+    cmp  x0, x25
+    b.hs pn_dcheck
+pn_dcheck:
+    ldrb w1, [x24, x0]
+    cmp  w1, #48
+    b.lo pn_err
+    cmp  w1, #57
+    b.hi pn_err
+pn_edigits:
+    add  x0, x0, #1
+    cmp  x0, x25
+    b.hs pn_ret
+    ldrb w1, [x24, x0]
+    cmp  w1, #48
+    b.lo pn_ret
+    cmp  w1, #57
+    b.hi pn_ret
+    b    pn_edigits
+pn_ret:
+    ret
+pn_eof:
+    mov  x22, x25
+    mov  x0, #-1
+    ret
+pn_err:
+    mov  x22, x0
+    mov  x0, #-1
+    ret
+
+// literals: tail-call check_str with the word and its length
+parse_true:
+    adr  x1, str_true
+    mov  x2, #4
+    b    check_str
+parse_false:
+    adr  x1, str_false
+    mov  x2, #5
+    b    check_str
+parse_null:
+    adr  x1, str_null
+    mov  x2, #4
+    b    check_str
+
+// match x2 bytes of string at x1 against input at x0, return x0+len or -1
+check_str:
+    mov  x3, #0
+cs_loop:
+    cmp  x3, x2
+    b.hs cs_ok
+    cmp  x0, x25
+    b.hs cs_eof
+    ldrb w5, [x24, x0]
+    ldrb w6, [x1, x3]
+    cmp  w5, w6
+    b.ne cs_err
+    add  x0, x0, #1
+    add  x3, x3, #1
+    b    cs_loop
+cs_ok:
+    ret
+cs_eof:
+    mov  x22, x25
+    mov  x0, #-1
+    ret
+cs_err:
+    mov  x22, x0
+    mov  x0, #-1
+    ret
+
+.section .rodata
+msg_ok:
+    .ascii "ok\n"
+msg_err:
+    .ascii "error at "
+msg_nl:
+    .ascii "\n"
+str_true:
+    .ascii "true"
+str_false:
+    .ascii "false"
+str_null:
+    .ascii "null"
+
+.bss
+input:
+    .zero 65552                    // 65536 bytes + guard padding
+numbuf:
+    .zero 40                       // scratch for the decimal number
+```
