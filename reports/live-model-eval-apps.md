@@ -88,7 +88,9 @@ samples passed on its first attempt.
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | **41/96 (43%)** | 77/96 (80%) | 2.08 | 15/32 | 17/32 | 9/32 | 26/32 |
 | Codex GPT-5.6 Luna | **31/96 (32%)** | 80/96 (83%) | 2.31 | 11/32 | 12/32 | 8/32 | 20/32 |
 | MiniMax M3 (Fireworks) | **29/96 (30%)** | 62/96 (65%) | 2.59 | 10/32 | 7/32 | 12/32 | 17/32 |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | **26/96 (27%)** | 62/96 (65%) | 2.74 | 10/32 | 8/32 | 8/32 | 15/32 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | **23/96 (24%)** | 64/96 (67%) | 2.61 | 6/32 | 7/32 | 10/32 | 15/32 |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | **22/96 (23%)** | 58/96 (60%) | 2.81 | 10/32 | 9/32 | 3/32 | 13/32 |
 | Codex GPT-6 Luna | **20/96 (21%)** | 79/96 (82%) | 2.57 | 5/32 | 7/32 | 8/32 | 13/32 |
 | Claude Haiku 4.5 | **15/96 (16%)** | 59/96 (61%) | 2.98 | 4/32 | 5/32 | 6/32 | 11/32 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | **14/96 (15%)** | 59/96 (61%) | 3.04 | 4/32 | 6/32 | 4/32 | 10/32 |
@@ -104,7 +106,13 @@ vendor model used for one app call; `vllm:<model>@budget`, see the methodology r
 do not (decision 2026-10-01: at 3-8% first-attempt on the function batteries, days of 900 s app attempts would not
 change the picture; see the local section of the cross-vendor report). Qwen3.8-Flash-Next, served on the user's
 two-Spark DGX cluster in the same token-budget mode, ran it too (2026-11-16 to 11-22), and so did
-Xiaomi MiMo-V2.6-Flash-MOPD on the same cluster (2026-11-22 to 11-25).
+Xiaomi MiMo-V2.6-Flash-MOPD on the same cluster (2026-11-22 to 11-25), and Meta Muse Glimmer 30B BF16 (2026-11-27/28:
+26/96 first attempt, 62/96 within four; asm 14/48, stream 12/48; rev_lines 10/12 and bf 6/12, but rpn and json_lint
+0/12. Of its 201 failed attempts, 118 did not assemble, 38 gave wrong output, 20 read or wrote out of bounds and 14
+never exited; only 1 used up the 81,920-token budget, and a median call took 10 minutes at 2 calls at once), then
+the FP8 quant (2026-11-29/30: 22/96 first attempt, 58/96 within four, not significantly different from BF16; asm 9/48,
+stream 13/48; rpn and json_lint 0/12 again; 119 of its 212 failed attempts did not assemble and 47 gave wrong output;
+median call 7 minutes).
 
 ### Per task (first-attempt passes, 12 cells each)
 
@@ -150,7 +158,9 @@ Xiaomi MiMo-V2.6-Flash-MOPD on the same cluster (2026-11-22 to 11-25).
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 7/12 | 6/12 | 8/12 | 3/12 | 1/12 | 7/12 | 6/12 | 3/12 |
 | Codex GPT-5.6 Luna | 4/12 | 7/12 | 4/12 | 6/12 | 0/12 | 5/12 | 5/12 | 0/12 |
 | MiniMax M3 (Fireworks) | 5/12 | 10/12 | 2/12 | 2/12 | 0/12 | 5/12 | 5/12 | 0/12 |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 4/12 | 10/12 | 3/12 | 1/12 | 0/12 | 2/12 | 6/12 | 0/12 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | 3/12 | 5/12 | 2/12 | 5/12 | 0/12 | 3/12 | 5/12 | 0/12 |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 6/12 | 7/12 | 3/12 | 2/12 | 0/12 | 2/12 | 2/12 | 0/12 |
 | Codex GPT-6 Luna | 9/12 | 4/12 | 0/12 | 4/12 | 1/12 | 2/12 | 0/12 | 0/12 |
 | Claude Haiku 4.5 | 3/12 | 5/12 | 1/12 | 0/12 | 0/12 | 2/12 | 4/12 | 0/12 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | 3/12 | 6/12 | 1/12 | 1/12 | 0/12 | 2/12 | 1/12 | 0/12 |
@@ -204,7 +214,9 @@ Xiaomi MiMo-V2.6-Flash-MOPD on the same cluster (2026-11-22 to 11-25).
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 14/24 | 10/24 | 8/24 | 9/24 |
 | Codex GPT-5.6 Luna | 8/24 | 8/24 | 7/24 | 8/24 |
 | MiniMax M3 (Fireworks) | 6/24 | 9/24 | 5/24 | 9/24 |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 6/24 | 8/24 | 6/24 | 6/24 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | 4/24 | 8/24 | 2/24 | 9/24 |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 4/24 | 5/24 | 6/24 | 7/24 |
 | Codex GPT-6 Luna | 3/24 | 8/24 | 3/24 | 6/24 |
 | Claude Haiku 4.5 | 5/24 | 4/24 | 3/24 | 3/24 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | 1/24 | 6/24 | 4/24 | 3/24 |
@@ -258,7 +270,9 @@ Xiaomi MiMo-V2.6-Flash-MOPD on the same cluster (2026-11-22 to 11-25).
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | · | · | · | · | · | · | 2 | · | 38 | 6 | · | 9 | · |
 | Codex GPT-5.6 Luna | 2 | · | · | · | 1 | 4 | 12 | · | · | 17 | · | 29 | · |
 | MiniMax M3 (Fireworks) | · | · | · | · | · | · | 4 | · | 33 | 24 | 1 | 5 | · |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | · | · | 1 | · | · | 1 | 2 | · | · | 56 | · | 10 | · |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | 2 | 1 | · | · | · | 3 | 8 | · | · | 39 | · | 20 | · |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | · | · | 4 | · | 1 | 1 | 5 | 1 | · | 56 | · | 6 | · |
 | Codex GPT-6 Luna | 1 | · | · | · | · | 2 | 6 | · | · | 53 | · | 14 | · |
 | Claude Haiku 4.5 | 3 | · | · | 1 | 1 | · | 7 | 1 | · | 58 | · | 10 | · |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | · | · | · | · | 2 | · | 11 | · | 2 | 57 | · | 10 | · |

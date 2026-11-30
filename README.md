@@ -175,7 +175,9 @@ output-token budget equal to the most any vendor model used per call) scores 58/
 within four, and no QBE cell. Qwen3.8-Flash-Next (NVFP4, served on the user's two-Spark DGX cluster, same
 token-budget rule) scores 93/224 (42%) first attempt, 170/224 (76%) within four, apps 41/96
 (77 within four). Xiaomi MiMo-V2.6-Flash-MOPD (FP8, same cluster and rule) is now the best local model: 103/224 (46%), 187/224
-(83%) within four, apps 49/96 (all 96 within four). ServiceNow Apriel-1.6-15B-Thinker (BF16, this machine, token budget): 44/224 (20%), 101/224
+(83%) within four, apps 49/96 (all 96 within four). Meta Muse Glimmer 30B (same cluster and rule): BF16
+93/224 (42%), 142/224 (63%) within four, 0/74 on QBE, apps 26/96 (62 within four); FP8 90/224 (40%), 144/224 (64%),
+apps 22/96 (58), no significant difference from BF16. ServiceNow Apriel-1.6-15B-Thinker (BF16, this machine, token budget): 44/224 (20%), 101/224
 (45%) within four, apps 0/96: [Local models](reports/live-model-eval-cross-vendor.md#local-models-dgx-spark-and-apples-on-device-model-on-a-mac).
 An opt-in `assisted` variant (notes on AArch64 constants, x86 addressing, a QBE cheat sheet, structured
 examples, and explained failures; same rules and checks) lifts weaker models a lot on rounds 1 + 2: Haiku 4.5
@@ -248,6 +250,8 @@ interpreter and a JSON validator, asm and stream paths, both ISAs, 3 samples, up
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | **41/96 (43%)** | 77/96 (80%) | 2.08 |
 | Codex GPT-5.6 Luna | **31/96 (32%)** | 80/96 (83%) | 2.31 |
 | MiniMax M3 (Fireworks) | **29/96 (30%)** | 62/96 (65%) | 2.59 |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | **26/96 (27%)** | 62/96 (65%) | 2.74 |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | **22/96 (23%)** | 58/96 (60%) | 2.81 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | **23/96 (24%)** | 64/96 (67%) | 2.61 |
 | Codex GPT-6 Luna | **20/96 (21%)** | 79/96 (82%) | 2.57 |
 | Claude Haiku 4.5 | **15/96 (16%)** | 59/96 (61%) | 2.98 |

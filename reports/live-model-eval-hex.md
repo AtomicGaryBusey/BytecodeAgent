@@ -82,6 +82,8 @@ results on the other paths (16 cells each):
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | **4/16** | 12/16 | 14/16 | 6/16 | 1/16 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | **3/16** | 8/16 | 14/16 | 6/16 | 0/16 |
 | OpenAI gpt-oss-120b (Fireworks) | **2/16** | 10/16 | 15/16 | 9/16 | 0/16 |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | **2/16** | 6/16 | 16/16 | 7/16 | 0/16 |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | **2/16** | 6/16 | 16/16 | 11/16 | 0/16 |
 | Claude Sonnet 5.5 via Copilot | **1/16** | 16/16 | 16/16 | 15/16 | 14/16 |
 | OpenAI gpt-oss-120b (Cerebras) | **1/16** | 9/16 | 16/16 | 10/16 | 0/16 |
 | Qwen 3.8 27B (Cerebras) | **0/16** | 5/16 | 15/16 | 14/16 | 0/16 |
@@ -141,6 +143,8 @@ Per ISA, hex first attempt:
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 2/8 | 2/8 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | 0/8 | 3/8 |
 | OpenAI gpt-oss-120b (Fireworks) | 0/8 | 2/8 |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 0/8 | 2/8 |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 0/8 | 2/8 |
 | Claude Sonnet 5.5 via Copilot | 1/8 | 0/8 |
 | OpenAI gpt-oss-120b (Cerebras) | 0/8 | 1/8 |
 | Qwen 3.8 27B (Cerebras) | 0/8 | 0/8 |
@@ -415,6 +419,12 @@ within four attempts):
   used up the token budget. On hex programs the budget binds as for Qwen3.8-Flash-Next, though less: 27 of 42
   failed attempts used up the 81,920-token budget with no answer, and a median call took 61 minutes at 2 calls at
   once. Hex functions ran 4 calls at once (the records say 8; the runner caps workers at 4).
+- **Meta Muse Glimmer 30B BF16 (local, two-Spark cluster, token budget; 2026-11-28): 2/16 hex functions first
+  attempt, 6/16 within four**, under the gate, so no hex programs. Of its 48 failed attempts, 16 used up the token
+  budget with no answer, 9 were encoding errors, 9 wrong results, 7 hangs, 5 crashes and 2 calling-convention
+  errors. A median call took 18 minutes (it ran 4 calls at once, the runner's cap). The FP8 quant (2026-11-29)
+  scored the same, 2/16 and 6/16, so no hex programs either; 22 of its 49 failed attempts used up the token budget
+  and 10 were encoding errors (median call 15.5 minutes).
 - **Qwen3.8-Flash-Next (local, two-Spark cluster, token budget; finished 2026-11-22): 4/16 hex functions first
   attempt, 12/16 within four, exactly the gate; hex programs 0/16 first attempt, 1/16 within four.** On hex
   functions 12 of its 24 failed attempts used up the token budget and 5 crashed; on hex programs 53 of 64 attempts

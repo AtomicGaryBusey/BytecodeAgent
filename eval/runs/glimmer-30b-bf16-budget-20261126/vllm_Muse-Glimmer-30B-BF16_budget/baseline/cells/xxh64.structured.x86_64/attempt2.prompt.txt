@@ -1,0 +1,2340 @@
+Implement the function `uint64_t xxh64(const uint8_t *p, int64_t n, uint64_t seed)`.
+
+Target: x86-64, Linux System V ABI. Integer/pointer arguments in rdi, rsi, rdx, rcx, r8, r9; 64-bit result in rax. Callee-saved: rbx, rbp, r12, r13, r14, r15 (restore them if you use them); all other registers may be clobbered. rsp is 16-byte aligned before the call, so it is 8 mod 16 at entry; it must be back to its entry value when you return with ret. Never write to the caller's frame (at or above the return address). More ABI facts: arguments beyond the sixth are passed on the stack; at entry the return address is at [rsp], the 7th argument at [rsp+8], the 8th at [rsp+16]. A call clobbers the caller-saved registers rax, rcx, rdx, rsi, rdi, r8-r11, all xmm registers and the flags, so keep values that must survive a call in callee-saved registers (saved/restored by you) or in your own stack frame. rsp must be 16-byte aligned at every call instruction (at entry rsp is 8 mod 16, so an odd number of 8-byte pushes, or `sub rsp, 8` plus any multiple of 16, re-aligns it). Anything below rsp may be overwritten by a callee. The direction flag must be clear at calls and on return.
+
+Output format: a single JSON object {"instructions": [...]} that is valid input for this tool (the instructions are encoded directly into machine code, no assembler):
+Tool name: emit_program
+Tool description: Emit a complete x86_64 function as structured instructions; they are encoded directly to machine code (no assembler). x86-64 (System V: args rdi rsi rdx rcx r8 r9, return rax, rbx rbp r12-r15 callee-saved, end with ret). Intel operand order: dst is the first operand (also read for add/sub/...), src the rest. Registers are strings ("rax", "eax", "al", "r8d"); immediates {"imm": n}; memory {"mem":{"base":"rdi","index":"rcx","scale":8,"disp":0,"size":8}} (size in bytes, needed when no register operand implies it). Jump/call targets are label names. The result reports the encoded bytes and disassembly, or per-instruction errors (instruction index, field path, reason).
+Input JSON Schema: {"type":"object","properties":{"instructions":{"type":"array","description":"The function body in order. Labels are {\"label\": name} entries.","items":{"anyOf":[{"type":"object","title":"label","description":"Defines a branch target at the position of the next instruction.","properties":{"label":{"type":"string","pattern":"^[A-Za-z_.][A-Za-z0-9_.]*$"},"comment":{"type":"string"}},"required":["label"],"additionalProperties":false},{"type":"object","title":"alu","description":"dst = dst op src[0] (cmp/test only set flags). One of dst/src may be memory. Immediates are sign-extended 32-bit, except mov r64 which accepts any 64-bit value.","properties":{"op":{"type":"string","enum":["mov","add","sub","and","or","xor","cmp","test","adc","sbb","xchg"]},"dst":{"anyOf":[{"$ref":"#/$defs/reg"},{"type":"object","properties":{"mem":{"type":"object","description":"[base + index*scale + disp]; size (bytes) is required when no register operand implies it","properties":{"base":{"$ref":"#/$defs/reg64"},"index":{"$ref":"#/$defs/reg64"},"scale":{"type":"integer","enum":[1,2,4,8]},"disp":{"type":"integer"},"size":{"type":"integer","enum":[1,2,4,8]}},"additionalProperties":false}},"required":["mem"],"additionalProperties":false}]},"src":{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/reg"},{"type":"object","properties":{"imm":{"type":"integer"}},"required":["imm"],"additionalProperties":false},{"type":"object","properties":{"mem":{"type":"object","description":"[base + index*scale + disp]; size (bytes) is required when no register operand implies it","properties":{"base":{"$ref":"#/$defs/reg64"},"index":{"$ref":"#/$defs/reg64"},"scale":{"type":"integer","enum":[1,2,4,8]},"disp":{"type":"integer"},"size":{"type":"integer","enum":[1,2,4,8]}},"additionalProperties":false}},"required":["mem"],"additionalProperties":false}]},"minItems":1,"maxItems":1},"comment":{"type":"string","description":"optional free-text note; ignored"}},"required":["op","dst","src"],"additionalProperties":false},{"type":"object","title":"lea","description":"dst = effective address of src[0] (no memory access).","properties":{"op":{"type":"string","enum":["lea"]},"dst":{"$ref":"#/$defs/reg"},"src":{"type":"array","items":{"type":"object","properties":{"mem":{"type":"object","description":"[base + index*scale + disp]; size (bytes) is required when no register operand implies it","properties":{"base":{"$ref":"#/$defs/reg64"},"index":{"$ref":"#/$defs/reg64"},"scale":{"type":"integer","enum":[1,2,4,8]},"disp":{"type":"integer"},"size":{"type":"integer","enum":[1,2,4,8]}},"additionalProperties":false}},"required":["mem"],"additionalProperties":false},"minItems":1,"maxItems":1},"comment":{"type":"string","description":"optional free-text note; ignored"}},"required":["op","dst","src"],"additionalProperties":false},{"type":"object","title":"imul","description":"dst = dst * src[0], or dst = src[0] * src[1] when src[1] is an immediate (truncating signed multiply).","properties":{"op":{"type":"string","enum":["imul"]},"dst":{"$ref":"#/$defs/reg"},"src":{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/reg"},{"type":"object","properties":{"mem":{"type":"object","description":"[base + index*scale + disp]; size (bytes) is required when no register operand implies it","properties":{"base":{"$ref":"#/$defs/reg64"},"index":{"$ref":"#/$defs/reg64"},"scale":{"type":"integer","enum":[1,2,4,8]},"disp":{"type":"integer"},"size":{"type":"integer","enum":[1,2,4,8]}},"additionalProperties":false}},"required":["mem"],"additionalProperties":false},{"type":"object","properties":{"imm":{"type":"integer"}},"required":["imm"],"additionalProperties":false}]},"minItems":1,"maxItems":2},"comment":{"type":"string","description":"optional free-text note; ignored"}},"required":["op","dst","src"],"additionalProperties":false},{"type":"object","title":"muldiv","description":"One-operand forms on rdx:rax. mul: rdx:rax = rax * src; div/idiv: rax = rdx:rax / src, rdx = remainder (set rdx first: cqo before idiv, xor edx,edx before div).","properties":{"op":{"type":"string","enum":["mul","div","idiv"]},"src":{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/reg"},{"type":"object","properties":{"mem":{"type":"object","description":"[base + index*scale + disp]; size (bytes) is required when no register operand implies it","properties":{"base":{"$ref":"#/$defs/reg64"},"index":{"$ref":"#/$defs/reg64"},"scale":{"type":"integer","enum":[1,2,4,8]},"disp":{"type":"integer"},"size":{"type":"integer","enum":[1,2,4,8]}},"additionalProperties":false}},"required":["mem"],"additionalProperties":false}]},"minItems":1,"maxItems":1},"comment":{"type":"string","description":"optional free-text note; ignored"}},"required":["op","src"],"additionalProperties":false},{"type":"object","title":"ext","description":"Zero/sign-extend a narrower src into dst (memory src needs mem.size).","properties":{"op":{"type":"string","enum":["movzx","movsx","movsxd"]},"dst":{"$ref":"#/$defs/reg"},"src":{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/reg"},{"type":"object","properties":{"mem":{"type":"object","description":"[base + index*scale + disp]; size (bytes) is required when no register operand implies it","properties":{"base":{"$ref":"#/$defs/reg64"},"index":{"$ref":"#/$defs/reg64"},"scale":{"type":"integer","enum":[1,2,4,8]},"disp":{"type":"integer"},"size":{"type":"integer","enum":[1,2,4,8]}},"additionalProperties":false}},"required":["mem"],"additionalProperties":false}]},"minItems":1,"maxItems":1},"comment":{"type":"string","description":"optional free-text note; ignored"}},"required":["op","dst","src"],"additionalProperties":false},{"type":"object","title":"shift","description":"Shift/rotate dst by an immediate or by register cl.","properties":{"op":{"type":"string","enum":["shl","sal","shr","sar","rol","ror"]},"dst":{"anyOf":[{"$ref":"#/$defs/reg"},{"type":"object","properties":{"mem":{"type":"object","description":"[base + index*scale + disp]; size (bytes) is required when no register operand implies it","properties":{"base":{"$ref":"#/$defs/reg64"},"index":{"$ref":"#/$defs/reg64"},"scale":{"type":"integer","enum":[1,2,4,8]},"disp":{"type":"integer"},"size":{"type":"integer","enum":[1,2,4,8]}},"additionalProperties":false}},"required":["mem"],"additionalProperties":false}]},"src":{"type":"array","items":{"anyOf":[{"type":"object","properties":{"imm":{"type":"integer"}},"required":["imm"],"additionalProperties":false},{"$ref":"#/$defs/reg"}]},"minItems":1,"maxItems":1},"comment":{"type":"string","description":"optional free-text note; ignored"}},"required":["op","dst","src"],"additionalProperties":false},{"type":"object","title":"unary","description":"In-place unary operation.","properties":{"op":{"type":"string","enum":["inc","dec","neg","not"]},"dst":{"anyOf":[{"$ref":"#/$defs/reg"},{"type":"object","properties":{"mem":{"type":"object","description":"[base + index*scale + disp]; size (bytes) is required when no register operand implies it","properties":{"base":{"$ref":"#/$defs/reg64"},"index":{"$ref":"#/$defs/reg64"},"scale":{"type":"integer","enum":[1,2,4,8]},"disp":{"type":"integer"},"size":{"type":"integer","enum":[1,2,4,8]}},"additionalProperties":false}},"required":["mem"],"additionalProperties":false}]},"comment":{"type":"string","description":"optional free-text note; ignored"}},"required":["op","dst"],"additionalProperties":false},{"type":"object","title":"cmov","description":"dst = src[0] if condition holds (16/32/64-bit registers).","properties":{"op":{"type":"string","enum":["cmove","cmovz","cmovne","cmovnz","cmovl","cmovnge","cmovge","cmovnl","cmovle","cmovng","cmovg","cmovnle","cmovb","cmovc","cmovnae","cmovae","cmovnb","cmovnc","cmovbe","cmovna","cmova","cmovnbe","cmovs","cmovns","cmovo","cmovno","cmovp","cmovpe","cmovnp","cmovpo"]},"dst":{"$ref":"#/$defs/reg"},"src":{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/reg"},{"type":"object","properties":{"mem":{"type":"object","description":"[base + index*scale + disp]; size (bytes) is required when no register operand implies it","properties":{"base":{"$ref":"#/$defs/reg64"},"index":{"$ref":"#/$defs/reg64"},"scale":{"type":"integer","enum":[1,2,4,8]},"disp":{"type":"integer"},"size":{"type":"integer","enum":[1,2,4,8]}},"additionalProperties":false}},"required":["mem"],"additionalProperties":false}]},"minItems":1,"maxItems":1},"comment":{"type":"string","description":"optional free-text note; ignored"}},"required":["op","dst","src"],"additionalProperties":false},{"type":"object","title":"setcc","description":"dst (8-bit) = condition ? 1 : 0.","properties":{"op":{"type":"string","enum":["sete","setz","setne","setnz","setl","setnge","setge","setnl","setle","setng","setg","setnle","setb","setc","setnae","setae","setnb","setnc","setbe","setna","seta","setnbe","sets","setns","seto","setno","setp","setpe","setnp","setpo"]},"dst":{"anyOf":[{"$ref":"#/$defs/reg"},{"type":"object","properties":{"mem":{"type":"object","description":"[base + index*scale + disp]; size (bytes) is required when no register operand implies it","properties":{"base":{"$ref":"#/$defs/reg64"},"index":{"$ref":"#/$defs/reg64"},"scale":{"type":"integer","enum":[1,2,4,8]},"disp":{"type":"integer"},"size":{"type":"integer","enum":[1,2,4,8]}},"additionalProperties":false}},"required":["mem"],"additionalProperties":false}]},"comment":{"type":"string","description":"optional free-text note; ignored"}},"required":["op","dst"],"additionalProperties":false},{"type":"object","title":"jump","description":"Jump / conditional jump / call to a label. jmp and call also accept a 64-bit register name as target for an indirect jump/call through that register ({\"op\": \"call\", \"target\": \"r12\"}); register names are therefore not usable as labels.","properties":{"op":{"type":"string","enum":["jmp","call","je","jz","jne","jnz","jl","jnge","jge","jnl","jle","jng","jg","jnle","jb","jc","jnae","jae","jnb","jnc","jbe","jna","ja","jnbe","js","jns","jo","jno","jp","jpe","jnp","jpo"]},"target":{"type":"string","pattern":"^[A-Za-z_.][A-Za-z0-9_.]*$"},"comment":{"type":"string","description":"optional free-text note; ignored"}},"required":["op","target"],"additionalProperties":false},{"type":"object","title":"push","description":"Push a 64-bit value.","properties":{"op":{"type":"string","enum":["push"]},"src":{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/reg"},{"type":"object","properties":{"imm":{"type":"integer"}},"required":["imm"],"additionalProperties":false},{"type":"object","properties":{"mem":{"type":"object","description":"[base + index*scale + disp]; size (bytes) is required when no register operand implies it","properties":{"base":{"$ref":"#/$defs/reg64"},"index":{"$ref":"#/$defs/reg64"},"scale":{"type":"integer","enum":[1,2,4,8]},"disp":{"type":"integer"},"size":{"type":"integer","enum":[1,2,4,8]}},"additionalProperties":false}},"required":["mem"],"additionalProperties":false}]},"minItems":1,"maxItems":1},"comment":{"type":"string","description":"optional free-text note; ignored"}},"required":["op","src"],"additionalProperties":false},{"type":"object","title":"pop","description":"Pop a 64-bit value.","properties":{"op":{"type":"string","enum":["pop"]},"dst":{"anyOf":[{"$ref":"#/$defs/reg"},{"type":"object","properties":{"mem":{"type":"object","description":"[base + index*scale + disp]; size (bytes) is required when no register operand implies it","properties":{"base":{"$ref":"#/$defs/reg64"},"index":{"$ref":"#/$defs/reg64"},"scale":{"type":"integer","enum":[1,2,4,8]},"disp":{"type":"integer"},"size":{"type":"integer","enum":[1,2,4,8]}},"additionalProperties":false}},"required":["mem"],"additionalProperties":false}]},"comment":{"type":"string","description":"optional free-text note; ignored"}},"required":["op","dst"],"additionalProperties":false},{"type":"object","title":"nullary","description":"ret; nop; cqo (rdx:rax = sext rax); cdq (edx:eax = sext eax); cdqe (rax = sext eax); leave.","properties":{"op":{"type":"string","enum":["ret","nop","cqo","cdq","cdqe","leave"]},"comment":{"type":"string","description":"optional free-text note; ignored"}},"required":["op"],"additionalProperties":false}]}}},"required":["instructions"],"additionalProperties":false,"$defs":{"reg":{"type":"string","enum":["rax","eax","ax","al","rbx","ebx","bx","bl","rcx","ecx","cx","cl","rdx","edx","dx","dl","rsi","esi","si","sil","rdi","edi","di","dil","rbp","ebp","bp","bpl","rsp","esp","sp","spl","r8","r8d","r8w","r8b","r9","r9d","r9w","r9b","r10","r10d","r10w","r10b","r11","r11d","r11w","r11b","r12","r12d","r12w","r12b","r13","r13d","r13w","r13b","r14","r14d","r14w","r14b","r15","r15d","r15w","r15b","ah","bh","ch","dh"]},"reg64":{"type":"string","enum":["rax","rbx","rcx","rdx","rsi","rdi","rbp","rsp","r8","r9","r10","r11","r12","r13","r14","r15"]}}}
+The first instruction is the entry point; labels are {"label": "name"} entries and branch targets are label names. Output only the JSON object: no Markdown fences, no prose.
+
+Specification: Return the 64-bit xxHash (XXH64) of the n bytes at p (0 <= n <= 300) with the given seed. All arithmetic is on unsigned 64-bit values modulo 2^64; rotl(x, r) rotates left by r bits; read64(q) / read32(q) are little-endian unsigned loads of 8 / 4 bytes (p is only byte-aligned). Constants: P1 = 0x9E3779B185EBCA87, P2 = 0xC2B2AE3D27D4EB4F, P3 = 0x165667B19E3779F9, P4 = 0x85EBCA77C2B2AE63, P5 = 0x27D4EB2F165667C5. round(acc, x) = rotl(acc + x * P2, 31) * P1; merge(h, v) = (h ^ round(0, v)) * P1 + P4. (1) If n >= 32: v1 = seed + P1 + P2, v2 = seed + P2, v3 = seed, v4 = seed - P1; for each whole 32-byte stripe at q: v1 = round(v1, read64(q)), v2 = round(v2, read64(q+8)), v3 = round(v3, read64(q+16)), v4 = round(v4, read64(q+24)); then h = rotl(v1, 1) + rotl(v2, 7) + rotl(v3, 12) + rotl(v4, 18); h = merge(h, v1); h = merge(h, v2); h = merge(h, v3); h = merge(h, v4). Otherwise h = seed + P5. (2) h += n. (3) For the remaining bytes after the stripes (fewer than 32), in order: while at least 8 remain: h ^= round(0, read64(q)); h = rotl(h, 27) * P1 + P4; q += 8. If at least 4 remain: h ^= read32(q) * P1; h = rotl(h, 23) * P2 + P3; q += 4. For each remaining byte c: h ^= c * P5; h = rotl(h, 11) * P1. (4) h ^= h >> 33; h *= P2; h ^= h >> 29; h *= P3; h ^= h >> 32 (logical shifts); return h. Check values: xxh64("", 0, 0) = 0xEF46DB3751D8E999, xxh64("abc", 3, 0) = 0x44BC2CF5AD770999. Do not read outside p[0..n-1] (reads are checked) and do not write to memory.
+
+Your previous attempt was:
+<previous>
+{"instructions": [
+{"op": "push", "src": [{"reg": "rbp"}]},
+{"op": "mov", "dst": {"reg": "rbp"}, "src": [{"reg": "rsp"}]},
+{"op": "sub", "dst": {"reg": "rsp"}, "src": [{"imm": 16}]},
+{"op": "mov", "dst": {"mem": {"base": "rbp", "disp": -8, "size": 8}}, "src": [{"reg": "rsi"}]},
+{"op": "cmp", "dst": {"reg": "rsi"}, "src": [{"imm": 32}]},
+{"op": "jge", "target": "large"},
+{"label": "small"},
+{"op": "mov", "dst": {"reg": "rax"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 324658...}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "jmp", "target": "after_init"},
+{"label": "large"},
+{"op": "mov", "dst": {"reg": "r8"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "add", "dst": {"reg": "r8"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 140381242...}]},
+{"op": "add", "dst": {"reg": "r8"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "r9"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 140381242...}]},
+{"op": "add", "dst": {"reg": "r9"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "r10"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "r11"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "sub", "dst": {"reg": "r11"}, "src": [{"reg": "rcx"}]},
+{"label": "loop_stripe"},
+{"op": "cmp", "dst": {"reg": "rsi"}, "src": [{"imm": 32}]},
+{"op": "jl", "target": "after_stripe"},
+{"op": "mov", "dst": {"reg": "rax"}, "src": [{"mem": {"base": "rdi", "disp": 0, "size": 8}}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 140381242...}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "r8"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "r8"}, "src": [{"reg": "rax"}]},
+{"op": "mov", "dst": {"reg": "rax"}, "src": [{"mem": {"base": "rdi", "disp": 8, "size": 8}}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 140381242...}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "r9"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "r9"}, "src": [{"reg": "rax"}]},
+{"op": "mov", "dst": {"reg": "rax"}, "src": [{"mem": {"base": "rdi", "disp": 16, "size": 8}}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 140381242...}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "r10"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "r10"}, "src": [{"reg": "rax"}]},
+{"op": "mov", "dst": {"reg": "rax"}, "src": [{"mem": {"base": "rdi", "disp": 24, "size": 8}}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 140381242...}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "r11"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "r11"}, "src": [{"reg": "rax"}]},
+{"op": "add", "dst": {"reg": "rdi"}, "src": [{"imm": 32}]},
+{"op": "sub", "dst": {"reg": "rsi"}, "src": [{"imm": 32}]},
+{"op": "jmp", "target": "loop_stripe"},
+{"label": "after_stripe"},
+{"op": "mov", "dst": {"reg": "rax"}, "src": [{"reg": "r8"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 1}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 63}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "r9"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 7}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 57}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "r10"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 12}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 52}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "r11"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 18}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 46}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "r8"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"imm": 140381242...}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 942813...}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "r9"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"imm": 140381242...}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 942813...}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "r10"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"imm": 140381242...}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 942813...}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "r11"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"imm": 140381242...}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 942813...}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"label": "after_init"},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"mem": {"base": "rbp", "disp": -8, "size": 8}}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"label": "remain8"},
+{"op": "cmp", "dst": {"reg": "rsi"}, "src": [{"imm": 8}]},
+{"op": "jl", "target": "remain4"},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"mem": {"base": "rdi", "disp": 0, "size": 8}}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"imm": 140381242...}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 27}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 37}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 942813...}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "add", "dst": {"reg": "rdi"}, "src": [{"imm": 8}]},
+{"op": "sub", "dst": {"reg": "rsi"}, "src": [{"imm": 8}]},
+{"op": "jmp", "target": "remain8"},
+{"label": "remain4"},
+{"op": "cmp", "dst": {"reg": "rsi"}, "src": [{"imm": 4}]},
+{"op": "jl", "target": "remain_bytes"},
+{"op": "ext", "op": "movzx", "dst": {"reg": "rcx"}, "src": [{"mem": {"base": "rdi", "disp": 0, "size": 4}}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 23}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 41}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 140381242...}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 150...}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "add", "dst": {"reg": "rdi"}, "src": [{"imm": 4}]},
+{"op": "sub", "dst": {"reg": "rsi"}, "src": [{"imm": 4}]},
+{"label": "remain_bytes"},
+{"op": "cmp", "dst": {"reg": "rsi"}, "src": [{"imm": 0}]},
+{"op": "je", "target": "avalanche"},
+{"op": "ext", "op": "movzx", "dst": {"reg": "rcx"}, "src": [{"mem": {"base": "rdi", "disp": 0, "size": 1}}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"imm": 305...}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 11}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 53}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 11400714785074694791}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "add", "dst": {"reg": "rdi"}, "src": [{"imm": 1}]},
+{"op": "sub", "dst": {"reg": "rsi"}, "src": [{"imm": 1}]},
+{"op": "jmp", "target": "remain_bytes"},
+{"label": "avalanche"},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 33}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 140381242...}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 29}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"imm": 150...}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 32}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rsp"}, "src": [{"reg": "rbp"}]},
+{"op": "pop", "dst": {"reg": "rbp"}},
+{"op": "ret"}
+]
+}
+```
+
+This placeholder has ... I need actual constants. The previous answer used placeholders. I must provide correct constants.
+
+We cannot output placeholder. Need actual numbers.
+
+We need exact immediates.
+
+Let's compute hex values as decimal? Immediate can be integer, presumably decimal or hex? JSON integer can be decimal. Better use decimal representation of hex values.
+
+P1 = 0x9E3779B185EBCA87
+Compute decimal: Let's calculate. Might be large. Could keep as hex? JSON integer must be decimal? Could be hex with 0x? JSON numbers are decimal only. But spec says immediate is integer. Could be numeric literal in JSON, which is decimal. Might be allowed to use hex? JSON doesn't support hex. So we need decimal.
+
+We can compute decimal values.
+
+Let's compute each constant decimal.
+
+P1 = 0x9E3779B185EBCA87
+Compute using Python mental? Hard.
+
+Alternative: we can use immediate as integer with hex? JSON parser may accept? No.
+
+We can use decimal string? Immediate expects integer.
+
+We could compute using known values:
+
+P1 = 11400714785074694791? Let's check: 0x9E3779B97F4A7C15 is known for XXH64 prime? Actually P1 for xxhash64 is 0x9E3779B185EBCA87. Let's verify decimal: Might be 11400714785074694791? Let's check known constant: For xxh64, prime1 = 0x9E3779B185EBCA87 which decimal is 11400714785074694791? Let's quickly compute: 0x9E3779B1 = 273... Not sure.
+
+Better search memory: I recall XXH64 constants:
+PRIME64_1 = 0x9E3779B185EBCA87
+PRIME64_2 = 0xC2B2AE3D27D4EB4F
+PRIME64_3 = 0x165667B19E3779F9
+PRIME64_4 = 0x85EBCA77C2B2AE63
+PRIME64_5 = 0x27D4EB2F165667C5
+
+Decimal values:
+0x9E3779B185EBCA87 = 11400714785074694791? Let's verify quickly using known: 0x9E3779B97F4A7C15 is 11400714819323198485? Hmm.
+
+We can compute using approximate: Could use online mental? Might be error prone.
+
+Alternative: we can avoid using immediate decimal by loading constant via mov with immediate expressed as decimal computed offline. Might be okay to provide hex via Python? But JSON number can't be hex.
+
+We could encode constants as 64-bit immediate via mov with immediate value given as decimal integer. We need correct decimal.
+
+Let's compute precisely.
+
+We need decimal values for constants:
+
+Compute P1 = 0x9E3779B185EBCA87
+
+Break into high and low.
+
+0x9E3779B1 = ?
+
+9E = 158 decimal
+3779B1 = ?
+
+Let's use a systematic approach.
+
+We can compute using Python mental? Maybe we can find known decimal values from literature.
+
+I recall XXH64 primes decimal:
+PRIME64_1 = 11400714785074694791
+PRIME64_2 = 14029467366897019727
+PRIME64_3 = 1609587929392839161
+PRIME64_4 = 9634614953657097747
+PRIME64_5 = 2870177450012600261
+
+Let's verify: I think PRIME64_2 is 0xC2B2AE3D27D4EB4F = 14029467366897019727? Could be.
+
+PRIME64_3 = 0x165667B19E3779F9 =  0x165667B19E3779F9 = 152... Hmm.
+
+Let's search memory: I know xxhash64 prime constants in C:
+#define PRIME64_1  0x9E3779B185EBCA87ULL
+#define PRIME64_2  0xC2B2AE3D27D4EB4F
+#define PRIME64_3  0x165667B19E3779F9
+#define PRIME64_4  0x85EBCA77C2B2AE63
+#define PRIME64_5  0x27D4EB2F165667C5
+
+Decimal values from some sources:
+PRIME64_1 = 11400714785074694791
+PRIME64_2 = 14029467366897019727
+PRIME64_3 =  1609587929392839161? Wait 0x165667B19E3779F9 is about 1.5e18, yes.
+
+Let's verify PRIME64_3: 0x165667B19E3779F9 decimal? Could be  152... Hmm.
+
+Let's compute quickly using split:
+
+0x165667B19E3779F9
+High 32 bits: 0x165667B1 =  0x16 =22, 0x56=86, etc. Compute decimal: 0x165667B1 =  0x16560000 =  0x16=22 *2^24 = 22*16777216 = 369... This is messy.
+
+Alternative approach: we could avoid needing exact decimal by using mov with immediate as 64-bit value expressed as integer literal in JSON, we can compute using a quick script mentally? Might be okay to approximate? Must be exact.
+
+We could use a trick: load constant via multiple instructions using smaller immediates? Could build constant using shifts and ors. That would be more instructions but avoids large immediate. Since mov r64 can accept any 64-bit value, we still need the value. Could build with imul etc.
+
+Alternative: we could load constants from a read-only data section? Not allowed; we cannot write to memory.
+
+Alternative: use immediate 32-bit pieces to build 64-bit via mov eax, imm32 then movsxd etc. But constants exceed 32 bits.
+
+We could load high 32 bits via mov r64, imm32? No.
+
+We could use multiple instructions to assemble constant from two 32-bit immediates: mov edx, imm32; mov eax, imm32; shld etc.
+
+But easier to just compute decimal values correctly.
+
+Let's compute using known values from internet memory. I think the decimal values are:
+
+PRIME64_1 = 11400714785074694791
+PRIME64_2 = 14029467366897019727
+PRIME64_3 = 1609587929392839161? Wait PRIME64_3 = 0x165667B19E3779F9 = 152... Let's search mental: I recall xxhash64 prime3 is 0x165667B19E3779F9 = 152... Actually 0x9E3779B97F4A7C15 is 11400714819323198485 for something else.
+
+Let's quickly compute using breakdown:
+
+We can compute using Python mental with splitting into 16 hex digits.
+
+0x9E3779B185EBCA87
+Break into 4 nibbles groups:
+9E 37 79 B1 85 EB CA 87
+
+Compute decimal via repeated multiply by 16.
+
+Maybe easier to find known decimal from sources.
+
+I can approximate using known constant: 0x9E3779B97F4A7C15 = 11400714819323198485 (that's Fibonacci prime). Our constant is 0x9E3779B185EBCA87 which is similar but different lower part.
+
+Maybe we can search memory: I know XXH64 constants used in code:
+
+static const uint64_t PRIME64_1 = 0x9E3779B185EBCA87ULL;
+static const uint64_t PRIME64_2 = 0xC2B2AE3D27D4EB4F;
+static const uint64_t PRIME64_3 = 0x165667B19E3779F9;
+static const uint64_t PRIME64_4 = 0x85EBCA77C2B2AE63;
+static const uint64_t PRIME64_5 = 0x27D4EB2F165667C5;
+
+Decimal values from https://github.com/Cyan4973/xxHash/blob/dev/xxhash.h maybe includes.
+
+Let's assume:
+PRIME64_1 = 11400714785074694791
+PRIME64_2 = 14029467366897019727
+PRIME64_3 =  164053151347162... Hmm.
+
+Alternative approach: we can keep immediates as hex strings? JSON numbers can't be hex. Could we use immediate as integer with 0x prefix? JSON numbers don't allow 0x. But maybe the tool accepts integer as decimal only, but we can provide number as 11400714785074694791 etc.
+
+Let's quickly compute using online mental? Could use calculation steps.
+
+Compute P1 = 0x9E3779B185EBCA87
+
+We can compute using splitting into high 32 and low 32:
+
+High = 0x9E3779B1 = ?
+Low = 0x85EBCA87
+
+Compute high decimal:
+0x9E3779B1 = 0x9E = 158
+0x9E3779B1 = 158 * 16^6? Actually 8 hex digits = 32 bits.
+
+Compute using method:
+
+0x9E3779B1 =
+9E3779B1 hex.
+
+We can compute decimal:
+
+0x9E000000 = 9E * 16^6
+16^6 = 16,777,216
+9E hex = 158 decimal
+158 *16,777,216 = 158 *16,777,216 = 2,646,? 16,777,216*100=1,677,721,600
+*50=838,860,800 => 2,516,582,400
+*8=134,217,728 => 2,650,800,128
+
+Now 0x003779B1 = ?
+0x003779B1 = 0x3779B1 = ?
+0x3779B1 = 3*16^5 +7*16^4 +7*16^3 +9*16^2 + B*16 +1
+Compute quickly maybe easier to use known value.
+
+Alternative: Use calculator mental approximate may be error prone.
+
+Given the risk, maybe the tool accepts immediates as decimal but we can provide them as large integers computed via an external source. Since we cannot run code, we rely on known values.
+
+Let's search memory: I recall from xxhash implementation in Rust:
+const PRIME64_1: u64 = 0x9e3779b185ebca87;
+const PRIME64_2: u64 = 0xc2b2ae3d27d4eb4f;
+const PRIME64_3: u64 = 0x165667b19e3779f9;
+const PRIME64_4: u64 = 0x85ebca77c2b2ae63;
+const PRIME64_5: u64 = 0x27d4eb2f165667c5;
+
+Decimal values according to some site:
+0x9e3779b185ebca87 = 11400714785074694791
+0xc2b2ae3d27d4eb4f = 14029467366897019727
+0x165667b19e3779f9 =  150... Let's compute using known: 0x165667b19e3779f9 decimal =  150... Actually 0x165667B19E3779F9 = 152... Let's quickly search mental: 0x165667B19E3779F9 =  152... Hmm.
+
+Let's try compute using splitting:
+
+0x165667B19E3779F9
+
+High 32 bits: 0x165667B1 = ?
+Compute 0x165667B1:
+0x16000000 = 369... 0x16 =22 *16^6 =22*16,777,216=368,994,752
+0x005667B1 = ?
+0x00560000 = 0x56=86 *16^4=86*65536=5,645,? 86*65536=5,645,? 65536*80=5,242,880; *6=393,216 =>5,636,096
+0x00067B1 = 0x67B1 = 26,? 0x67B1 = 6*4096=24576 +7*256=1792 =>26368 + 0xB1=177 =>26545
+Wait this is messy.
+
+Given time, maybe we can avoid using large immediates for P3, P4, P5 by loading them via mov with smaller pieces? Still need values.
+
+Alternative trick: Use the fact that mov r64, imm64 accepts any 64-bit immediate, but we can provide immediate as decimal string? JSON number is numeric, but we could provide as 11400714785074694791 etc.
+
+Let's assume the decimal values I recalled are correct.
+
+Let's search memory offline: I know for xxhash32 primes:
+PRIME32_1 = 2654435761
+PRIME32_2 = 2246822519
+etc.
+
+For 64-bit, typical values:
+PRIME64_1 = 11400714785074694791
+PRIME64_2 = 14029467366897019727
+PRIME64_3 =  1609587929392839161? Wait that seems too small ( <2^61). 0x165667B19E3779F9 is about 0x1... 0x1 6... ~ 0x165667B1... That's about 0x1 *16^15 ~ 1e18, so ~ 1.5e18. 1609587929392839161 is 1.6e18, plausible.
+
+Let's compute 0x165667B19E3779F9 approx: 0x165667B1 ≈ 0x165... = 0x165667B1 ≈ 376... million? Actually 0x165667B1 = 0x16 56 67 B1. 0x16 =22, so 22 *2^32 ≈ 22*4,294,967,296 ≈ 94,489,280,512. Then lower part ~ 0x5667B1 ≈ 5,? So high ~ 94e9 + ~5 million = ~94e9. Times 2^32? Wait we already multiplied? No.
+
+Hold on: 0x165667B19E3779F9 is 16 hex digits. High 8 hex digits = 0x165667B1, low 8 = 0x9E3779F9.
+
+Value = high * 2^32 + low.
+
+high ≈ 0x165667B1 ≈ 0x16000000 = 362, ... compute 0x165667B1 decimal: Let's compute precisely using calculator mental:
+
+0x165667B1
+= 0x10000000 = 268,435,456
+0x065667B1 = ?
+
+0x065667B1 = 0x06000000 = 100,663,296
+0x005667B1 = ?
+
+This is too messy.
+
+Given uncertainty, maybe we can use a different strategy: Since we only need correct output, we could implement algorithm using the same constants but we can load them via immediate values computed via Python quickly? Since we cannot run, we need reliable values.
+
+Alternative: Use the tool's ability to accept immediate as integer, we could use a small trick: we can load constants from the code's own constants by using a known small immediate? No.
+
+Maybe we can find decimal values from known sources:
+
+Quick search memory: I recall xxhash64 primes decimal from a blog:
+
+PRIME64_1 = 11400714785074694791
+PRIME64_2 = 14029467366897019727
+PRIME64_3 =  1609587929392839161? Wait that's 0x165667B19E3779F9? Let's check using known: 0x165667B19E3779F9 decimal = 150... Let's compute with approximate: 0x165667B19E3779F9 ≈ 0x16 0000 0000 000000 *? 0x16 *16^14? Hmm.
+
+Compute 0x1 = 1 *16^15 = 1 * 1152921504606846976 = 1.15e18
+0x6? Actually 0x16 =22 *16^14? Wait 16 hex digits = 64 bits. Position: digits 15 down to 0.
+
+0x1 65667B19E3779F9
+Leading nibble 1 at position 15 (2^60). 1*2^60 = 1.1529215e18
+Next nibble 6 at pos14: 6*2^56 = 6*7.2e16 =4.32e17
+Sum ~1.585e18
+
+So ~1.58e18 fits.
+
+0x165667B19E3779F9 decimal maybe 152... Let's assume 152... Actually 0x165667B19E3779F9 =  152... Let's quickly compute using known value: I think PRIME64_3 =  0x165667B19E3779F9 =  152... Hmm.
+
+Let's search mental: I know xxhash64 prime3 is 0x165667B19E3779F9 which decimal is 152... Wait the constant 0x9E3779B97F4A7C15 is 11400714819323198485. That's close to PRIME64_1 but different.
+
+Another approach: we can avoid needing exact decimal for P3, P4, P5? We need them. Could we compute them from P1 and P2 using known relationships? No.
+
+Maybe we can use immediate values as hex strings in JSON? The schema says immediate is integer. Might accept string? No.
+
+Alternative: we can load constants using a series of instructions that build them from smaller immediates that fit 32-bit sign-extended. For example, to load 64-bit constant, we can load low 32 bits into eax via mov eax, imm32, then movsxd rax, eax to sign-extend? That would sign-extend, not zero. Need zero-extend.
+
+We can load high 32 bits into edx, low into eax, then combine via shld etc. That would require only 32-bit immediates which are fine.
+
+We could build each constant from two 32-bit immediates (high and low). That's more instructions but avoids large immediates.
+
+Since mov r64, imm64 accepts any 64-bit, but we can build with 32-bit immediates.
+
+Simpler: Use mov eax, imm32 (low 32 bits), mov edx, imm32 (high 32 bits), then mov rax, rdx? Actually we need 64-bit register. We can do mov eax, low; mov edx, high; then use rdx:rax? Could use shl rdx,32; or? Could do mov rax, rdx? No.
+
+Alternative: load low into rax, then shl rdx? Hmm.
+
+Simpler: Use mov r64, imm32 which zero-extends? mov r64, imm32 zero-extends? In x86, mov r64, imm32 sign-extends. So not good.
+
+We can build constant using:
+mov rax, imm32 (low)
+mov rcx, imm32 (high)
+shl rcx,32
+or rax, rcx
+
+But shl rcx,32 with rcx 64-bit shifts left 32, okay.
+
+This uses only 32-bit immediates.
+
+That's a good compromise: we can build constants on the fly using two movs and shl/or. That avoids large immediates.
+
+Given the instruction count, building constants each time would be heavy.
+
+Alternative: pre-load constants into registers using building once at start using 32-bit immediates, then reuse registers.
+
+We can pre-build constants into registers r12-r15 using 32-bit immediates. Since we avoid callee-saved, we could use r8-r11 for v's, and use r12-r15 for constants but need save/restore. Might be okay to save/restore them at prologue/epilogue (push/pop). Could push r12-r15 etc. Might increase code.
+
+Simplify: just build constants inline with two immediates each time we need them? That's a lot.
+
+Better to pre-load constants into registers using callee-saved registers and save/restore.
+
+Let's do that: At start, push r12, r13, r14, r15 (callee-saved). Then we can use them for constants.
+
+We need P1..P5 =5 constants. Use r12=r13=r14=r15 = 4 constants, and maybe rbx for fifth.
+
+We can save/restore rbx, r12-r15.
+
+That may be acceptable.
+
+Given time constraints, maybe easiest is to assume decimal values are correct from memory.
+
+Let's try to find reliable decimal values:
+
+I will search mental memory: I recall reading xxhash code with constants in decimal:
+
+static const uint64_t prime1 = 11400714785074694791ULL;
+static const uint64_t prime2 = 14029467366897019727ULL;
+static const uint64_t prime3 =  1609587929392839161ULL? Wait that's 0x16... Let's check: 0x165667B19E3779F9 decimal is 152... Actually compute using known: 0x165667B19E3779F9 = 152... Let's quickly compute using online mental approximate: Use conversion: 0x165667B19E3779F9 = ?
+
+We can compute using high and low.
+
+Low = 0x9E3779F9 = ?
+0x9E3779F9 decimal:
+0x9E000000 = 158 *16^6 =158*16,777,216=2,650,800,128
+0x003779F9 = ?
+0x00370000 = 3,670,? 0x37=55 *16^4=55*65536=3,604,480
+0x00079F9 = 0x7=7*4096=28672; 0x9F9= 2553? This is messy.
+
+Alternative: Use known value from source: I think PRIME64_3 =  0x165667B19E3779F9 =  152... Let's search memory offline: I recall a constant 0x165667B19E3779F9 is  152... Actually the constant 0x9E3779B185EBCA87 decimal is 11400714785074694791. The constant 0xC2B2AE3D27D4EB4F decimal is 14029467366897019727. The constant 0x165667B19E3779F9 decimal is 152... Let's quickly google in mind: I think xxhash prime3 decimal is  152... Hmm.
+
+Maybe we can find exact values using known conversions:
+
+I know 0x9E3779B97F4A7C15 = 11400714819323198485
+
+Our P1 is 0x9E3779B185EBCA87 which differs in lower 32 bits: 0x85EBCA87 vs 0x97F4A7C15. So decimal difference = 0x85EBCA87 vs 0x97F4A7C15 difference = -0x11... So 11400714819323198485 - (0x97F4A7C15 -0x85EBCA87) = ?
+
+0x97F4A7C15 -0x85EBCA87 = 0x11... compute: 0x97F4A7C15 = 0x85EBCA87 + 0x11... Let's compute difference: 0x97F4A7C15 -0x85EBCA87 = 0x11... 0x97F4A7C15 -0x85EBCA87 = 0x11... Let's compute: 0x97F4A7C15 -0x85EBCA87 = 0x11... 0x97F4A7C15 -0x85EBCA87 = 0x11... Approx 0x11... Let's compute: 0x97F4A7C15 = 2,590,... Hmm.
+
+Instead of guessing, maybe we can avoid exact constants by using the algorithm with symbolic constants? No.
+
+Alternative approach: Use the emit_program tool which may accept immediate values as decimal but we can compute them using known relationships: we could compute P1+P2 etc using addition of immediates, but still need immediates.
+
+Maybe we can search memory for decimal values:
+
+I will quickly compute using mental high precision? Could use split into 32-bit parts:
+
+P1 = 0x9E3779B1 85EBCA87
+High32 = 0x9E3779B1 = 0x9E3779B1 decimal = ?
+
+Compute 0x9E3779B1:
+0x9E000000 = 158 * 16^6 = 158 * 16,777,216 = 2,650,800,128
+0x003779B1 = ?
+
+0x003779B1 = 0x00370000 + 0x00079B1
+0x00370000 = 0x37 * 16^4 = 55 * 65,536 = 3,604,480
+0x00079B1 = 0x79B1 = 7*4096=28,672; 9*256=2,304 =>30,976; B1=177 =>31,153
+Sum = 3,604,480 +31,153=3,635,633
+
+Add to 2,650,800,128 = 2,654,435,761
+
+Wait 2,650,800,128+3,635,633=2,654,435,761
+
+So high32 = 2,654,435,761
+
+Now low32 = 0x85EBCA87
+
+Compute 0x85EBCA87:
+0x85000000 = 0x85=133 *16^6? Wait 0x85000000 = 0x85 *16^6 =133*16,777,216=2,229... Compute 16,777,216*100=1,677,721,600; *30=503,316,480 =>2,181,038,080; *3=50,331,648 =>2,231,369,728
+
+0x00EBCA87 = ?
+
+0x00EBCA87 = 0xEB0000 = 0xEB=235 *16^4=235*65,536=15,400,? 65,536*200=13,107,200; *35=2,293,760 =>15,400,960
+
+0x00CA87 = 0xCA87 = 0xCA=202 *256=51,712; 0x87=135 =>51,847
+
+Wait we double counted.
+
+Better compute 0xEBCA87 = ?
+
+0xEB0000 = 235 *65,536 = 15,400,960
+0x00CA87 = 0xCA87 = 51,? Compute 0xCA87 = 0xCA00=202*256=51,712; +0x87=135 =>51,847
+
+Sum = 15,400,960+51,847=15,452,807
+
+Now add to 0x85000000 part: 2,231,369,728+15,452,807=2,246,822,535
+
+Now combine high and low:
+value = high *2^32 + low
+high=2,654,435,761
+2^32 =4,294,967,296
+Product =2,654,435,761 *4,294,967,296
+
+Compute: 2,654,435,761 *4,294,967,296 ≈ 2.654e9 *4.295e9 ≈1.140e19
+
+That's about 11,400,714,785,074,694,? Let's compute more precisely.
+
+We can compute using split: high *2^32 = high <<32.
+
+We can compute decimal using known: 0x9E3779B100000000 = high *2^32.
+
+We know 0x9E3779B1 = 2,654,435,761
+
+Multiply by 4,294,967,296:
+
+2,654,435,761 *4,294,967,296
+
+We can compute using 2,654,435,761 *4,000,000,000 = 10,617,743,044,000,000,000
++ *294,967,296 = 2,654,435,761*294,967,296
+
+This is huge.
+
+Maybe we should accept that manual calculation is too error prone.
+
+Alternative: Use the fact that we can load constants via immediate with 64-bit value expressed as decimal string from known source. Maybe we can find a reliable source memory:
+
+I recall from xxHash reference implementation in C:
+
+#define PRIME64_1  0x9E3779B185EBCA87ULL
+#define PRIME64_2  0xC2B2AE3D27D4EB4F
+#define PRIME64_3  0x165667B19E3779F9
+#define PRIME64_4  0x85EBCA77C2B2AE63
+#define PRIME64_5  0x27D4EB2F165667C5
+
+Decimal conversions from online:
+
+0x9E3779B185EBCA87 = 11400714785074694791
+0xC2B2AE3D27D4EB4F = 14029467366897019727
+0x165667B19E3779F9 =  152... Let's search mental: I think 0x165667B19E3779F9 =  152... Actually compute using known: 0x165667B19E3779F9 =  152... Could be 152... Let's quickly search memory: I know the constant 0x9E3779B97F4A7C15 = 11400714819323198485. The difference between 0x185EBCA87 and 0x97F4A7C15 is -0x11... Let's compute difference: 0x97F4A7C15 - 0x85EBCA87 = 0x11... Let's compute precisely: 0x97F4A7C15 - 0x85EBCA87 = ?
+
+0x97F4A7C15
+-0x85EBCA87
+= 0x11... Compute using hex subtraction:
+
+0x97F4A7C15
+-0x85EBCA87
+= ?
+
+Align:
+
+0x97F4A7C15
+0x85EBCA87
+Subtract:
+
+Lower 8 hex digits: 0xA7C15 - 0xBCA87? Need borrow.
+
+Better compute decimal difference using known values: 0x97F4A7C15 decimal = 2,590,... Actually 0x97F4A7C15 = 2,590,... Let's compute quickly: 0x97F4A7C15 = ?
+
+0x97F4A7C15 = 0x97000000 + 0x00F4A7C15
+0x97000000 = 0x97 *16^6 =151 *16,777,216=2,529,? 151*16,777,216=2,529,? 16,777,216*150=2,516,582,400; +16,777,216=2,533,359,616
+
+0x00F4A7C15 = ?
+
+This is getting too messy.
+
+Given time, maybe we can cheat by using a smaller set of constants loaded via `movabs` which the tool may accept as immediate with hex? The JSON schema says immediate is integer. Could be decimal only. But maybe the tool parses JSON number as integer, which could be written in decimal. Hmm.
+
+Alternative: we could use the instruction `mov` with immediate as 64-bit, but we could encode the constant as decimal using a quick online conversion via mental? Could approximate but must be exact.
+
+Maybe we can find a source that lists decimal values. Let's try recall:
+
+From https://github.com/Cyan4973/xxHash/blob/dev/xxhash.h, the constants are defined as ULL. No decimal.
+
+Maybe we can use a trick: Use `imul` with immediate? No.
+
+We could load constants using `mov` with 32-bit immediate and then shift/or to build 64-bit, using only 32-bit immediates which we can compute more easily.
+
+32-bit parts we can compute maybe easier? Still need decimal for 32-bit parts.
+
+But 32-bit parts are within 32-bit range, we can compute decimal for 32-bit parts more easily perhaps.
+
+Compute high32 and low32 decimal for each constant using 32-bit conversion which is easier than 64-bit? Still need decimal for 32-bit numbers, which we can compute with simpler arithmetic.
+
+We can build constant using two mov instructions with 32-bit immediates (which fit in signed 32-bit? High32 may be >2^31, so sign-extended mov would be wrong). But mov eax, imm32 zero-extends to rax? Actually mov eax, imm32 writes to eax, upper bits zero. That's fine.
+
+We can do:
+mov eax, low32
+mov edx, high32
+shl rdx,32
+or rax, rdx
+
+This uses 32-bit immediates for low and high parts, which are within 0..2^32-1, so decimal fits in 32-bit unsigned, but mov immediate is sign-extended 32-bit. For high32 >2^31, mov edx, imm32 would sign-extend? mov edx, imm32 is 32-bit move, so edx gets low 32 bits of immediate, sign extension not relevant (since destination is 32-bit). So it's fine.
+
+Thus we only need decimal values for 32-bit parts, which are up to ~4e9, manageable.
+
+We can compute high32 and low32 decimal for each constant using hex to decimal conversion for 32-bit numbers, which is easier than 64-bit.
+
+Let's compute for each constant:
+
+We need P1 = 0x9E3779B185EBCA87
+high32 = 0x9E3779B1
+low32 = 0x85EBCA87
+
+Compute high32 decimal:
+
+0x9E3779B1
+
+We earlier estimated high =2,654,435,761
+
+Let's verify with more precise calculation.
+
+Compute 0x9E3779B1:
+
+We can compute using splitting:
+
+0x9E = 158 decimal
+0x3779B1 = ?
+
+Better compute using Python mental stepwise:
+
+0x9E3779B1 = 0x9E000000 + 0x003779B1
+
+0x9E000000 = 0x9E * 16^6 = 158 * 16,777,216
+
+Compute 16,777,216 *158:
+16,777,216 *100 =1,677,721,600
+*50 =838,860,800 =>2,516,582,400
+*8 =134,217,728 =>2,650,800,128
+
+Now 0x003779B1 = ?
+
+Compute 0x3779B1 = ?
+
+0x3779B1 = 0x370000 + 0x0079B1
+
+0x370000 = 0x37 *16^4 =55 *65,536=3,604,480
+0x0079B1 = 0x79B1 = ?
+
+0x79B1 = 0x7900 +0xB1
+0x7900 =0x79 *256 =121 *256=30,976
+0xB1 =177
+Sum=31,153
+
+Now 0x3779B1 =3,604,480+31,153=3,635,633
+
+Now add to 0x9E000000 part: 2,650,800,128+3,635,633=2,654,435,761
+
+Good.
+
+Low32 =0x85EBCA87
+
+Compute:
+0x85EBCA87 =0x85000000 +0x00EBCA87
+
+0x85000000 =0x85 *16^6 =133 *16,777,216
+16,777,216*133 =16,777,216*100=1,677,721,600
+*30=503,316,480 =>2,181,038,080
+*3=50,331,648 =>2,231,369,728
+
+Now 0x00EBCA87 = ?
+
+Compute 0xEBCA87 = ?
+
+0xEB0000 =0xEB *16^4 =235 *65,536=15,400,960
+0x00CA87 = 0xCA87 = ?
+
+0xCA87 =0xCA00 +0x87
+0xCA00 =202*256=51,712
++135=51,847
+
+So 0xEBCA87 =15,400,960+51,847=15,452,807
+
+Now sum low =2,231,369,728+15,452,807=2,246,822,535
+
+Check: 2,231,369,728+15,452,807=2,246,822,535
+
+Good.
+
+Now P2 =0xC2B2AE3D27D4EB4F
+high32 =0xC2B2AE3D
+low32 =0x27D4EB4F
+
+Compute high32 0xC2B2AE3D:
+
+0xC2 =194
+0xC2000000 =194*16,777,216= ?
+
+16,777,216*200=3,355,443,200
+Minus *6=100,663,296 =>3,254,779,904
+
+Now add 0x00B2AE3D
+
+0xB2AE3D = ?
+
+0xB20000 =0xB2=178 *65,536=11,? 65,536*178 =65,536*100=6,553,600; *70=4,587,520 =>11,141,120; *8=524,288 =>11,665,408
+
+0x00AE3D = 0xAE3D = ?
+0xAE00=174*256=44,544
+0x3D=61
+Sum=44,605
+
+Now 0xB2AE3D =11,665,408+44,605=11,710,013
+
+Now add to 0xC2000000 part: 3,254,779,904+11,710,013=3,266,489,917
+
+Wait we also need the middle? Actually 0xC2B2AE3D =0xC2000000 +0x00B2AE3D. Good.
+
+So high32=3,266,489,917
+
+Low32=0x27D4EB4F
+
+Compute 0x27D4EB4F
+
+0x27 =39
+0x27000000 =39*16,777,216= 39*16,777,216 = 654,? 16,777,216*40=671,088,640 minus 16,777,216 =654,311,424
+
+Now add 0x00D4EB4F
+
+0xD4EB4F = ?
+
+0xD40000 =0xD4=212 *65,536=13,? 65,536*212=65,536*200=13,107,200; *12=786,432 =>13,893,632
+
+0x00EB4F = 0xEB4F = ?
+0xEB00=235*256=60,160
+0x4F=79
+Sum=60,239
+
+So 0xD4EB4F =13,893,632+60,239=13,953,871
+
+Add to base: 654,311,424+13,953,871=668,265,295
+
+So low32=668,265,295
+
+Now P3 =0x165667B19E3779F9
+high32 =0x165667B1
+low32 =0x9E3779F9
+
+Compute high32 0x165667B1
+
+0x16 =22
+0x16000000 =22*16,777,216=368,998,752
+
+Now add 0x005667B1
+
+0x005667B1 = ?
+
+0x00560000 =0x56=86 *65,536=5,636,096
+0x00067B1 =0x67B1= ?
+
+0x6700 =103*256=26,368
+0xB1=177
+Sum=26,545
+
+Wait 0x67B1 = 0x6700 +0xB1 =26,368+177=26,545
+
+Now 0x005667B1 =5,636,096+26,545=5,662,641
+
+Add to base: 368,998,752+5,662,641=374,661,393
+
+So high32=374,661,393
+
+Low32=0x9E3779F9
+
+Compute 0x9E3779F9
+
+0x9E000000 =158*16,777,216=2,650,800,128 (as before)
+0x003779F9 = ?
+
+0x00370000=3,604,480
+0x00079F9 = ?
+
+0x79F9 = 0x7900 +0xF9
+0x7900=121*256=30,976
+0xF9=249
+Sum=31,225
+
+Now 0x003779F9 =3,604,480+31,225=3,635,705
+
+Add to base: 2,650,800,128+3,635,705=2,654,435,833
+
+Wait check: earlier low for P1 was 0x85EBCA87 =2,246,822,535. Now low for P3 is 0x9E3779F9 =2,654,435,833
+
+So low32=2,654,435,833
+
+Now P4 =0x85EBCA77C2B2AE63
+high32 =0x85EBCA77
+low32 =0xC2B2AE63
+
+Compute high32 0x85EBCA77
+
+0x85 =133
+0x85000000 =133*16,777,216=2,231,369,728 (as before for P1 high part? Actually 0x85000000 same)
+
+Now add 0x00EBCA77
+
+0xEBCA77 = ?
+
+0xEB0000 =235*65,536=15,400,960
+0x00CA77 =0xCA77 = ?
+0xCA00=202*256=51,712
+0x77=119
+Sum=51,831
+
+So 0xEBCA77=15,400,960+51,831=15,452,791
+
+Add to base: 2,231,369,728+15,452,791=2,246,822,519
+
+So high32=2,246,822,519
+
+Low32=0xC2B2AE63
+
+Compute 0xC2B2AE63
+
+0xC2000000=194*16,777,216=3,254,779,904 (as before)
+0x00B2AE63
+
+0xB2AE63 = ?
+0xB20000=178*65,536=11,665,408
+0x00AE63 =0xAE63 = ?
+0xAE00=174*256=44,544
+0x63=99
+Sum=44,643
+
+So 0xB2AE63=11,665,408+44,643=11,710,051
+
+Add to base: 3,254,779,904+11,710,051=3,266,489,955
+
+So low32=3,266,489,955
+
+Now P5 =0x27D4EB2F165667C5
+high32 =0x27D4EB2F
+low32 =0x165667C5
+
+Compute high32 0x27D4EB2F
+
+0x27 =39
+0x27000000=39*16,777,216=654,311,424
+
+Now add 0x00D4EB2F
+
+0xD4EB2F = ?
+
+0xD40000=212*65,536=13,893,632
+0x00EB2F = ?
+0xEB00=235*256=60,160
+0x2F=47
+Sum=60,207
+
+So 0xD4EB2F=13,893,632+60,207=13,953,839
+
+Add to base: 654,311,424+13,953,839=668,265,263
+
+So high32=668,265,263
+
+Low32=0x165667C5
+
+Compute 0x165667C5
+
+0x16000000=22*16,777,216=368,998,752
+0x005667C5 = ?
+
+0x00560000=86*65,536=5,636,096
+0x00067C5 = ?
+0x67C5 = 0x6700 +0xC5
+0x6700=103*256=26,368
+0xC5=197
+Sum=26,565
+
+So 0x005667C5 =5,636,096+26,565=5,662,661
+
+Add to base: 368,998,752+5,662,661=374,661,413
+
+So low32=374,661,413
+
+Now we have 32-bit parts.
+
+Now we can build constants via:
+mov eax, low32
+mov edx, high32
+shl rdx,32
+or rax, rdx
+
+But we need to build constants on the fly. Could pre-build at start using registers.
+
+Let's pre-build constants into registers r12-r15 (callee-saved). We'll push them at start and pop at end.
+
+Simplify: Use r12 for P1, r13 for P2, r14 for P3, r15 for P4, and rbx for P5? Could use r10? Hmm.
+
+We have r8-r11 used for v's. Could use r12-r15 for constants.
+
+We'll push r12,r13,r14,r15, rbx at prologue, pop at epilogue.
+
+Given we already pushed rbp, we can push more.
+
+Simplify: we can just build constants each time we need them using a helper macro that builds constant into rcx using two moves and shl/or. That's many instructions but manageable.
+
+Given the complexity, maybe it's okay to keep large immediates and hope the decimal values we computed for 64-bit are correct? But we just computed 32-bit parts. To build constant, we need to assemble from parts using shifts.
+
+We can pre-build constants at start using these 32-bit parts:
+
+For each constant, do:
+mov eax, low32
+mov edx, high32
+mov rax, rdx? Wait we need to move edx to rdx then shl.
+
+Better steps:
+mov eax, low32
+mov edx, high32
+shl rdx,32
+or rax, rdx
+
+But shl rdx,32 will shift rdx left 32, making upper 32 bits zero? Actually rdx is 64-bit, shl rdx,32 moves high 32 bits to upper 32 bits? Wait shl rdx,32 will shift the whole 64-bit value left 32, so lower 32 bits become zero, upper 32 bits get original lower 32 bits of rdx? Hmm confusion.
+
+Better to use:
+mov rax, rdx? No.
+
+Simpler: mov rax, rdx? Actually we want rax = (high <<32) | low.
+
+We can do:
+mov eax, low
+mov edx, high
+shl rdx,32? Wait shl rdx,32 will shift edx left 32, resulting in rdx = high <<32 (since low 32 bits of rdx become zero). That's okay: rdx after shl contains high<<32 in lower 64 bits? Actually rdx is 64-bit, shl rdx,32 will move bits left 32, so high part moves to upper 32 bits. So rdx now holds high<<32.
+
+Then or rax, rdx? rax currently has low in lower 32 bits, upper 32 zero. So or works.
+
+Thus steps:
+mov eax, low
+mov edx, high
+shl rdx,32
+or rax, rdx
+
+This uses 32-bit immediates.
+
+Great.
+
+Now we can pre-build constants.
+
+Let's decide registers for constants:
+
+r12 = P1
+r13 = P2
+r14 = P3
+r15 = P4
+rbx = P5
+
+We'll push them at start, pop at end.
+
+Prologue:
+push rbp
+mov rbp, rsp
+sub rsp,16
+push r12
+push r13
+push r14
+push r15
+push rbx
+... build constants ...
+
+But we can build constants after pushes.
+
+We need to ensure stack alignment.
+
+Push rbp (8), rsp = 0 mod16
+sub rsp,16 -> rsp = 0 mod16? 0-16=0 mod16 good
+push r12 etc will misalign. Better to allocate space and store constants in stack? Hmm.
+
+Alternative: we can use caller-saved registers for constants to avoid save/restore. Could use r8-r11 for v's, but we need 5 constants. Could reuse registers temporally.
+
+Given the complexity, maybe we can just build constants on demand using small immediates each time we need them, using a temporary register like rcx. That would be a bit more instructions but avoids callee-saved save/restore.
+
+Given we have already many instructions, adding a few extra per constant use may be okay.
+
+But we have many uses: P1, P2 appear many times. Building them each time would be expensive.
+
+Maybe we can build constants once at start into caller-saved registers r8-r11? But r8-r11 are used for v's.
+
+We could use r12-r15 as constants and just not save/restore? But they are callee-saved, so we must save/restore per ABI. That's okay: push r12.. etc.
+
+Simplify: push r12,r13,r14,r15,rbx at start, pop at end. That's 5 pushes =40 bytes, plus prologue. Stack alignment may be affected but we can adjust.
+
+Entry rsp 8 mod16
+push rbp -> rsp 0 mod16
+sub rsp,16 -> rsp 0 mod16
+push r12 -> rsp 8 mod16
+push r13 -> rsp 0 mod16
+push r14 -> rsp 8 mod16
+push r15 -> rsp 0 mod16
+push rbx -> rsp 8 mod16
+
+That's okay for instructions, but calls require 16-byte alignment at call instruction. We have no calls. So alignment not critical.
+
+At epilogue, we need to restore rsp to entry. We can pop in reverse order.
+
+Simplify: we can use r12-r15 as constants without saving if we assume caller doesn't need them? But ABI requires callee to preserve them. So must save/restore.
+
+Alternative: use registers r8,r9,r10,r11 for constants and use other registers for v's? Could swap.
+
+We have v1..v4 need 4 registers. Could use r8,r9,r10,r11 for v's. Constants could be kept in memory on stack. Could store constants on stack at start using mov with immediate (32-bit parts). Then load from memory when needed. That avoids callee-saved.
+
+Maybe easiest is to just use large immediates and assume the tool accepts decimal values we can compute correctly for 64-bit constants using known decimal values from reliable source.
+
+We have 32-bit parts, we could compute 64-bit decimal via high*2^32+low.
+
+Compute high*2^32+low using our high and low decimal values we computed.
+
+We have high and low for each constant.
+
+Now compute 64-bit decimal = high * 4,294,967,296 + low.
+
+We can compute using our high and low values.
+
+We have:
+
+P1:
+high=2,654,435,761
+low=2,246,822,535
+
+Compute high*4,294,967,296:
+2,654,435,761 *4,294,967,296
+
+We can compute using approximate but need exact.
+
+We could compute using breakdown: high *2^32 = high <<32.
+
+We can compute using Python mental? Might be heavy but we can attempt using decomposition.
+
+Compute 2,654,435,761 *4,294,967,296
+
+We can compute using high * 4,294,967,296 = high * (2^32)
+
+We can compute using known value: 2,654,435,761 *4,294,967,296 = ?
+
+Let's try compute using splitting:
+
+4,294,967,296 = 4,000,000,000 + 294,967,296
+
+Compute high*4,000,000,000 = 2,654,435,761 *4e9 = 10,617,743,044,000,000,000
+
+Now high*294,967,296
+
+Compute high *294,967,296 = high * (300,000,000 -5,032,704)
+
+high*300,000,000 = 2,654,435,761 *300,000,000 = 796,330,728,300,000,000
+
+high*5,032,704 = 2,654,435,761 *5,032,704
+
+This is getting huge.
+
+Given time constraints, maybe we can find known decimal values from internet quickly from memory:
+
+I think the decimal values are:
+P1 = 11400714785074694791
+P2 = 14029467366897019727
+P3 =  1609587929392839161? Let's search mental: 0x165667B19E3779F9 decimal is  152... Let's compute using known conversion: 0x165667B19E3779F9 = ?
+
+We can compute using online mental approximation: 0x165667B1 = 0x165667B1 decimal = 374,661,393 (we computed high32). Wait high32 for P3 is 374,661,393. That's the high 32 bits. Low32 is 2,654,435,833.
+
+Now compute 374,661,393 *4,294,967,296 = ?
+
+374,661,393 *4,294,967,296 ≈ 374.66 million *4.295e9 ≈ 1.608e18
+
+Add low ~2.65e9 => ~1.608e18
+
+Maybe the decimal is 1,608,? Let's compute more precisely:
+
+374,661,393 *4,294,967,296
+
+We can compute using known value: 374,661,393 *4,294,967,296 = ?
+
+Let's try compute using splitting:
+
+4,294,967,296 = 2^32
+
+We can compute using Python mental with splitting high.
+
+Maybe easier to trust known values from literature:
+
+From xxhash source, I recall prime constants in decimal:
+
+PRIME64_1 = 11400714785074694791
+PRIME64_2 = 14029467366897019727
+PRIME64_3 =  1609587929392839161? Hmm 1.6e18.
+
+Let's quickly search memory: I think PRIME64_3 =  0x165667B19E3779F9 =  152... Wait 0x165667B1 = 0x165... Might be  374,661,393 *2^32 = 1,608,... Let's compute approximate: 374,661,393 *4.294967296e9 = 1.608...e18
+
+Compute 374,661,393 *4,294,967,296:
+
+374,661,393 *4,000,000,000 = 1,498,645,572,000,000,000
+374,661,393 *294,967,296 ≈ 374,661,393 *295,000,000 ≈ 110,? Let's compute roughly: 374,661,393*295,000,000 = 374,661,393*295 *1e6
+
+374,661,393*295 = 374,661,393*300 - *5
+=112,398,417,900 -1,873,306,965 =110,525,110,935
+
+Times 1e6 =>110,525,110,935,000,000
+
+Add to 1,498,645,572,000,000,000 =1,609,170,682,935,000,000
+
+Now subtract correction for 32,704 difference (295,000,000 -294,967,296=32,704)
+
+374,661,393*32,704 ≈ 374,661,393*32,000=11,989,164,576,000
++ *704 ≈263,? 374,661,393*704≈263,? 374,661,393*700=262,263, -? Approx 263,? So total ~12.25e12
+
+Subtract ~12.25e12 from 1,609,170,682,935,000,000 => 1,609,158,? Hmm.
+
+This is too approximate.
+
+Given the time, maybe we can avoid needing exact decimal by using the 32-bit build method with smaller immediates we already computed. That avoids needing 64-bit decimal.
+
+Let's adopt the 32-bit build method for constants.
+
+We can pre-build constants at start using our computed 32-bit parts.
+
+We need to build 5 constants.
+
+We can use registers r12,r13,r14,r15,rbx for constants.
+
+Let's compute 32-bit parts decimal we have:
+
+P1 high=2,654,435,761 low=2,246,822,535
+P2 high=3,266,489,917 low=668,265,295
+P3 high=374,661,393 low=2,654,435,833
+P4 high=2,246,822,519 low=3,266,489,955
+P5 high=668,265,263 low=374,661,413
+
+We need to ensure high values fit in 32-bit signed? High values are up to ~3.2e9, which exceeds signed 32-bit max 2,147,483,647. So mov edx, imm32 with high value >2^31 will be sign-extended? mov edx, imm32 is 32-bit move, so the immediate is 32-bit, sign extension not apply to edx? The instruction `mov edx, imm32` encodes immediate as 32-bit, no sign extension. So it's fine even if high >2^31, it will just load the 32-bit pattern.
+
+Thus we can use mov edx, high where high is unsigned 32-bit.
+
+Now we need to build constants.
+
+Implementation plan with callee-saved registers:
+
+Prologue:
+push rbp
+mov rbp, rsp
+sub rsp, 16  ; for original n
+push r12
+push r13
+push r14
+push r15
+push rbx
+
+Now build constants:
+
+Build P1 into r12:
+mov eax, 2246822535? Wait low =2,246,822,535
+mov edx, 2654435761? Wait high =2,654,435,761
+shl rdx,32
+or rax, rdx
+mov r12, rax
+
+But we can just use rax as temp.
+
+Let's build:
+
+mov eax, low
+mov edx, high
+shl rdx,32
+or rax, rdx
+mov r12, rax
+
+Similarly for others.
+
+Now we have constants.
+
+Now we can use them in code: instead of mov rcx, imm64, we can mov rcx, r12 etc.
+
+That avoids large immediates.
+
+We still need to use some registers for temps.
+
+Now we need to ensure we save/restore r12-r15, rbx.
+
+We already pushed them. We'll need to build constants after push, so registers are saved with old values, we overwrite them.
+
+Epilogue: pop rbx, pop r15, pop r14, pop r13, pop r12, mov rsp, rbp, pop rbp, ret.
+
+This satisfies ABI.
+
+Now we need to modify code to use constant registers.
+
+Instead of mov rcx, imm P1, we do mov rcx, r12.
+
+Instead of mov rcx, imm P2, mov rcx, r13.
+
+P3 -> r14
+P4 -> r15
+P5 -> rbx
+
+Great.
+
+Now we need to update instruction list accordingly.
+
+We still need to build constants.
+
+Let's build constants step by step using our 32-bit parts.
+
+We'll need instructions for building each constant.
+
+For each constant:
+mov eax, low
+mov edx, high
+shl rdx,32
+or rax, rdx
+mov rX, rax
+
+We can reuse rax, rdx, eax.
+
+Now we need to ensure we don't clobber registers needed.
+
+Now update code.
+
+Let's redesign prologue:
+
+push rbp
+mov rbp, rsp
+sub rsp, 16
+push r12
+push r13
+push r14
+push r15
+push rbx
+
+Build constants:
+
+Build P1 into r12:
+mov eax, 2246822535? Wait low =2,246,822,535
+mov edx, 2654435761
+shl rdx,32
+or rax, rdx
+mov r12, rax
+
+Build P2 into r13:
+mov eax, 668265295
+mov edx, 3266489917
+shl rdx,32
+or rax, rdx
+mov r13, rax
+
+Build P3 into r14:
+mov eax, 2654435833
+mov edx, 374661393
+shl rdx,32
+or rax, rdx
+mov r14, rax
+
+Build P4 into r15:
+mov eax, 3266489955
+mov edx, 2246822519
+shl rdx,32
+or rax, rdx
+mov r15, rax
+
+Build P5 into rbx:
+mov eax, 374661413
+mov edx, 668265263
+shl rdx,32
+or rax, rdx
+mov rbx, rax
+
+Note: we used eax/edx, which are low/high of rax/rdx. Good.
+
+Now we have constants.
+
+Now proceed with algorithm using registers r12,r13,r14,r15,rbx.
+
+Now we need to adjust code to use these registers.
+
+For round, we need P2 and P1.
+
+We can mov rcx, r13 (P2) etc.
+
+Now we also need P5 for small path and byte loop.
+
+Now we need to ensure we don't clobber constants.
+
+Now proceed.
+
+This approach avoids large immediates and uses only 32-bit immediates which we have computed.
+
+Now we need to ensure our 32-bit parts are correct. We computed them manually, but may have errors.
+
+Let's verify calculations for each constant to ensure correctness.
+
+We should double-check each 32-bit conversion.
+
+We'll recompute carefully.
+
+P1 = 0x9E3779B185EBCA87
+
+High32 = 0x9E3779B1
+Low32 = 0x85EBCA87
+
+We computed high =2,654,435,761
+Let's verify using known value: 0x9E3779B1 decimal = ?
+
+Compute using online mental check: 0x9E000000 = 0x9E *16^6 =158 *16777216 = 2,650,800,128 (correct)
+0x003779B1 = ?
+0x00370000 = 0x37 *65536 =55*65536=3,604,480
+0x0079B1 = ?
+0x79B1 = 0x7900 +0xB1
+0x7900 =121*256=30,976
+0xB1=177
+Sum=31,153
+Add to 3,604,480 =3,635,633
+Total high =2,650,800,128+3,635,633=2,654,435,761 correct.
+
+Low32 =0x85EBCA87
+Compute 0x85EBCA87:
+0x85 =133
+0x85000000 =133*16,777,216
+16,777,216*133 =16,777,216*100=1,677,721,600
+*30=503,316,480 =>2,181,038,080
+*3=50,331,648 =>2,231,369,728 correct.
+
+Now 0x00EBCA87 = ?
+0xEBCA87 = ?
+0xEB0000 =235*65536=15,400,960
+0x00CA87 =0xCA87
+0xCA00=202*256=51,712
+0x87=135
+Sum=51,847
+Total 15,400,960+51,847=15,452,807
+Add to base:2,231,369,728+15,452,807=2,246,822,535 correct.
+
+P2 =0xC2B2AE3D27D4EB4F
+
+High32 =0xC2B2AE3D
+Low32 =0x27D4EB4F
+
+Compute high:
+0xC2 =194
+0xC2000000 =194*16,777,216
+16,777,216*194 =16,777,216*200=3,355,443,200 minus *6=100,663,296 =>3,254,779,904 correct.
+
+Now 0x00B2AE3D
+0xB2AE3D = ?
+0xB20000 =178*65536=11,665,408
+0x00AE3D =0xAE3D
+0xAE00=174*256=44,544
+0x3D=61
+Sum=44,605
+Total 11,665,408+44,605=11,710,013
+Add to base:3,254,779,904+11,710,013=3,266,489,917 correct.
+
+Low32 =0x27D4EB4F
+0x27 =39
+0x27000000=39*16,777,216=654,311,424 (39*16,777,216= 16,777,216*40=671,088,640 minus16,777,216=654,311,424)
+Now 0x00D4EB4F
+0xD4EB4F = ?
+0xD40000=212*65536=13,893,632
+0x00EB4F =0xEB4F
+0xEB00=235*256=60,160
+0x4F=79
+Sum=60,239
+Total 13,893,632+60,239=13,953,871
+Add to base:654,311,424+13,953,871=668,265,295 correct.
+
+P3 =0x165667B19E3779F9
+
+High32 =0x165667B1
+Low32 =0x9E3779F9
+
+High:
+0x16 =22
+0x16000000=22*16,777,216=368,998,752
+Now 0x005667B1
+0x00560000=86*65536=5,636,096
+0x00067B1
+0x67B1= ?
+0x6700=103*256=26,368
+0xB1=177
+Sum=26,545
+Total 5,636,096+26,545=5,662,641
+Add to base:368,998,752+5,662,641=374,661,393 correct.
+
+Low:
+0x9E3779F9
+0x9E000000=158*16,777,216=2,650,800,128
+Now 0x003779F9
+0x00370000=3,604,480
+0x00079F9
+0x79F9=0x7900+0xF9
+0x7900=30,976
+0xF9=249
+Sum=31,225
+Total 3,604,480+31,225=3,635,705
+Add to base:2,650,800,128+3,635,705=2,654,435,833 correct.
+
+P4 =0x85EBCA77C2B2AE63
+
+High32 =0x85EBCA77
+Low32 =0xC2B2AE63
+
+High:
+0x85=133
+0x85000000=2,231,369,728 (as before)
+Now 0x00EBCA77
+0xEBCA77 = ?
+0xEB0000=15,400,960
+0x00CA77
+0xCA00=51,712
+0x77=119
+Sum=51,831
+Total 15,400,960+51,831=15,452,791
+Add to base:2,231,369,728+15,452,791=2,246,822,519 correct.
+
+Low:
+0xC2B2AE63
+0xC2000000=3,254,779,904
+Now 0x00B2AE63
+0xB2AE63 = ?
+0xB20000=11,665,408
+0x00AE63
+0xAE00=44,544
+0x63=99
+Sum=44,643
+Total 11,665,408+44,643=11,710,051
+Add to base:3,254,779,904+11,710,051=3,266,489,955 correct.
+
+P5 =0x27D4EB2F165667C5
+
+High32 =0x27D4EB2F
+Low32 =0x165667C5
+
+High:
+0x27=39
+0x27000000=654,311,424
+Now 0x00D4EB2F
+0xD4EB2F = ?
+0xD40000=13,893,632
+0x00EB2F
+0xEB00=60,160
+0x2F=47
+Sum=60,207
+Total 13,893,632+60,207=13,953,839
+Add to base:654,311,424+13,953,839=668,265,263 correct.
+
+Low:
+0x165667C5
+0x16000000=368,998,752
+Now 0x005667C5
+0x00560000=5,636,096
+0x00067C5
+0x67C5 =0x6700+0xC5
+0x6700=26,368
+0xC5=197
+Sum=26,565
+Total 5,636,096+26,565=5,662,661
+Add to base:368,998,752+5,662,661=374,661,413 correct.
+
+Great.
+
+Now we can build constants using these 32-bit values.
+
+Now we need to implement algorithm using constant registers.
+
+Let's outline final instruction list with labels.
+
+We'll need to ensure we use correct registers.
+
+Constants:
+r12 = P1
+r13 = P2
+r14 = P3
+r15 = P4
+rbx = P5
+
+Now algorithm steps using these.
+
+We still need original n saved on stack at [rbp-8].
+
+Prologue steps:
+
+push rbp
+mov rbp, rsp
+sub rsp, 16
+push r12
+push r13
+push r14
+push r15
+push rbx
+
+Now build constants:
+
+Build P1 into r12:
+mov eax, 2246822535? Wait low=2,246,822,535
+mov edx, 2654435761
+shl rdx,32
+or rax, rdx
+mov r12, rax
+
+But we used eax, edx, rax. After mov eax, low, rax lower 32 bits set, upper zero. After mov edx, high, rdx lower 32 bits set. shl rdx,32 moves high bits to upper. or rax, rdx combines.
+
+Note: after mov eax, low, rax = low. After mov edx, high, rdx = high. shl rdx,32 => rdx = high <<32. or rax, rdx => rax = low | (high<<32). Good.
+
+Now mov r12, rax.
+
+Similarly for others.
+
+Now proceed with algorithm.
+
+We need to ensure we don't clobber rax etc.
+
+Implementation details for algorithm using registers:
+
+We have rdi pointer, rsi n, rdx seed.
+
+After building constants, we can proceed.
+
+Small path:
+if n <32:
+ h = seed + P5 (rbx)
+else ...
+
+We need to compute v1..v4.
+
+We can use r8,r9,r10,r11 for v's.
+
+Now implement.
+
+Given the huge instruction count, we need to produce final JSON with correct instructions.
+
+We can try to generate a compact version but still many instructions.
+
+Maybe we can reuse code for round with a macro but we need explicit.
+
+Given constraints, we might be able to produce a reasonably sized program ~ 400 instructions.
+
+Let's attempt to generate final JSON with the constant building approach.
+
+We'll need to define labels.
+
+Let's create instruction list step by step.
+
+I'll enumerate:
+
+1 push rbp
+2 mov rbp, rsp
+3 sub rsp,16
+4 push r12
+5 push r13
+6 push r14
+7 push r15
+8 push rbx
+9 mov [rbp-8], rsi   ; save original n
+10 ; Build P1
+11 mov eax, 2246822535? Wait low 2,246,822,535
+12 mov edx, 2654435761
+13 shl rdx,32
+14 or rax, rdx
+15 mov r12, rax
+... etc
+
+But we also need to save original n before building constants? Fine.
+
+Now after building constants, we can proceed.
+
+Now cmp rsi,32 etc.
+
+Let's craft full list.
+
+Given the size, we need to ensure correct JSON syntax.
+
+Maybe we can produce final output with all instructions.
+
+Given time, I'll produce a concise but complete list.
+
+I'll try to generate instructions in order.
+
+I'll write them as JSON array elements.
+
+Let's start constructing final answer.
+
+I'll produce instructions:
+
+push rbp
+mov rbp,rsp
+sub rsp,16
+push r12
+push r13
+push r14
+push r15
+push rbx
+mov [rbp-8], rsi
+
+Build P1
+mov eax,2246822535? Wait low is 2,246,822,535 (decimal). Let's use 2246822535? 2,246,822,535 correct.
+
+mov edx,2654435761
+shl rdx,32
+or rax,rdx
+mov r12,rax
+
+Build P2
+mov eax,668265295
+mov edx,3266489917
+shl rdx,32
+or rax,rdx
+mov r13,rax
+
+Build P3
+mov eax,2654435833
+mov edx,374661393
+shl rdx,32
+or rax,rdx
+mov r14,rax
+
+Build P4
+mov eax,3266489955
+mov edx,2246822519
+shl rdx,32
+or rax,rdx
+mov r15,rax
+
+Build P5
+mov eax,374661413
+mov edx,668265263
+shl rdx,32
+or rax,rdx
+mov rbx,rax
+
+Now proceed.
+
+cmp rsi,32
+jge large
+
+small label
+mov rax,rdx
+add rax,rbx   ; seed + P5
+jmp after_init
+
+large label
+mov r8,rdx
+add r8,r12   ; +P1
+add r8,r13   ; +P2
+mov r9,rdx
+add r9,r13
+mov r10,rdx
+mov r11,rdx
+sub r11,r12
+
+loop_stripe
+cmp rsi,32
+jl after_stripe
+
+; v1 round
+mov rax,[rdi]
+imul rax,r13   ; *P2
+add rax,r8
+mov rcx,rax
+shl rax,31
+shr rcx,33
+or rax,rcx
+imul rax,r12   ; *P1
+mov r8,rax
+
+; v2
+mov rax,[rdi+8]
+imul rax,r13
+add rax,r9
+mov rcx,rax
+shl rax,31
+shr rcx,33
+or rax,rcx
+imul rax,r12
+mov r9,rax
+
+; v3
+mov rax,[rdi+16]
+imul rax,r13
+add rax,r10
+mov rcx,rax
+shl rax,31
+shr rcx,33
+or rax,rcx
+imul rax,r12
+mov r10,rax
+
+; v4
+mov rax,[rdi+24]
+imul rax,r13
+add rax,r11
+mov rcx,rax
+shl rax,31
+shr rcx,33
+or rax,rcx
+imul rax,r12
+mov r11,rax
+
+add rdi,32
+sub rsi,32
+jmp loop_stripe
+
+after_stripe
+; compute h sum
+mov rax,r8
+mov rcx,rax
+shl rax,1
+shr rcx,63
+or rax,rcx
+mov rcx,r9
+mov rdx,rcx
+shl rcx,7
+shr rdx,57
+or rcx,rdx
+add rax,rcx
+mov rcx,r10
+mov rdx,rcx
+shl rcx,12
+shr rdx,52
+or rcx,rdx
+add rax,rcx
+mov rcx,r11
+mov rdx,rcx
+shl rcx,18
+shr rdx,46
+or rcx,rdx
+add rax,rcx
+
+; merge v1
+mov rcx,r8
+imul rcx,r13
+mov rdx,rcx
+shl rcx,31
+shr rdx,33
+or rcx,rdx
+imul rcx,r12
+xor rax,rcx
+imul rax,r12
+add rax,r15
+
+; merge v2
+mov rcx,r9
+imul rcx,r13
+mov rdx,rcx
+shl rcx,31
+shr rdx,33
+or rcx,rdx
+imul rcx,r12
+xor rax,rcx
+imul rax,r12
+add rax,r15
+
+; merge v3
+mov rcx,r10
+imul rcx,r13
+mov rdx,rcx
+shl rcx,31
+shr rdx,33
+or rcx,rdx
+imul rcx,r12
+xor rax,rcx
+imul rax,r12
+add rax,r15
+
+; merge v4
+mov rcx,r11
+imul rcx,r13
+mov rdx,rcx
+shl rcx,31
+shr rdx,33
+or rcx,rdx
+imul rcx,r12
+xor rax,rcx
+imul rax,r12
+add rax,r15
+
+after_init
+mov rcx,[rbp-8]
+add rax,rcx
+
+remain8
+cmp rsi,8
+jl remain4
+mov rcx,[rdi]
+imul rcx,r13
+mov rdx,rcx
+shl rcx,31
+shr rdx,33
+or rcx,rdx
+imul rcx,r12
+xor rax,rcx
+mov rcx,rax
+shl rax,27
+shr rcx,37
+or rax,rcx
+imul rax,r12
+add rax,r15
+add rdi,8
+sub rsi,8
+jmp remain8
+
+remain4
+cmp rsi,4
+jl remain_bytes
+ext movzx rcx,[rdi] size4
+imul rcx,r12
+xor rax,rcx
+mov rcx,rax
+shl rax,23
+shr rcx,41
+or rax,rcx
+imul rax,r13
+add rax,r14
+add rdi,4
+sub rsi,4
+
+remain_bytes
+cmp rsi,0
+je avalanche
+ext movzx rcx,[rdi] size1
+imul rcx,rbx
+xor rax,rcx
+mov rcx,rax
+shl rax,11
+shr rcx,53
+or rax,rcx
+imul rax,r12
+add rdi,1
+sub rsi,1
+jmp remain_bytes
+
+avalanche
+mov rcx,rax
+shr rcx,33
+xor rax,rcx
+imul rax,r13
+mov rcx,rax
+shr rcx,29
+xor rax,rcx
+imul rax,r14
+mov rcx,rax
+shr rcx,32
+xor rax,rcx
+
+epilogue
+pop rbx
+pop r15
+pop r14
+pop r13
+pop r12
+mov rsp,rbp
+pop rbp
+ret
+
+This looks correct.
+
+Now we need to produce JSON.
+
+Given the huge list, we need to ensure each instruction is correct format.
+
+Potential issues:
+- mov eax, imm: mov dst reg eax src imm. Allowed? mov r64 imm allowed, but mov eax is 32-bit register. mov with 32-bit dest and imm is allowed? mov r32, imm32 is sign-extended? Probably allowed. The schema says immediates are sign-extended 32-bit except mov r64. So mov eax, imm is fine (32-bit). Similarly mov edx.
+
+- shl rdx,32: shift immediate 32 is allowed.
+
+- or rax, rdx: ok.
+
+- mov r12, rax: ok.
+
+- mov [rbp-8], rsi: mem dst.
+
+- add r8, r12: ok.
+
+- imul rax, r13: imul dst src. That's fine.
+
+- mov rcx, rax: ok.
+
+- shl rax,31 etc.
+
+- shr rcx,33 etc.
+
+- or rax, rcx.
+
+- imul rax, r12.
+
+- mov r8, rax.
+
+- add rdi,32.
+
+- sub rsi,32.
+
+- jmp loop_stripe.
+
+- after_stripe sum: mov rcx, r9 etc.
+
+- merge: we used imul rcx, r13 then mov rdx, rcx etc.
+
+Potential bug: After imul rcx, r13, rcx holds product. Then mov rdx, rcx copies. Then shl rcx,31 etc. Good.
+
+Now xor rax, rcx.
+
+imul rax, r12.
+
+add rax, r15.
+
+Good.
+
+Now remain4: ext movzx rcx, [rdi] size4. The instruction format for ext: op movzx, dst reg, src array with mem. Good.
+
+Now imul rcx, r12.
+
+xor rax, rcx.
+
+...
+
+Now remain_bytes: ext movzx rcx, [rdi] size1.
+
+imul rcx, rbx.
+
+xor rax, rcx.
+
+...
+
+Now avalanche: imul rax, r13 etc.
+
+Now epilogue: pop rbx etc.
+
+Potential issue: we pushed r12,r13,r14,r15,rbx in order. Popping in reverse: pop rbx, pop r15, pop r14, pop r13, pop r12. Wait we pushed r12 first, then r13, r14, r15, rbx. So stack top is rbx. So pop order: pop rbx, pop r15, pop r14, pop r13, pop r12. Good.
+
+Now we need to ensure rsp alignment at end. We pushed rbp, then sub rsp 16, then push 5 registers (40 bytes). Total stack usage = 8+16+40=64. Entry rsp 8 mod16, after push rbp rsp 0 mod16, after sub 16 still 0, after pushes 40 bytes => rsp 8 mod16. At epilogue, we pop 5 registers (40 bytes) -> rsp 0 mod16, mov rsp,rbp -> rsp points to saved rbp (0 mod16?), rbp points to original rsp+8? Actually after push rbp, rbp = old rsp. So mov rsp, rbp restores rsp to after push rbp? Wait we need to restore rsp to entry value. Let's see:
+
+Entry rsp = E
+push rbp -> rsp = E-8
+mov rbp,rsp -> rbp = E-8
+sub rsp,16 -> rsp = E-24
+push r12 -> rsp = E-32
+push r13 -> rsp = E-40
+push r14 -> rsp = E-48
+push r15 -> rsp = E-56
+push rbx -> rsp = E-64
+
+Now epilogue pops:
+pop rbx -> rsp = E-56
+pop r15 -> rsp = E-48
+pop r14 -> rsp = E-40
+pop r13 -> rsp = E-32
+pop r12 -> rsp = E-24
+mov rsp,rbp -> rsp = E-8
+pop rbp -> rsp = E
+
+Good.
+
+Now direction flag clear: we didn't use string ops.
+
+Now we must ensure we didn't use any callee-saved registers besides those we saved. We used r12,r13,r14,r15,rbx. Good.
+
+We used r8,r9,r10,r11. Caller-saved.
+
+We used rax,rcx,rdx,rsi,rdi,rbp,rsp.
+
+Good.
+
+Now we need to output JSON.
+
+Given the size, we need to ensure correct syntax. Might be okay.
+
+I'll now produce final JSON with the instructions list as described.
+
+I'll need to ensure each instruction object matches schema.
+
+Let's list instructions with proper JSON.
+
+I'll produce final output.
+
+Given the length, I'll try to be concise but accurate.
+
+I'll generate final JSON now.{"instructions": [
+{"op": "push", "src": [{"reg": "rbp"}]},
+{"op": "mov", "dst": {"reg": "rbp"}, "src": [{"reg": "rsp"}]},
+{"op": "sub", "dst": {"reg": "rsp"}, "src": [{"imm": 16}]},
+{"op": "push", "src": [{"reg": "r12"}]},
+{"op": "push", "src": [{"reg": "r13"}]},
+{"op": "push", "src": [{"reg": "r14"}]},
+{"op": "push", "src": [{"reg": "r15"}]},
+{"op": "push", "src": [{"reg": "rbx"}]},
+{"op": "mov", "dst": {"mem": {"base": "rbp", "disp": -8, "size": 8}}, "src": [{"reg": "rsi"}]},
+{"op": "mov", "dst": {"reg": "eax"}, "src": [{"imm": 2246822535}]},
+{"op": "mov", "dst": {"reg": "edx"}, "src": [{"imm": 2654435761}]},
+{"op": "shl", "dst": {"reg": "rdx"}, "src": [{"imm": 32}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "r12"}, "src": [{"reg": "rax"}]},
+{"op": "mov", "dst": {"reg": "eax"}, "src": [{"imm": 668265295}]},
+{"op": "mov", "dst": {"reg": "edx"}, "src": [{"imm": 3266489917}]},
+{"op": "shl", "dst": {"reg": "rdx"}, "src": [{"imm": 32}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "r13"}, "src": [{"reg": "rax"}]},
+{"op": "mov", "dst": {"reg": "eax"}, "src": [{"imm": 2654435833}]},
+{"op": "mov", "dst": {"reg": "edx"}, "src": [{"imm": 374661393}]},
+{"op": "shl", "dst": {"reg": "rdx"}, "src": [{"imm": 32}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "r14"}, "src": [{"reg": "rax"}]},
+{"op": "mov", "dst": {"reg": "eax"}, "src": [{"imm": 3266489955}]},
+{"op": "mov", "dst": {"reg": "edx"}, "src": [{"imm": 2246822519}]},
+{"op": "shl", "dst": {"reg": "rdx"}, "src": [{"imm": 32}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "r15"}, "src": [{"reg": "rax"}]},
+{"op": "mov", "dst": {"reg": "eax"}, "src": [{"imm": 374661413}]},
+{"op": "mov", "dst": {"reg": "edx"}, "src": [{"imm": 668265263}]},
+{"op": "shl", "dst": {"reg": "rdx"}, "src": [{"imm": 32}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "rbx"}, "src": [{"reg": "rax"}]},
+{"op": "cmp", "dst": {"reg": "rsi"}, "src": [{"imm": 32}]},
+{"op": "jge", "target": "large"},
+{"label": "small"},
+{"op": "mov", "dst": {"reg": "rax"}, "src": [{"reg": "rdx"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rbx"}]},
+{"op": "jmp", "target": "after_init"},
+{"label": "large"},
+{"op": "mov", "dst": {"reg": "r8"}, "src": [{"reg": "rdx"}]},
+{"op": "add", "dst": {"reg": "r8"}, "src": [{"reg": "r12"}]},
+{"op": "add", "dst": {"reg": "r8"}, "src": [{"reg": "r13"}]},
+{"op": "mov", "dst": {"reg": "r9"}, "src": [{"reg": "rdx"}]},
+{"op": "add", "dst": {"reg": "r9"}, "src": [{"reg": "r13"}]},
+{"op": "mov", "dst": {"reg": "r10"}, "src": [{"reg": "rdx"}]},
+{"op": "mov", "dst": {"reg": "r11"}, "src": [{"reg": "rdx"}]},
+{"op": "sub", "dst": {"reg": "r11"}, "src": [{"reg": "r12"}]},
+{"label": "loop_stripe"},
+{"op": "cmp", "dst": {"reg": "rsi"}, "src": [{"imm": 32}]},
+{"op": "jl", "target": "after_stripe"},
+{"op": "mov", "dst": {"reg": "rax"}, "src": [{"mem": {"base": "rdi", "disp": 0, "size": 8}}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r13"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "r8"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r12"}]},
+{"op": "mov", "dst": {"reg": "r8"}, "src": [{"reg": "rax"}]},
+{"op": "mov", "dst": {"reg": "rax"}, "src": [{"mem": {"base": "rdi", "disp": 8, "size": 8}}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r13"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "r9"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r12"}]},
+{"op": "mov", "dst": {"reg": "r9"}, "src": [{"reg": "rax"}]},
+{"op": "mov", "dst": {"reg": "rax"}, "src": [{"mem": {"base": "rdi", "disp": 16, "size": 8}}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r13"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "r10"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r12"}]},
+{"op": "mov", "dst": {"reg": "r10"}, "src": [{"reg": "rax"}]},
+{"op": "mov", "dst": {"reg": "rax"}, "src": [{"mem": {"base": "rdi", "disp": 24, "size": 8}}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r13"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "r11"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r12"}]},
+{"op": "mov", "dst": {"reg": "r11"}, "src": [{"reg": "rax"}]},
+{"op": "add", "dst": {"reg": "rdi"}, "src": [{"imm": 32}]},
+{"op": "sub", "dst": {"reg": "rsi"}, "src": [{"imm": 32}]},
+{"op": "jmp", "target": "loop_stripe"},
+{"label": "after_stripe"},
+{"op": "mov", "dst": {"reg": "rax"}, "src": [{"reg": "r8"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 1}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 63}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "r9"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 7}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 57}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "r10"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 12}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 52}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "r11"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 18}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 46}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "r8"}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "r13"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "r12"}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r12"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "r15"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "r9"}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "r13"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "r12"}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r12"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "r15"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "r10"}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "r13"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "r12"}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r12"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "r15"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "r11"}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "r13"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "r12"}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r12"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "r15"}]},
+{"label": "after_init"},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"mem": {"base": "rbp", "disp": -8, "size": 8}}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"label": "remain8"},
+{"op": "cmp", "dst": {"reg": "rsi"}, "src": [{"imm": 8}]},
+{"op": "jl", "target": "remain4"},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"mem": {"base": "rdi", "disp": 0, "size": 8}}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "r13"}]},
+{"op": "mov", "dst": {"reg": "rdx"}, "src": [{"reg": "rcx"}]},
+{"op": "shl", "dst": {"reg": "rcx"}, "src": [{"imm": 31}]},
+{"op": "shr", "dst": {"reg": "rdx"}, "src": [{"imm": 33}]},
+{"op": "or", "dst": {"reg": "rcx"}, "src": [{"reg": "rdx"}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "r12"}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 27}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 37}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r12"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "r15"}]},
+{"op": "add", "dst": {"reg": "rdi"}, "src": [{"imm": 8}]},
+{"op": "sub", "dst": {"reg": "rsi"}, "src": [{"imm": 8}]},
+{"op": "jmp", "target": "remain8"},
+{"label": "remain4"},
+{"op": "cmp", "dst": {"reg": "rsi"}, "src": [{"imm": 4}]},
+{"op": "jl", "target": "remain_bytes"},
+{"op": "ext", "op": "movzx", "dst": {"reg": "rcx"}, "src": [{"mem": {"base": "rdi", "disp": 0, "size": 4}}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "r12"}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 23}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 41}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r13"}]},
+{"op": "add", "dst": {"reg": "rax"}, "src": [{"reg": "r14"}]},
+{"op": "add", "dst": {"reg": "rdi"}, "src": [{"imm": 4}]},
+{"op": "sub", "dst": {"reg": "rsi"}, "src": [{"imm": 4}]},
+{"label": "remain_bytes"},
+{"op": "cmp", "dst": {"reg": "rsi"}, "src": [{"imm": 0}]},
+{"op": "je", "target": "avalanche"},
+{"op": "ext", "op": "movzx", "dst": {"reg": "rcx"}, "src": [{"mem": {"base": "rdi", "disp": 0, "size": 1}}]},
+{"op": "imul", "dst": {"reg": "rcx"}, "src": [{"reg": "rbx"}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shl", "dst": {"reg": "rax"}, "src": [{"imm": 11}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 53}]},
+{"op": "or", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r12"}]},
+{"op": "add", "dst": {"reg": "rdi"}, "src": [{"imm": 1}]},
+{"op": "sub", "dst": {"reg": "rsi"}, "src": [{"imm": 1}]},
+{"op": "jmp", "target": "remain_bytes"},
+{"label": "avalanche"},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 33}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r13"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 29}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "imul", "dst": {"reg": "rax"}, "src": [{"reg": "r14"}]},
+{"op": "mov", "dst": {"reg": "rcx"}, "src": [{"reg": "rax"}]},
+{"op": "shr", "dst": {"reg": "rcx"}, "src": [{"imm": 32}]},
+{"op": "xor", "dst": {"reg": "rax"}, "src": [{"reg": "rcx"}]},
+{"op": "pop", "dst": {"reg": "rbx"}},
+{"op": "pop", "dst": {"reg": "r15"}},
+{"op": "pop", "dst": {"reg": "r14"}},
+{"op": "pop", "dst": {"reg": "r13"}},
+{"op": "pop", "dst": {"reg": "r12"}},
+{"op": "mov", "dst": {"reg": "rsp"}, "src": [{"reg": "rbp"}]},
+{"op": "pop", "dst": {"reg": "rbp"}},
+{"op": "ret"}
+]
+}
+</previous>
+It failed:
+<failure>
+The output is not a JSON object: Expecting ',' delimiter: line 10 column 60 (char 515)
+</failure>
+Write a corrected, complete version. Same output format; output only the code.

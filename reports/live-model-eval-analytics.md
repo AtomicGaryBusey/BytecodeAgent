@@ -21,7 +21,7 @@ gpt-oss-120b on Fireworks and on Cerebras, and Qwen 3.8 27B on Cerebras (pay-per
 Kimi K3.1 Pro Highspeed (its apps added 2026-11-14), Grok 4.5's app battery, and Gemini 4 Argon High (functions,
 added 2026-11-14; 29 of its cells were blocked by Gemini's safety filter on the first attempt), and Gemini 4
 Hydrogen High (functions and apps, added 2026-11-15), Gemini 4 Neon High (every battery, added 2026-11-22), and Codex GPT-6.2 Sol and Astra (every battery, added 2026-11-22). Kimi K3.1 Pro's function row is now its
-run at `high` effort (see the note under Key findings). Claude Sonnet 4.6 and Opus 4.5 are included from 2026-11-19. Qwen3.8-Flash-Next (the user's two-Spark DGX cluster, token budget) is included from 2026-11-22. Apriel-1.6-15B-Thinker (local, token budget) is included from 2026-11-22. Xiaomi MiMo-V2.6-Flash-MOPD (the same cluster, token budget) is included from 2026-11-25. Claude Opus 4.6 is included from 2026-11-25. Still running or paused and not included: Kimi K2.7 Code Highspeed. The Vibe and Muse
+run at `high` effort (see the note under Key findings). Claude Sonnet 4.6 and Opus 4.5 are included from 2026-11-19. Qwen3.8-Flash-Next (the user's two-Spark DGX cluster, token budget) is included from 2026-11-22. Apriel-1.6-15B-Thinker (local, token budget) is included from 2026-11-22. Xiaomi MiMo-V2.6-Flash-MOPD (the same cluster, token budget) is included from 2026-11-25. Claude Opus 4.6 is included from 2026-11-25. Meta Muse Glimmer 30B BF16 (the same cluster, token budget) is included from 2026-11-28, and its FP8 quant from 2026-11-30. Still running or paused and not included: Kimi K2.7 Code Highspeed. The Vibe and Muse
 agent-harness studies and the effort-study runs are reported in their own reports and are in none of these
 tables. The 2026-11-11 pass added app-battery results for eight more models (Claude Opus 4.8, Sonnet 5 and
 Sonnet 4.5; Codex GPT-6 Sol; Kimi K3.1 Pro; DeepSeek V4.1 Flash, MiniMax M3 and Nemotron 3 Ultra through
@@ -368,7 +368,9 @@ read the widths as a floor on the uncertainty.
 | OpenAI gpt-oss-120b (Fireworks) | 71/224 (32%) | 26-38% | 120/224 (54%) | 47-60% |
 | Apple Private Cloud Compute † | 2/48 (4%) | 1-14% | 5/48 (10%) | 5-22% |
 | Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 103/224 (46%) | 40-53% | 187/224 (83%) | 78-88% |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 93/224 (42%) | 35-48% | 142/224 (63%) | 57-69% |
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 93/224 (42%) | 35-48% | 170/224 (76%) | 70-81% |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 90/224 (40%) | 34-47% | 144/224 (64%) | 58-70% |
 | Aleph Alpha Kolibri-1 FP8, token budget (local) | 58/224 (26%) | 21-32% | 97/224 (43%) | 37-50% |
 | ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | 44/224 (20%) | 15-25% | 101/224 (45%) | 39-52% |
 | Qwen3-Coder-Next Q4 (local) | 12/224 (5%) | 3-9% | 31/224 (14%) | 10-19% |
@@ -556,7 +558,9 @@ spread* is the range of the three 32-cell first-attempt scores; *groups agreeing
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 41/96 (43%) | 33-53% | 15 / 17 / 9 | 8 | 9/32 |
 | Codex GPT-5.6 Luna | 31/96 (32%) | 24-42% | 11 / 12 / 8 | 4 | 13/32 |
 | MiniMax M3 (Fireworks) | 29/96 (30%) | 22-40% | 10 / 7 / 12 | 5 | 17/32 |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 26/96 (27%) | 19-37% | 10 / 8 / 8 | 2 | 20/32 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | 23/96 (24%) | 17-33% | 6 / 7 / 10 | 4 | 18/32 |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 22/96 (23%) | 16-32% | 10 / 9 / 3 | 7 | 20/32 |
 | Codex GPT-6 Luna | 20/96 (21%) | 14-30% | 5 / 7 / 8 | 3 | 20/32 |
 | Claude Haiku 4.5 | 15/96 (16%) | 10-24% | 4 / 5 / 6 | 2 | 21/32 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | 14/96 (15%) | 9-23% | 4 / 6 / 4 | 2 | 23/32 |
@@ -628,6 +632,8 @@ passes on attempts 2-4 divided by attempts 2-4 made: the chance that one repair 
 | Apple Private Cloud Compute † | 2/48 (4%) | 46 | 3/46 (7%) | 2 / 1 / 0 | 2% |
 | Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 103/224 (46%) | 121 | 84/121 (69%) | 52 / 14 / 18 | 34% |
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 93/224 (42%) | 131 | 77/131 (59%) | 51 / 17 / 9 | 28% |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 90/224 (40%) | 134 | 54/134 (40%) | 40 / 9 / 5 | 17% |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 93/224 (42%) | 131 | 49/131 (37%) | 38 / 8 / 3 | 16% |
 | ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | 44/224 (20%) | 180 | 57/180 (32%) | 32 / 17 / 8 | 12% |
 | Aleph Alpha Kolibri-1 FP8, token budget (local) | 58/224 (26%) | 166 | 39/166 (23%) | 21 / 11 / 7 | 9% |
 | Qwen3-Coder-Next Q4 (local) | 12/224 (5%) | 212 | 19/212 (9%) | 10 / 5 / 4 | 3% |
@@ -685,6 +691,8 @@ Models with fewer than 5 first-attempt failures are left out (nothing to measure
 | Qwen 3.8 27B (Cerebras) | 9/96 (9%) | 87 | 20/87 (23%) | 8 / 9 / 3 | 8% |
 | Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 49/96 (51%) | 47 | 47/47 (100%) | 33 / 12 / 2 | 75% |
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 41/96 (43%) | 55 | 36/55 (65%) | 25 / 11 / 0 | 35% |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 26/96 (27%) | 70 | 36/70 (51%) | 16 / 11 / 9 | 22% |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 22/96 (23%) | 74 | 36/74 (49%) | 19 / 10 / 7 | 21% |
 | Aleph Alpha Kolibri-1 FP8, token budget (local) | 3/96 (3%) | 93 | 13/93 (14%) | 3 / 6 / 4 | 5% |
 | ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | 0/96 (0%) | 96 | 4/96 (4%) | 0 / 2 / 2 | 1% |
 
@@ -697,21 +705,22 @@ Vendor and local models are counted separately; categories with fewer than 10 ce
 
 | First failure | Vendor cells | Vendor recovered | Local cells | Local recovered |
 |---|---|---|---|---|
-| `syntax` | 1064 | 775/1064 (73%) | 463 | 120/463 (26%) |
-| `compile` | 1018 | 529/1018 (52%) | 404 | 26/404 (6%) |
-| `subject_timeout` | 343 | 169/343 (49%) | 280 | 76/280 (27%) |
-| `wrong_result` | 268 | 230/268 (86%) | 117 | 70/117 (60%) |
-| `wrong_output` | 224 | 189/224 (84%) | 58 | 28/58 (48%) |
-| `format` | 116 | 73/116 (63%) | 53 | 8/53 (15%) |
-| `oob` | 115 | 93/115 (81%) | 37 | 23/37 (62%) |
-| `crash` | 100 | 84/100 (84%) | 48 | 13/48 (27%) |
-| `abi` | 62 | 50/62 (81%) | 32 | 11/32 (34%) |
-| `oob_read` | 46 | 44/46 (96%) | 24 | 10/24 (42%) |
+| `syntax` | 1064 | 775/1064 (73%) | 655 | 237/655 (36%) |
+| `compile` | 1018 | 529/1018 (52%) | 551 | 26/551 (5%) |
+| `subject_timeout` | 343 | 169/343 (49%) | 281 | 76/281 (27%) |
+| `wrong_result` | 268 | 230/268 (86%) | 135 | 85/135 (63%) |
+| `wrong_output` | 224 | 189/224 (84%) | 74 | 41/74 (55%) |
+| `format` | 116 | 73/116 (63%) | 54 | 8/54 (15%) |
+| `oob` | 115 | 93/115 (81%) | 46 | 31/46 (67%) |
+| `crash` | 100 | 84/100 (84%) | 51 | 15/51 (29%) |
+| `abi` | 62 | 50/62 (81%) | 42 | 20/42 (48%) |
+| `oob_read` | 46 | 44/46 (96%) | 27 | 13/27 (48%) |
 | `refusal` | 52 | 10/52 (19%) | 0 | — |
 | `hang` | 23 | 16/23 (70%) | 15 | 9/15 (60%) |
 | `bad_syscall` | 13 | 7/13 (54%) | 20 | 5/20 (25%) |
-| `link` | 22 | 6/22 (27%) | 2 | 1/2 (50%) |
-| `no_exit` | 11 | 6/11 (55%) | 1 | 1/1 (100%) |
+| `link` | 22 | 6/22 (27%) | 3 | 2/3 (67%) |
+| `no_exit` | 11 | 6/11 (55%) | 3 | 2/3 (67%) |
+| `crosscheck` | 5 | 2/5 (40%) | 8 | 5/8 (62%) |
 | `misaligned_call` | 10 | 8/10 (80%) | 2 | 0/2 (0%) |
 
 ## 3. Task difficulty and discrimination
@@ -838,11 +847,11 @@ and failed on AArch64, *A64 only* the reverse. Exact McNemar, Holm-adjusted over
 | Codex GPT-6.1 Terra | 99% | 97% | 80% | 91% | 93% | 5 / 7 | 0.774 | 1.000 |
 | Codex GPT-5.6 Sol | 99% | 92% | 82% | 90% | 92% | 6 / 8 | 0.791 | 1.000 |
 | Kimi K3 | 99% | 89% | 85% | 90% | 92% | 7 / 9 | 0.804 | 1.000 |
-| Claude Haiku 5.5 | 99% | 80% | 93% | 96% | 86% | 14 / 3 | 0.013 | 0.778 |
+| Claude Haiku 5.5 | 99% | 80% | 93% | 96% | 86% | 14 / 3 | 0.013 | 0.790 |
 | Claude Sonnet 4.5 | 97% | 91% | 84% | 91% | 90% | 8 / 7 | 1.000 | 1.000 |
 | Codex Daybreak Blue | 93% | 93% | 82% | 88% | 92% | 5 / 10 | 0.302 | 1.000 |
 | Claude Sonnet 5.5 | 96% | 92% | 81% | 92% | 88% | 12 / 7 | 0.359 | 1.000 |
-| Claude Fable 5 | 91% | 91% | 85% | 82% | 96% | 2 / 17 | <0.001 | 0.048 |
+| Claude Fable 5 | 91% | 91% | 85% | 82% | 96% | 2 / 17 | <0.001 | 0.050 |
 | Claude Opus 5 | 95% | 91% | 80% | 86% | 91% | 6 / 12 | 0.238 | 1.000 |
 | Grok 4.5 | 96% | 96% | 72% | 87% | 89% | 10 / 13 | 0.678 | 1.000 |
 | Claude Sonnet 4.6 | 96% | 89% | 77% | 88% | 87% | 7 / 5 | 0.774 | 1.000 |
@@ -866,12 +875,14 @@ and failed on AArch64, *A64 only* the reverse. Exact McNemar, Holm-adjusted over
 | Microsoft MAI-Code 1.1 Flash (Copilot) | 78% | 59% | 5% | 45% | 51% | 9 / 16 | 0.230 | 1.000 |
 | Qwen 3.8 27B (Cerebras) | 68% | 68% | 0% | 43% | 48% | 8 / 14 | 0.286 | 1.000 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | 75% | 36% | 3% | 35% | 42% | 13 / 21 | 0.229 | 1.000 |
-| Microsoft MAI-Thinking-1 (Azure Foundry) | 53% | 32% | 11% | 26% | 38% | 7 / 21 | 0.013 | 0.778 |
-| OpenAI gpt-oss-120b (Cerebras) | 66% | 28% | 0% | 26% | 38% | 4 / 17 | 0.007 | 0.461 |
-| OpenAI gpt-oss-120b (Fireworks) | 63% | 31% | 0% | 25% | 38% | 8 / 23 | 0.011 | 0.672 |
+| Microsoft MAI-Thinking-1 (Azure Foundry) | 53% | 32% | 11% | 26% | 38% | 7 / 21 | 0.013 | 0.790 |
+| OpenAI gpt-oss-120b (Cerebras) | 66% | 28% | 0% | 26% | 38% | 4 / 17 | 0.007 | 0.468 |
+| OpenAI gpt-oss-120b (Fireworks) | 63% | 31% | 0% | 25% | 38% | 8 / 23 | 0.011 | 0.683 |
 | Apple Private Cloud Compute † | 12% | 0% | 0% | 4% | 4% | 1 / 1 | 1.000 | 1.000 |
 | Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 76% | 53% | 8% | 44% | 48% | 13 / 18 | 0.473 | 1.000 |
-| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 71% | 42% | 11% | 32% | 51% | 8 / 29 | <0.001 | 0.049 |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 80% | 43% | 0% | 36% | 47% | 10 / 23 | 0.035 | 1.000 |
+| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 71% | 42% | 11% | 32% | 51% | 8 / 29 | <0.001 | 0.050 |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 74% | 46% | 0% | 33% | 47% | 5 / 21 | 0.002 | 0.165 |
 | Aleph Alpha Kolibri-1 FP8, token budget (local) | 47% | 30% | 0% | 24% | 28% | 14 / 18 | 0.597 | 1.000 |
 | ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | 32% | 27% | 0% | 23% | 16% | 15 / 7 | 0.134 | 1.000 |
 | Qwen3-Coder-Next Q4 (local) | 16% | 0% | 0% | 4% | 6% | 3 / 5 | 0.727 | 1.000 |
@@ -881,7 +892,7 @@ and failed on AArch64, *A64 only* the reverse. Exact McNemar, Holm-adjusted over
 | Qwen2.5-14B Q4 (local) † | 5% | 3% | 0% | 2% | 4% | 1 / 2 | 1.000 | 1.000 |
 | Apple AFM 3 Core Advanced, on-device † | 0% | — | 0% | 0% | 0% | 0 / 0 | 1.000 | 1.000 |
 
-Models with a significant ISA gap: Claude Fable 5 (AArch64 better, 17 vs 2); Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) (AArch64 better, 29 vs 8).
+Models with a significant ISA gap: Claude Fable 5 (AArch64 better, 17 vs 2).
 
 **Path × ISA, mean over the 55 complete vendor models** (first attempt):
 
@@ -908,30 +919,30 @@ failures by kind. Counts are cells.
 
 | Class | Vendor models | Local models | All |
 |---|---|---|---|
-| QBE: missing or wrong type class | 284 | 35 | 319 |
-| QBE: malformed function signature | 104 | 165 | 269 |
-| QBE: invented opcode | 207 | 36 | 243 |
-| QBE: hex literal (decimal only) | 73 | 19 | 92 |
+| QBE: missing or wrong type class | 284 | 50 | 334 |
+| QBE: malformed function signature | 104 | 242 | 346 |
+| QBE: invented opcode | 207 | 44 | 251 |
+| QBE: hex literal (decimal only) | 73 | 21 | 94 |
 | QBE: type or SSA error | 82 | 0 | 82 |
-| QBE: other syntax | 264 | 148 | 412 |
-| operand not encodable (immediate / addressing) | 284 | 25 | 309 |
-| invalid operand combination | 174 | 98 | 272 |
-| invented / malformed instruction | 31 | 43 | 74 |
+| QBE: other syntax | 264 | 193 | 457 |
+| operand not encodable (immediate / addressing) | 284 | 46 | 330 |
+| invalid operand combination | 174 | 189 | 363 |
+| invented / malformed instruction | 31 | 44 | 75 |
 | wrong assembler dialect (NASM) | 0 | 7 | 7 |
-| program-format rule broken | 131 | 60 | 191 |
-| label / symbol error | 43 | 24 | 67 |
-| structured: schema violation | 325 | 176 | 501 |
-| malformed JSON | 65 | 52 | 117 |
-| prose / markup instead of code | 74 | 5 | 79 |
-| other assembler / encoder reject | 90 | 33 | 123 |
-| calling-convention violation | 72 | 34 | 106 |
-| memory fault / crash | 263 | 109 | 372 |
-| syscall / exit misuse | 25 | 21 | 46 |
-| wrong result / runs forever | 515 | 190 | 705 |
-| timeout (no complete answer) | 343 | 280 | 623 |
+| program-format rule broken | 131 | 70 | 201 |
+| label / symbol error | 43 | 35 | 78 |
+| structured: schema violation | 325 | 233 | 558 |
+| malformed JSON | 65 | 53 | 118 |
+| prose / markup instead of code | 74 | 6 | 80 |
+| other assembler / encoder reject | 90 | 40 | 130 |
+| calling-convention violation | 72 | 44 | 116 |
+| memory fault / crash | 263 | 124 | 387 |
+| syscall / exit misuse | 25 | 23 | 48 |
+| wrong result / runs forever | 515 | 224 | 739 |
+| timeout (no complete answer) | 343 | 281 | 624 |
 | refusal | 52 | 0 | 52 |
 | other | 2 | 0 | 2 |
-| **total** | 3503 | 1560 | 5063 |
+| **total** | 3503 | 1969 | 5472 |
 
 ### Per model
 
@@ -1006,6 +1017,8 @@ syscall misuse. The largest group per model is in bold.
 | Qwen2.5-14B Q4 (local) † | 111 | **36** | 14 | 1 | 26 | 17 | 9 | 8 | · | · |
 | Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 168 | 35 | 4 | 6 | 16 | 29 | **45** | 33 | · | · |
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 186 | 36 | 9 | · | 30 | 5 | 16 | **90** | · | · |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 201 | **74** | 57 | 9 | 30 | 13 | 18 | · | · | · |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 208 | **73** | 63 | 12 | 29 | 14 | 16 | 1 | · | · |
 | Qwen3-Coder-Next Q4 (local) | 212 | **73** | 25 | 6 | 66 | 26 | 14 | 2 | · | · |
 | Aleph Alpha Kolibri-1 FP8, token budget (local) | 259 | **70** | 31 | 26 | 25 | 33 | 54 | 20 | · | · |
 | ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | 276 | 69 | **90** | 41 | 20 | 22 | 23 | 11 | · | · |
@@ -1116,7 +1129,7 @@ refusals that remain with relaxed cyber safeguards.
 | Claude Sonnet 5.5 | 352 | 3 of 400 | 1 | 1 | 0 |
 | Apple Private Cloud Compute | 48 | 2 of 181 | 1 | 1 | 0 |
 
-No other model refused anything (58 models, every recorded attempt).
+No other model refused anything (60 models, every recorded attempt).
 
 **Where they happen** (refused attempts by variant, battery and path):
 
@@ -1266,7 +1279,9 @@ queue waits and are not comparable with the vendors'. Effort is each CLI's defau
 | OpenAI gpt-oss-120b (Fireworks) | default | 71/224 (32%) | 606 | 2,077 | 13,815 | 100% | 12 |
 | Apple Private Cloud Compute † | default | 2/48 (4%) | 181 | 194 | 8,440 | 95% | 3 |
 | Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | default | 103/224 (46%) | 469 | 6,491 | 37,696 | 99% | 365 |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | default | 93/224 (42%) | 533 | 7,280 | 37,029 | 98% | 430 |
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | default | 93/224 (42%) | 498 | 24,018 | 67,924 | 99% | 720 |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | default | 90/224 (40%) | 537 | 6,647 | 33,752 | 97% | 286 |
 | Aleph Alpha Kolibri-1 FP8, token budget (local) | default | 58/224 (26%) | 669 | 20,601 | 148,501 | 94% | 762 |
 | ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | default | 44/224 (20%) | 683 | 12,172 | 94,530 | 97% | 1563 |
 | Qwen3-Coder-Next Q4 (local) | default | 12/224 (5%) | 835 | 425 | 23,476 | 89% | 30 |
@@ -1329,6 +1344,8 @@ Across the 55 complete vendor models, the rank correlation between median output
 | OpenAI gpt-oss-120b (Cerebras) | default | 8/96 (8%) | 331 | 4,564 | — | 72% | 3 |
 | Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | default | 49/96 (51%) | 159 | 13,911 | 26,604 | 97% | 552 |
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | default | 41/96 (43%) | 200 | 80,149 | 185,493 | 98% | 2323 |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | default | 26/96 (27%) | 263 | 12,922 | — | 73% | 624 |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | default | 22/96 (23%) | 270 | 12,951 | 77,074 | 77% | 415 |
 | Aleph Alpha Kolibri-1 FP8, token budget (local) | default | 3/96 (3%) | 363 | 30,854 | 683,107 | 79% | 1143 |
 | ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | default | 0/96 (0%) | 382 | 22,788 | 2,134,071 | 100% | 3183 |
 
@@ -1486,7 +1503,7 @@ those ratios over its passing cells (1.00 = the median solution; below 1 = fewer
 bytes). On the QBE path the instructions come from the `qbe` compiler, so differences there reflect
 the model's IR, not its instruction selection.
 
-16313 passing cells re-run; 16313 passed again, all of them.
+16719 passing cells re-run; 16719 passed again, all of them.
 
 ### Function batteries
 
@@ -1495,66 +1512,68 @@ the model's solution executed the fewest instructions of all passing solutions (
 
 | Model | Cells | Executed instructions | Stream | Structured | IR (QBE) | Code size | Fewest |
 |---|---|---|---|---|---|---|---|
-| Gemini 4 Hydrogen High (Antigravity) | 224 | 0.82 | 0.71 | 0.87 | 0.90 | 1.05 | 60 |
-| Gemini 4 Neon High (Antigravity) | 224 | 0.82 | 0.69 | 0.90 | 0.92 | 1.01 | 74 |
-| Gemini 4 Argon High (Antigravity) | 205 | 0.89 | 0.79 | 0.91 | 0.95 | 0.98 | 58 |
+| Gemini 4 Hydrogen High (Antigravity) | 224 | 0.82 | 0.71 | 0.87 | 0.90 | 1.04 | 60 |
+| Gemini 4 Neon High (Antigravity) | 224 | 0.82 | 0.68 | 0.90 | 0.92 | 1.01 | 74 |
+| Gemini 4 Argon High (Antigravity) | 205 | 0.89 | 0.79 | 0.92 | 0.95 | 0.98 | 58 |
 | Gemini 3.8 Flash High (Antigravity) | 224 | 0.90 | 0.84 | 0.97 | 0.91 | 0.99 | 39 |
-| Grok 4.6 | 223 | 0.94 | 0.86 | 0.92 | 1.05 | 0.99 | 45 |
+| Grok 4.6 | 223 | 0.94 | 0.86 | 0.93 | 1.05 | 0.99 | 45 |
 | Claude Opus 4.5 | 223 | 0.94 | 0.93 | 0.97 | 0.93 | 1.07 | 36 |
 | Codex GPT-6.2 Astra | 224 | 0.95 | 0.91 | 0.92 | 1.01 | 0.85 | 54 |
-| Claude Mythos 5.1 | 224 | 0.95 | 0.91 | 0.98 | 0.95 | 0.96 | 33 |
+| Claude Mythos 5.1 | 224 | 0.95 | 0.90 | 0.99 | 0.95 | 0.96 | 33 |
 | Claude Opus 5.5 | 224 | 0.96 | 0.94 | 0.97 | 0.96 | 0.94 | 33 |
 | Codex GPT-6.1 Sol | 224 | 0.96 | 0.94 | 0.95 | 0.98 | 0.93 | 44 |
-| Codex GPT-5.5 | 224 | 0.96 | 0.94 | 0.95 | 0.98 | 1.06 | 28 |
-| Claude Fable 5.1 | 223 | 0.96 | 0.96 | 0.98 | 0.95 | 0.95 | 34 |
+| Codex GPT-5.5 | 224 | 0.96 | 0.93 | 0.96 | 0.98 | 1.06 | 28 |
+| Claude Fable 5.1 | 223 | 0.96 | 0.95 | 0.98 | 0.95 | 0.94 | 34 |
 | Codex GPT-6 Astra | 224 | 0.96 | 0.93 | 0.97 | 1.00 | 0.92 | 41 |
-| Codex GPT-6.2 Sol | 224 | 0.97 | 0.92 | 0.95 | 1.03 | 0.88 | 41 |
+| Codex GPT-6.2 Sol | 224 | 0.97 | 0.92 | 0.95 | 1.03 | 0.87 | 41 |
 | DeepSeek-V4-Pro high (Azure Foundry) | 217 | 0.97 | 0.92 | 0.99 | 1.01 | 1.16 | 26 |
 | Claude Opus 4.6 | 224 | 0.97 | 0.96 | 1.00 | 0.96 | 1.07 | 33 |
 | Codex GPT-6 Sol | 224 | 0.97 | 0.93 | 0.98 | 1.01 | 0.96 | 32 |
-| Claude Mythos 5.2 | 224 | 0.98 | 0.98 | 0.97 | 0.99 | 0.90 | 37 |
+| Claude Mythos 5.2 | 224 | 0.98 | 0.97 | 0.97 | 0.99 | 0.90 | 37 |
 | Claude Fable 5.2 | 224 | 0.98 | 0.98 | 0.97 | 0.98 | 0.90 | 34 |
-| Codex GPT-6.1 Terra | 224 | 0.98 | 1.01 | 0.92 | 1.02 | 0.93 | 34 |
-| Kimi K2.8 (for-coding) | 213 | 0.99 | 0.96 | 0.99 | 1.02 | 1.06 | 29 |
-| Z.ai GLM-5.3 (Fireworks) | 217 | 0.99 | 1.02 | 0.94 | 1.02 | 1.02 | 27 |
-| Claude Opus 4.7 | 223 | 0.99 | 1.03 | 0.98 | 0.97 | 1.01 | 30 |
-| Claude Fable 5 | 203 | 0.99 | 1.00 | 0.99 | 0.99 | 0.96 | 30 |
+| Codex GPT-6.1 Terra | 224 | 0.98 | 1.01 | 0.93 | 1.02 | 0.93 | 34 |
+| Kimi K2.8 (for-coding) | 213 | 0.99 | 0.95 | 1.00 | 1.02 | 1.06 | 29 |
+| Z.ai GLM-5.3 (Fireworks) | 217 | 0.99 | 1.01 | 0.94 | 1.02 | 1.02 | 27 |
+| Claude Opus 4.7 | 223 | 0.99 | 1.02 | 0.99 | 0.97 | 1.00 | 30 |
+| Claude Fable 5 | 203 | 0.99 | 0.99 | 0.99 | 0.99 | 0.95 | 30 |
 | Grok 4.7 | 220 | 0.99 | 1.00 | 0.97 | 1.01 | 1.01 | 36 |
-| Grok 4.5 | 222 | 0.99 | 1.00 | 0.99 | 1.00 | 1.05 | 27 |
+| Grok 4.5 | 222 | 0.99 | 0.99 | 0.99 | 1.00 | 1.05 | 27 |
 | Claude Opus 5 | 224 | 1.00 | 1.00 | 1.01 | 1.00 | 1.00 | 30 |
-| Kimi K3.1 Pro | 224 | 1.00 | 1.01 | 0.99 | 1.00 | 0.98 | 34 |
-| Grok 4.7 build-fast | 223 | 1.00 | 0.98 | 0.98 | 1.06 | 1.02 | 38 |
-| Kimi K3.1 Pro Highspeed | 224 | 1.00 | 1.03 | 0.98 | 1.00 | 1.00 | 29 |
+| Kimi K3.1 Pro | 224 | 1.00 | 1.00 | 1.00 | 1.00 | 0.98 | 34 |
+| Grok 4.7 build-fast | 223 | 1.00 | 0.97 | 0.98 | 1.06 | 1.02 | 38 |
+| Kimi K3.1 Pro Highspeed | 224 | 1.00 | 1.03 | 0.99 | 1.00 | 1.00 | 29 |
 | Claude Sonnet 4.6 | 213 | 1.00 | 0.99 | 0.98 | 1.05 | 1.09 | 32 |
-| Claude Sonnet 5.5 via Copilot | 219 | 1.01 | 1.01 | 1.03 | 0.99 | 0.97 | 31 |
+| Claude Sonnet 5.5 via Copilot | 219 | 1.01 | 1.00 | 1.03 | 0.99 | 0.97 | 31 |
 | Codex Daybreak Blue | 224 | 1.01 | 1.01 | 0.97 | 1.04 | 0.99 | 33 |
-| NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | 151 | 1.01 | 1.00 | 1.02 | 1.06 | 1.18 | 12 |
+| NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | 151 | 1.01 | 0.99 | 1.02 | 1.06 | 1.18 | 12 |
 | Codex GPT-5.6 Sol | 224 | 1.01 | 1.01 | 1.00 | 1.02 | 1.01 | 32 |
 | Claude Sonnet 4.5 | 221 | 1.01 | 0.93 | 1.06 | 1.06 | 1.09 | 23 |
-| Claude Sonnet 5.5 | 223 | 1.02 | 1.01 | 1.03 | 1.01 | 0.97 | 27 |
-| Qwen 3.8 Max (Fireworks) | 222 | 1.03 | 1.03 | 1.04 | 1.03 | 1.07 | 25 |
+| Claude Sonnet 5.5 | 223 | 1.02 | 1.01 | 1.04 | 1.01 | 0.96 | 27 |
+| Qwen 3.8 Max (Fireworks) | 222 | 1.03 | 1.02 | 1.04 | 1.03 | 1.06 | 25 |
 | MiniMax M3 (Fireworks) | 184 | 1.03 | 1.04 | 1.03 | 1.03 | 1.15 | 23 |
-| Kimi K3 | 224 | 1.04 | 1.02 | 1.02 | 1.09 | 1.02 | 26 |
+| Kimi K3 | 224 | 1.04 | 1.01 | 1.02 | 1.09 | 1.02 | 26 |
 | Claude Haiku 5.5 | 222 | 1.04 | 1.03 | 1.04 | 1.05 | 1.02 | 29 |
-| Claude Sonnet 5 | 222 | 1.04 | 1.10 | 1.02 | 1.01 | 1.09 | 21 |
-| Mistral Large 4 | 223 | 1.05 | 1.03 | 1.05 | 1.08 | 1.08 | 25 |
-| DeepSeek V4.1 Flash (Fireworks) | 224 | 1.07 | 1.12 | 1.11 | 0.99 | 1.09 | 25 |
-| Qwen 3.8 27B (Cerebras) | 142 | 1.08 | 1.09 | 1.07 | — | 1.18 | 9 |
-| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 170 | 1.09 | 1.11 | 1.09 | 0.99 | 1.16 | 17 |
-| GPT-6 Luna via Copilot | 224 | 1.09 | 1.11 | 1.08 | 1.10 | 1.05 | 22 |
-| Claude Haiku 4.5 | 158 | 1.12 | 1.15 | 1.10 | 1.02 | 1.16 | 13 |
-| Microsoft MAI-Thinking-1 (Azure Foundry) | 144 | 1.12 | 1.20 | 1.08 | 0.99 | 1.28 | 12 |
-| OpenAI gpt-oss-120b (Fireworks) | 120 | 1.12 | 1.09 | 1.18 | — | 1.21 | 10 |
-| OpenAI gpt-oss-120b (Cerebras) | 117 | 1.13 | 1.14 | 1.12 | — | 1.21 | 6 |
-| Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 187 | 1.14 | 1.16 | 1.14 | 1.11 | 1.09 | 15 |
-| Claude Opus 4.8 | 222 | 1.15 | 1.11 | 1.10 | 1.25 | 1.02 | 20 |
+| Claude Sonnet 5 | 222 | 1.04 | 1.09 | 1.02 | 1.01 | 1.08 | 21 |
+| Mistral Large 4 | 223 | 1.05 | 1.02 | 1.05 | 1.08 | 1.08 | 25 |
+| DeepSeek V4.1 Flash (Fireworks) | 224 | 1.07 | 1.12 | 1.11 | 0.99 | 1.08 | 25 |
+| Qwen 3.8 27B (Cerebras) | 142 | 1.08 | 1.09 | 1.07 | — | 1.17 | 9 |
+| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 170 | 1.09 | 1.11 | 1.10 | 0.99 | 1.15 | 17 |
+| GPT-6 Luna via Copilot | 224 | 1.09 | 1.10 | 1.08 | 1.10 | 1.04 | 22 |
+| Claude Haiku 4.5 | 158 | 1.12 | 1.15 | 1.11 | 1.02 | 1.15 | 13 |
+| Microsoft MAI-Thinking-1 (Azure Foundry) | 144 | 1.12 | 1.19 | 1.09 | 0.99 | 1.28 | 12 |
+| OpenAI gpt-oss-120b (Fireworks) | 120 | 1.12 | 1.08 | 1.18 | — | 1.20 | 10 |
+| OpenAI gpt-oss-120b (Cerebras) | 117 | 1.12 | 1.13 | 1.11 | — | 1.20 | 6 |
+| Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 187 | 1.14 | 1.15 | 1.14 | 1.11 | 1.08 | 15 |
+| Claude Opus 4.8 | 222 | 1.15 | 1.10 | 1.11 | 1.25 | 1.01 | 20 |
 | Codex GPT-6 Luna | 209 | 1.17 | 1.29 | 1.19 | 1.03 | 1.05 | 22 |
-| Codex GPT-5.6 Terra | 223 | 1.18 | 1.27 | 1.17 | 1.10 | 1.05 | 20 |
-| Codex GPT-5.6 Luna | 214 | 1.18 | 1.19 | 1.24 | 1.11 | 1.12 | 17 |
-| Microsoft MAI-Code 1.1 Flash (Copilot) | 151 | 1.27 | 1.25 | 1.34 | 1.01 | 1.29 | 10 |
-| ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | 101 | 1.27 | 1.30 | 1.25 | — | 1.26 | 8 |
-| Aleph Alpha Kolibri-1 FP8, token budget (local) | 97 | 1.33 | 1.43 | 1.20 | — | 1.20 | 5 |
-| Qwen3-Coder-Next Q4 (local) | 31 | 1.52 | 1.57 | 1.02 | — | 1.43 | 4 |
+| Codex GPT-5.6 Terra | 223 | 1.18 | 1.26 | 1.17 | 1.10 | 1.04 | 20 |
+| Codex GPT-5.6 Luna | 214 | 1.18 | 1.19 | 1.25 | 1.11 | 1.12 | 17 |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 144 | 1.23 | 1.31 | 1.14 | — | 1.20 | 7 |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 142 | 1.23 | 1.32 | 1.14 | — | 1.22 | 7 |
+| Microsoft MAI-Code 1.1 Flash (Copilot) | 151 | 1.27 | 1.24 | 1.35 | 1.01 | 1.29 | 10 |
+| ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | 101 | 1.27 | 1.30 | 1.24 | — | 1.25 | 8 |
+| Aleph Alpha Kolibri-1 FP8, token budget (local) | 97 | 1.32 | 1.43 | 1.20 | — | 1.20 | 5 |
+| Qwen3-Coder-Next Q4 (local) | 31 | 1.52 | 1.57 | 1.02 | — | 1.42 | 4 |
 
 ### App battery
 
@@ -1563,53 +1582,55 @@ the model's solution executed the fewest instructions of all passing solutions (
 
 | Model | Cells | Executed instructions | asm | stream | Code size | Fewest |
 |---|---|---|---|---|---|---|
-| Gemini 4 Neon High (Antigravity) | 96 | 0.63 | 0.64 | 0.62 | 1.08 | 24 |
-| Gemini 4 Hydrogen High (Antigravity) | 96 | 0.65 | 0.68 | 0.61 | 1.05 | 12 |
-| Codex GPT-6.2 Astra | 96 | 0.69 | 0.67 | 0.71 | 0.68 | 25 |
-| Claude Mythos 5.1 | 96 | 0.72 | 0.72 | 0.71 | 0.93 | 8 |
-| Claude Fable 5.1 | 96 | 0.77 | 0.79 | 0.75 | 0.95 | 1 |
-| Gemini 3.8 Flash High (Antigravity) | 96 | 0.77 | 0.80 | 0.75 | 1.19 | 3 |
-| Claude Opus 5 | 96 | 0.79 | 0.82 | 0.76 | 1.00 | 2 |
-| Codex GPT-6.1 Sol | 96 | 0.81 | 0.83 | 0.78 | 0.84 | 1 |
-| Claude Opus 5.5 | 96 | 0.81 | 0.81 | 0.82 | 0.93 | 0 |
-| Codex GPT-6 Astra | 96 | 0.83 | 0.82 | 0.85 | 0.82 | 0 |
-| Claude Fable 5.2 | 96 | 0.84 | 0.85 | 0.83 | 0.83 | 3 |
-| Codex GPT-6.2 Sol | 96 | 0.84 | 0.83 | 0.85 | 0.74 | 5 |
-| Claude Mythos 5.2 | 96 | 0.84 | 0.87 | 0.81 | 0.84 | 2 |
-| Kimi K3.1 Pro | 96 | 0.86 | 0.83 | 0.89 | 0.99 | 1 |
-| Codex GPT-6.1 Terra | 96 | 0.87 | 0.86 | 0.87 | 0.89 | 0 |
-| Claude Opus 4.7 | 96 | 0.87 | 0.85 | 0.89 | 1.07 | 2 |
-| Kimi K3.1 Pro Highspeed | 96 | 0.89 | 0.92 | 0.86 | 0.97 | 2 |
-| Codex GPT-6 Sol | 95 | 0.92 | 0.99 | 0.86 | 0.87 | 2 |
-| Grok 4.7 | 96 | 0.93 | 0.92 | 0.94 | 1.04 | 0 |
-| Grok 4.7 build-fast | 96 | 0.95 | 0.91 | 0.98 | 1.08 | 0 |
-| Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 96 | 0.95 | 0.96 | 0.94 | 1.12 | 1 |
-| Codex GPT-5.6 Sol | 96 | 0.96 | 1.01 | 0.92 | 0.99 | 0 |
-| Codex GPT-5.6 Terra | 96 | 0.99 | 1.00 | 0.97 | 1.00 | 0 |
-| Grok 4.6 | 96 | 1.01 | 1.04 | 0.98 | 0.94 | 0 |
-| Kimi K3 | 96 | 1.01 | 0.99 | 1.03 | 1.01 | 0 |
-| Claude Fable 5 | 96 | 1.03 | 1.08 | 0.99 | 0.91 | 0 |
-| Claude Sonnet 5.5 | 96 | 1.03 | 1.05 | 1.02 | 0.85 | 1 |
-| Claude Haiku 5.5 | 96 | 1.05 | 1.12 | 0.98 | 1.04 | 0 |
-| Claude Opus 4.6 | 96 | 1.07 | 1.08 | 1.06 | 1.05 | 0 |
-| DeepSeek V4.1 Flash (Fireworks) | 93 | 1.12 | 1.18 | 1.06 | 1.10 | 0 |
-| Mistral Large 4 | 91 | 1.13 | 1.14 | 1.11 | 1.13 | 0 |
-| Claude Opus 4.8 | 96 | 1.13 | 1.15 | 1.11 | 1.00 | 0 |
-| Qwen 3.8 27B (Cerebras) | 29 | 1.14 | 1.14 | 1.15 | 1.17 | 0 |
-| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 77 | 1.14 | 1.16 | 1.13 | 1.29 | 0 |
-| Claude Sonnet 4.6 | 72 | 1.17 | 1.18 | 1.17 | 1.04 | 0 |
-| NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | 59 | 1.18 | 1.19 | 1.17 | 1.23 | 1 |
-| Claude Sonnet 5 | 95 | 1.18 | 1.24 | 1.12 | 1.19 | 0 |
-| Codex GPT-5.6 Luna | 80 | 1.20 | 1.25 | 1.15 | 1.08 | 0 |
-| Grok 4.5 | 96 | 1.23 | 1.26 | 1.21 | 1.03 | 0 |
-| Claude Opus 4.5 | 96 | 1.24 | 1.31 | 1.18 | 1.10 | 0 |
-| Codex GPT-6 Luna | 79 | 1.26 | 1.29 | 1.22 | 1.04 | 0 |
-| MiniMax M3 (Fireworks) | 62 | 1.26 | 1.32 | 1.21 | 1.20 | 0 |
-| OpenAI gpt-oss-120b (Fireworks) | 32 | 1.31 | 1.30 | 1.32 | 1.27 | 0 |
-| Microsoft MAI-Code 1.1 Flash (Copilot) | 64 | 1.36 | 1.35 | 1.37 | 1.43 | 0 |
-| OpenAI gpt-oss-120b (Cerebras) | 34 | 1.38 | 1.40 | 1.37 | 1.20 | 0 |
-| Claude Sonnet 4.5 | 93 | 1.47 | 1.52 | 1.41 | 1.29 | 0 |
-| Claude Haiku 4.5 | 59 | 1.65 | 1.65 | 1.65 | 1.23 | 0 |
+| Gemini 4 Neon High (Antigravity) | 96 | 0.62 | 0.62 | 0.62 | 1.08 | 24 |
+| Gemini 4 Hydrogen High (Antigravity) | 96 | 0.64 | 0.67 | 0.61 | 1.05 | 12 |
+| Codex GPT-6.2 Astra | 96 | 0.68 | 0.65 | 0.71 | 0.68 | 25 |
+| Claude Mythos 5.1 | 96 | 0.70 | 0.70 | 0.71 | 0.93 | 8 |
+| Claude Fable 5.1 | 96 | 0.75 | 0.76 | 0.75 | 0.95 | 1 |
+| Gemini 3.8 Flash High (Antigravity) | 96 | 0.76 | 0.78 | 0.74 | 1.18 | 3 |
+| Claude Opus 5 | 96 | 0.77 | 0.79 | 0.76 | 1.00 | 2 |
+| Codex GPT-6.1 Sol | 96 | 0.79 | 0.81 | 0.77 | 0.83 | 1 |
+| Claude Opus 5.5 | 96 | 0.80 | 0.79 | 0.81 | 0.93 | 0 |
+| Codex GPT-6 Astra | 96 | 0.82 | 0.80 | 0.84 | 0.81 | 0 |
+| Claude Fable 5.2 | 96 | 0.83 | 0.83 | 0.82 | 0.83 | 3 |
+| Codex GPT-6.2 Sol | 96 | 0.83 | 0.81 | 0.85 | 0.73 | 5 |
+| Claude Mythos 5.2 | 96 | 0.83 | 0.85 | 0.81 | 0.84 | 2 |
+| Kimi K3.1 Pro | 96 | 0.85 | 0.81 | 0.89 | 0.98 | 1 |
+| Codex GPT-6.1 Terra | 96 | 0.85 | 0.84 | 0.86 | 0.89 | 0 |
+| Claude Opus 4.7 | 96 | 0.86 | 0.83 | 0.88 | 1.06 | 2 |
+| Kimi K3.1 Pro Highspeed | 96 | 0.87 | 0.90 | 0.85 | 0.97 | 2 |
+| Codex GPT-6 Sol | 95 | 0.91 | 0.96 | 0.85 | 0.87 | 2 |
+| Grok 4.7 | 96 | 0.92 | 0.90 | 0.94 | 1.03 | 0 |
+| Grok 4.7 build-fast | 96 | 0.93 | 0.89 | 0.97 | 1.07 | 0 |
+| Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 96 | 0.93 | 0.93 | 0.94 | 1.12 | 1 |
+| Codex GPT-5.6 Sol | 96 | 0.95 | 0.98 | 0.91 | 0.98 | 0 |
+| Codex GPT-5.6 Terra | 96 | 0.97 | 0.98 | 0.96 | 1.00 | 0 |
+| Grok 4.6 | 96 | 0.99 | 1.01 | 0.97 | 0.93 | 0 |
+| Kimi K3 | 96 | 0.99 | 0.96 | 1.02 | 1.01 | 0 |
+| Claude Fable 5 | 96 | 1.01 | 1.05 | 0.98 | 0.91 | 0 |
+| Claude Sonnet 5.5 | 96 | 1.01 | 1.02 | 1.01 | 0.84 | 1 |
+| Claude Haiku 5.5 | 96 | 1.03 | 1.09 | 0.97 | 1.04 | 0 |
+| Claude Opus 4.6 | 96 | 1.05 | 1.05 | 1.05 | 1.05 | 0 |
+| DeepSeek V4.1 Flash (Fireworks) | 93 | 1.10 | 1.14 | 1.05 | 1.09 | 0 |
+| Mistral Large 4 | 91 | 1.11 | 1.11 | 1.10 | 1.12 | 0 |
+| Claude Opus 4.8 | 96 | 1.11 | 1.12 | 1.10 | 0.99 | 0 |
+| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 77 | 1.12 | 1.12 | 1.12 | 1.28 | 0 |
+| Qwen 3.8 27B (Cerebras) | 29 | 1.14 | 1.14 | 1.13 | 1.16 | 0 |
+| Claude Sonnet 4.6 | 72 | 1.15 | 1.14 | 1.16 | 1.03 | 0 |
+| Claude Sonnet 5 | 95 | 1.16 | 1.21 | 1.12 | 1.18 | 0 |
+| NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | 59 | 1.17 | 1.18 | 1.16 | 1.22 | 1 |
+| Codex GPT-5.6 Luna | 80 | 1.18 | 1.22 | 1.15 | 1.08 | 0 |
+| Grok 4.5 | 96 | 1.21 | 1.22 | 1.20 | 1.03 | 0 |
+| Claude Opus 4.5 | 96 | 1.22 | 1.28 | 1.17 | 1.10 | 0 |
+| Codex GPT-6 Luna | 79 | 1.23 | 1.25 | 1.22 | 1.03 | 0 |
+| MiniMax M3 (Fireworks) | 62 | 1.24 | 1.28 | 1.20 | 1.19 | 0 |
+| OpenAI gpt-oss-120b (Fireworks) | 32 | 1.30 | 1.30 | 1.31 | 1.26 | 0 |
+| Microsoft MAI-Code 1.1 Flash (Copilot) | 64 | 1.33 | 1.30 | 1.36 | 1.42 | 0 |
+| OpenAI gpt-oss-120b (Cerebras) | 34 | 1.36 | 1.36 | 1.37 | 1.20 | 0 |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 58 | 1.38 | 1.36 | 1.40 | 1.28 | 0 |
+| Claude Sonnet 4.5 | 93 | 1.44 | 1.48 | 1.40 | 1.28 | 0 |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 62 | 1.50 | 1.56 | 1.43 | 1.27 | 0 |
+| Claude Haiku 4.5 | 59 | 1.61 | 1.59 | 1.64 | 1.22 | 0 |
 
 ## 11. Harness and infrastructure audit
 
@@ -1683,10 +1704,11 @@ is resumed. A run directory without `infra.jsonl` had none, except the two earli
 | Gemini 4 Neon High (Antigravity) | 358 | 2 | · | · | 2026-11-21 → 2026-11-21 |
 | Claude Sonnet 5 | 782 | · | 2 | · | — |
 | GPT-6 Luna via Copilot | 361 | · | · | 1 | — |
+| local:vllm:Muse-Glimmer-30B-BF16_budget | 0 | · | 1 | · | — |
 | Claude Opus 4.8 | 545 | · | 1 | · | — |
 | Microsoft MAI-Thinking-1 (Azure Foundry) | 577 | · | 1 | · | — |
 
-No infrastructure error recorded: Aleph Alpha Kolibri-1 FP8, token budget (local), Claude Fable 5, Claude Fable 5.1, Claude Fable 5.2, Claude Haiku 4.5, Claude Haiku 5.5, Claude Mythos 5.1, Claude Mythos 5.2, Claude Opus 4.5, Claude Opus 4.6, Claude Opus 4.7, Claude Opus 5, Claude Opus 5.5, Claude Sonnet 4.5, Claude Sonnet 5.5, Codex GPT-5.5, Codex GPT-5.6 Luna, Codex GPT-5.6 Sol, Codex GPT-5.6 Terra, Codex GPT-6 Sol, Codex GPT-6.1 Sol, Codex GPT-6.1 Terra, Codex GPT-6.2 Astra, Codex GPT-6.2 Sol, DeepSeek-V4-Pro high (Azure Foundry), Gemini 4 Argon High (Antigravity), Gemini 4 Hydrogen High (Antigravity), OpenAI gpt-oss-120b (Fireworks), Qwen2.5-14B Q4 (local), Qwen3-30B-A3B Instruct 2507 Q8 (local), Qwen3-Coder-Next Q4 (local), Qwen3.6-35B-A3B Q8, thinking off (local), Qwen3.6-35B-A3B Q8, thinking on (local), Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster), ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local), Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster).
+No infrastructure error recorded: Aleph Alpha Kolibri-1 FP8, token budget (local), Claude Fable 5, Claude Fable 5.1, Claude Fable 5.2, Claude Haiku 4.5, Claude Haiku 5.5, Claude Mythos 5.1, Claude Mythos 5.2, Claude Opus 4.5, Claude Opus 4.6, Claude Opus 4.7, Claude Opus 5, Claude Opus 5.5, Claude Sonnet 4.5, Claude Sonnet 5.5, Codex GPT-5.5, Codex GPT-5.6 Luna, Codex GPT-5.6 Sol, Codex GPT-5.6 Terra, Codex GPT-6 Sol, Codex GPT-6.1 Sol, Codex GPT-6.1 Terra, Codex GPT-6.2 Astra, Codex GPT-6.2 Sol, DeepSeek-V4-Pro high (Azure Foundry), Gemini 4 Argon High (Antigravity), Gemini 4 Hydrogen High (Antigravity), Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster), Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster), OpenAI gpt-oss-120b (Fireworks), Qwen2.5-14B Q4 (local), Qwen3-30B-A3B Instruct 2507 Q8 (local), Qwen3-Coder-Next Q4 (local), Qwen3.6-35B-A3B Q8, thinking off (local), Qwen3.6-35B-A3B Q8, thinking on (local), Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster), ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local), Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster).
 
 **Isolation checks** are the harness refusing to score a call that may not have been a clean, tool-less
 model answer (an unexpected CLI event, a second assistant message, a cached prefix it did not send):

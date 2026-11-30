@@ -1,0 +1,818 @@
+Write the complete program `json_lint`: a static Linux executable for x86-64 (AMD64), written in assembly. There is no C library, no C runtime and no helper code: you write the entry point `_start`, every function, every table and string, and make the system calls yourself.
+
+Entry state (as the Linux kernel sets it up): execution starts at the label `_start`. rsp is 16-byte aligned and points at argc = 0, followed by the NULL terminators of an empty argv, an empty envp and an empty auxiliary vector: the program gets no arguments. Every other general-purpose register is zero, and the direction flag is clear. There is no return address: `_start` must never return with `ret`; the program ends only through the exit system call.
+
+System calls: the `syscall` instruction, with the system call number in rax and the arguments in rdi, rsi, rdx; the result comes back in rax. The kernel overwrites rcx and r11; every other register is preserved. Exactly these four are available:
+- read = 0: read(fd = 0, buf, count) reads up to count bytes of standard input into buf; returns the number of bytes read, 0 at end of input.
+- write = 1: write(fd, buf, count) with fd 1 (standard output) or 2 (standard error); returns count.
+- exit = 60: exit(status) ends the program; the exit status is the low 8 bits of status.
+- exit_group = 231: the same as exit.
+Any other system call number, another file descriptor, `int 0x80` or `sysenter` stops the program with an error, and so does a buffer that is not entirely inside the program's memory.
+
+Memory: the program's own sections plus a stack of 1 MiB below the entry sp. There is no heap (no brk, no mmap, no malloc): put working storage in `.bss` (zero-initialised), at most 1 MiB in total, or on the stack. Code is not writable. Any access outside these areas stops the program. Each test run may execute at most 50,000,000 instructions.
+
+Output format: one complete assembly source file in GNU assembler (GNU as) syntax, Intel flavour without register prefixes: the harness puts `.intel_syntax noprefix` in front of your text, so do not write it yourself. Examples: `mov rax, qword ptr [rbx + rcx*8]`, `movzx eax, byte ptr [rsi]`, `lea rsi, [rip + buffer]`. Comments start with `#`; do not use `;`.
+Allowed in the file:
+- Sections: `.text` (code), `.section .rodata` (read-only data), `.data` (initialised writable data), `.bss` (zero-initialised space: only `.zero`/`.space` and alignment). Instructions go in `.text` only.
+- Data directives: `.byte`, `.short`/`.2byte`, `.word` (2 bytes on this target), `.long`/`.int`/`.4byte`, `.quad`/`.8byte`, `.ascii`, `.asciz`/`.string`, `.zero`/`.space`, alignment with `.align`/`.balign`/`.p2align`, and `.globl`/`.global` (write `.globl _start`).
+- Labels `name:` in any section, and GNU local labels `1:` referenced as `1f` (next) / `1b` (previous).
+- Constants: `.equ name, value` (or `.set name, value`, or `name = value`), where value is a number or a difference of labels defined earlier in the same section (e.g. `msg_len = . - msg`). Define every constant before its first use.
+- Addressing data: rip-relative, `lea rdi, [rip + table]` or `mov al, byte ptr [rip + table + 3]`. The program is linked at fixed low addresses, so absolute forms (`mov esi, offset buffer`, `movzx eax, byte ptr [table + rcx]`) work as well.
+Not allowed: macros (`.macro`, `.rept`, `.irp`), conditional assembly (`.if`), `.include`, `.incbin`, `.fill`, `.org`, `.comm`/`.lcomm`, `.inst`, `.cfi_*` directives, section stacks (`.pushsection`) and any other section. No libc and no other library: there is nothing to link against, so every symbol you use must be defined in your file.
+Instruction set: x86-64 with SSE up to SSE4.2 (including SSSE3, SSE4.1 and crc32), POPCNT, LZCNT, BMI1/BMI2 (andn, bextr, blsi, blsr, tzcnt, bzhi, mulx, pdep, pext, rorx, sarx, shlx, shrx), MOVBE, AES-NI and PCLMULQDQ. Not supported (rejected): AVX, AVX2, AVX-512, FMA, F16C and every other VEX/EVEX vector instruction, ADX (adcx/adox; use adc) and SHA.
+Output ONLY the assembly source: no Markdown fences, no prose before or after it.
+
+Specification: Task `json_lint`: check that standard input is exactly one valid JSON document (RFC 8259 grammar) and report
+the byte offset of the first error.
+
+Grammar (byte-level):
+- document = ws value ws, and nothing else. ws = any number of the bytes space 0x20, tab 0x09, newline 0x0A,
+  carriage return 0x0D (only these four).
+- value = object | array | string | number | `true` | `false` | `null` (lowercase only).
+- object = `{` ws `}`, or `{` ws member (ws `,` ws member)* ws `}`, where member = string ws `:` ws value.
+  array = `[` ws `]`, or `[` ws value (ws `,` ws value)* ws `]`. No trailing commas.
+- string = `"` chars `"`. A char is any byte 0x20-0xFF except `"` (0x22) and `\` (0x5C) (bytes >= 0x80 are
+  accepted as they are; no UTF-8 validation), or an escape: `\` followed by one of `"` `\` `/` `b` `f` `n` `r`
+  `t`, or `\u` followed by exactly 4 hex digits (`0-9a-fA-F`; any code unit, surrogates are not checked).
+  Bytes 0x00-0x1F inside a string are errors.
+- number = `-`? int frac? exp?, where int = `0` | a digit `1`-`9` followed by any digits; frac = `.` and one or
+  more digits; exp = `e` or `E`, an optional `+` or `-`, and one or more digits. (So `01`, `+1`, `.5`, `1.`,
+  `1e`, `-` are not valid numbers.)
+
+Output: if the input is valid, print `ok\n` and exit with status 0. Otherwise print `error at N\n` (N in
+decimal, no padding) and exit with status 1, where N is the 0-based offset of the first byte at which the input
+stops being the beginning of some valid document: the first byte that no valid document could have at that
+position given all the bytes before it. If every byte of the input is such a valid beginning but the document is
+incomplete (this includes empty and whitespace-only input), N is the length of the input.
+
+Examples: `[1, 2]` ok; empty input `error at 0`; `[1,]` `error at 3`; `{"a" 1}` `error at 5`; `01` `error at 1`;
+`tru` `error at 3`; `trux` `error at 3`; `[1] x` `error at 4`; `"a<TAB>b"` (a raw tab byte) `error at 2`;
+`-` `error at 1`; `1.e5` `error at 2`.
+
+Limits: the input is at most 65536 bytes; arrays and objects are nested at most 1000 deep. These limits
+describe the inputs you will be given; you do not need to detect or report inputs that exceed them.
+
+Input and output (applies to this whole task):
+- The input is the complete contents of standard input (file descriptor 0). Read it with `read` until `read`
+  returns 0 (end of input). A `read` may return FEWER bytes than requested, at any position (in the middle of a
+  line, a token or a group of bytes), so keep calling it; only a return value of 0 means end of input.
+- Write the output to standard output (file descriptor 1). Only the bytes this task describes may appear on
+  standard output (standard error is ignored). Every output byte must be written before the program exits.
+- Finish with `exit` (or `exit_group`) and the exit status this task gives. The program must not run off the end
+  of its code or crash.
+
+Your previous attempt was:
+<previous>
+.section .text
+.globl _start
+_start:
+    xor rbx, rbx
+    lea r12, [rip+buf]
+    mov r13, 65536
+.read_loop:
+    mov rax, 0
+    mov rdi, 0
+    mov rsi, r12
+    add rsi, rbx
+    mov rdx, r13
+    sub rdx, rbx
+    syscall
+    test rax, rax
+    jz .read_done
+    add rbx, rax
+    cmp rbx, 65536
+    jae .read_done
+    jmp .read_loop
+.read_done:
+    mov [rip+len], rbx
+    mov qword [rip+i], 0
+    call parse_document
+    test rax, rax
+    jz .print_ok
+    mov rax, [rip+error_offset]
+    call convert_to_str
+    mov r12, rsi
+    mov r13, rdx
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip+msg_err_prefix]
+    mov rdx, 9
+    syscall
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r12
+    mov rdx, r13
+    syscall
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip+msg_nl]
+    mov rdx, 1
+    syscall
+    mov rax, 60
+    mov rdi, 1
+    syscall
+.print_ok:
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip+msg_ok]
+    mov rdx, 3
+    syscall
+    mov rax, 60
+    mov rdi, 0
+    syscall
+
+parse_document:
+    call skip_ws
+    mov rsi, [rip+i]
+    mov rdx, [rip+len]
+    cmp rsi, rdx
+    jae .err_eof
+    call parse_value
+    test rax, rax
+    jnz .err
+    call skip_ws
+    mov rax, [rip+len]
+    cmp [rip+i], rax
+    je .ok
+    mov rax, [rip+i]
+    mov [rip+error_offset], rax
+    mov rax, 1
+    ret
+.ok:
+    xor rax, rax
+    ret
+.err_eof:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.err:
+    mov rax, 1
+    ret
+
+skip_ws:
+    mov rsi, [rip+i]
+    mov rdx, [rip+len]
+.skip_loop:
+    cmp rsi, rdx
+    jae .skip_done
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 0x20
+    je .skip_inc
+    cmp al, 0x09
+    je .skip_inc
+    cmp al, 0x0A
+    je .skip_inc
+    cmp al, 0x0D
+    je .skip_inc
+    jmp .skip_done
+.skip_inc:
+    inc rsi
+    jmp .skip_loop
+.skip_done:
+    mov [rip+i], rsi
+    ret
+
+parse_value:
+    call skip_ws
+    mov rsi, [rip+i]
+    mov rdx, [rip+len]
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '{'
+    je .obj
+    cmp al, '['
+    je .arr
+    cmp al, '"'
+    je .str
+    cmp al, 't'
+    je .lit_true
+    cmp al, 'f'
+    je .lit_false
+    cmp al, 'n'
+    je .lit_null
+    cmp al, '-'
+    je .num
+    cmp al, '0'
+    jb .err_char
+    cmp al, '9'
+    ja .err_char
+    jmp .num
+.obj:
+    call parse_object
+    ret
+.arr:
+    call parse_array
+    ret
+.str:
+    call parse_string
+    ret
+.lit_true:
+    call parse_literal_true
+    ret
+.lit_false:
+    call parse_literal_false
+    ret
+.lit_null:
+    call parse_literal_null
+    ret
+.num:
+    call parse_number
+    ret
+.err_char:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.err_eof:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+
+parse_string:
+    mov rsi, [rip+i]
+    mov rdx, [rip+len]
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '"'
+    jne .err
+    inc rsi
+    mov [rip+i], rsi
+.str_loop:
+    mov rsi, [rip+i]
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '"'
+    je .str_end
+    cmp al, '\\'
+    je .str_escape
+    cmp al, 0x20
+    jb .err_control
+    inc rsi
+    mov [rip+i], rsi
+    jmp .str_loop
+.str_escape:
+    inc rsi
+    mov [rip+i], rsi
+    mov rsi, [rip+i]
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '"'
+    je .esc_ok
+    cmp al, '\\'
+    je .esc_ok
+    cmp al, '/'
+    je .esc_ok
+    cmp al, 'b'
+    je .esc_ok
+    cmp al, 'f'
+    je .esc_ok
+    cmp al, 'n'
+    je .esc_ok
+    cmp al, 'r'
+    je .esc_ok
+    cmp al, 't'
+    je .esc_ok
+    cmp al, 'u'
+    je .str_unicode
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.esc_ok:
+    inc rsi
+    mov [rip+i], rsi
+    jmp .str_loop
+.str_unicode:
+    inc rsi
+    mov [rip+i], rsi
+    mov rcx, 4
+.hex_loop:
+    mov rsi, [rip+i]
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '0'
+    jb .hex_err
+    cmp al, '9'
+    jbe .hex_ok
+    cmp al, 'a'
+    jb .hex_err
+    cmp al, 'f'
+    jbe .hex_ok
+    cmp al, 'A'
+    jb .hex_err
+    cmp al, 'F'
+    ja .hex_err
+.hex_ok:
+    inc rsi
+    mov [rip+i], rsi
+    dec rcx
+    jnz .hex_loop
+    jmp .str_loop
+.hex_err:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.str_end:
+    inc rsi
+    mov [rip+i], rsi
+    xor rax, rax
+    ret
+.err_eof:
+    mov rax, [rip+len]
+    mov [rip+error_offset], rax
+    mov rax, 1
+    ret
+.err_control:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.err:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+
+parse_number:
+    mov rsi, [rip+i]
+    mov rdx, [rip+len]
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '-'
+    jne .check_digit
+    inc rsi
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+.check_digit:
+    cmp al, '0'
+    jb .err_digit
+    cmp al, '9'
+    ja .err_digit
+    cmp al, '0'
+    jne .digit_nonzero
+    inc rsi
+    cmp rsi, rdx
+    jae .num_done
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '0'
+    jb .num_done
+    cmp al, '9'
+    ja .num_done
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.digit_nonzero:
+    inc rsi
+.num_int_loop:
+    cmp rsi, rdx
+    jae .num_after_int
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '0'
+    jb .num_after_int
+    cmp al, '9'
+    ja .num_after_int
+    inc rsi
+    jmp .num_int_loop
+.num_after_int:
+    cmp rsi, rdx
+    jae .num_done
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '.'
+    jne .num_check_exp
+    inc rsi
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '0'
+    jb .err_digit_dot
+    cmp al, '9'
+    ja .err_digit_dot
+    inc rsi
+.num_frac_loop:
+    cmp rsi, rdx
+    jae .num_check_exp
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '0'
+    jb .num_check_exp
+    cmp al, '9'
+    ja .num_check_exp
+    inc rsi
+    jmp .num_frac_loop
+.num_check_exp:
+    cmp rsi, rdx
+    jae .num_done
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 'e'
+    je .num_exp
+    cmp al, 'E'
+    je .num_exp
+    jmp .num_done
+.num_exp:
+    inc rsi
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '+'
+    je .num_exp_sign
+    cmp al, '-'
+    je .num_exp_sign
+    cmp al, '0'
+    jb .err_exp_digit
+    cmp al, '9'
+    ja .err_exp_digit
+    jmp .num_exp_digits
+.num_exp_sign:
+    inc rsi
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '0'
+    jb .err_exp_digit
+    cmp al, '9'
+    ja .err_exp_digit
+.num_exp_digits:
+    inc rsi
+.num_exp_loop:
+    cmp rsi, rdx
+    jae .num_done
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '0'
+    jb .num_done
+    cmp al, '9'
+    ja .num_done
+    inc rsi
+    jmp .num_exp_loop
+.num_done:
+    mov [rip+i], rsi
+    xor rax, rax
+    ret
+.err_eof:
+    mov rax, [rip+len]
+    mov [rip+error_offset], rax
+    mov rax, 1
+    ret
+.err_digit:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.err_digit_dot:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.err_exp_digit:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+
+parse_literal_true:
+    mov rsi, [rip+i]
+    mov rdx, [rip+len]
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 't'
+    jne .err
+    inc rsi
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 'r'
+    jne .err_mismatch
+    inc rsi
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 'u'
+    jne .err_mismatch
+    inc rsi
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 'e'
+    jne .err_mismatch
+    inc rsi
+    mov [rip+i], rsi
+    xor rax, rax
+    ret
+.err_mismatch:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.err_eof:
+    mov rax, [rip+len]
+    mov [rip+error_offset], rax
+    mov rax, 1
+    ret
+.err:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+
+parse_literal_false:
+    mov rsi, [rip+i]
+    mov rdx, [rip+len]
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 'f'
+    jne .err
+    inc rsi
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 'a'
+    jne .err_mismatch
+    inc rsi
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 'l'
+    jne .err_mismatch
+    inc rsi
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 's'
+    jne .err_mismatch
+    inc rsi
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 'e'
+    jne .err_mismatch
+    inc rsi
+    mov [rip+i], rsi
+    xor rax, rax
+    ret
+.err_mismatch:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.err_eof:
+    mov rax, [rip+len]
+    mov [rip+error_offset], rax
+    mov rax, 1
+    ret
+.err:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+
+parse_literal_null:
+    mov rsi, [rip+i]
+    mov rdx, [rip+len]
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 'n'
+    jne .err
+    inc rsi
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 'u'
+    jne .err_mismatch
+    inc rsi
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 'l'
+    jne .err_mismatch
+    inc rsi
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, 'l'
+    jne .err_mismatch
+    inc rsi
+    mov [rip+i], rsi
+    xor rax, rax
+    ret
+.err_mismatch:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.err_eof:
+    mov rax, [rip+len]
+    mov [rip+error_offset], rax
+    mov rax, 1
+    ret
+.err:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+
+parse_object:
+    mov rsi, [rip+i]
+    mov rdx, [rip+len]
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '{'
+    jne .err
+    inc rsi
+    mov [rip+i], rsi
+    call skip_ws
+    mov rsi, [rip+i]
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '}'
+    je .obj_empty
+.obj_loop:
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '"'
+    jne .err_key
+    call parse_string
+    test rax, rax
+    jnz .err_ret
+    call skip_ws
+    mov rsi, [rip+i]
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, ':'
+    jne .err_colon
+    inc rsi
+    mov [rip+i], rsi
+    call skip_ws
+    call parse_value
+    test rax, rax
+    jnz .err_ret
+    call skip_ws
+    mov rsi, [rip+i]
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '}'
+    je .obj_close
+    cmp al, ','
+    jne .err_comma
+    inc rsi
+    mov [rip+i], rsi
+    call skip_ws
+    mov rsi, [rip+i]
+    cmp rsi, rdx
+    jae .err_eof
+    jmp .obj_loop
+.obj_empty:
+    inc rsi
+    mov [rip+i], rsi
+    xor rax, rax
+    ret
+.obj_close:
+    inc rsi
+    mov [rip+i], rsi
+    xor rax, rax
+    ret
+.err_eof:
+    mov rax, [rip+len]
+    mov [rip+error_offset], rax
+    mov rax, 1
+    ret
+.err_key:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.err_colon:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.err_comma:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.err:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.err_ret:
+    mov rax, 1
+    ret
+
+parse_array:
+    mov rsi, [rip+i]
+    mov rdx, [rip+len]
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, '['
+    jne .err
+    inc rsi
+    mov [rip+i], rsi
+    call skip_ws
+    mov rsi, [rip+i]
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, ']'
+    je .arr_empty
+.arr_loop:
+    call parse_value
+    test rax, rax
+    jnz .err_ret
+    call skip_ws
+    mov rsi, [rip+i]
+    cmp rsi, rdx
+    jae .err_eof
+    movzx rax, byte ptr [rip+buf+rsi]
+    cmp al, ']'
+    je .arr_close
+    cmp al, ','
+    jne .err_comma
+    inc rsi
+    mov [rip+i], rsi
+    call skip_ws
+    mov rsi, [rip+i]
+    cmp rsi, rdx
+    jae .err_eof
+    jmp .arr_loop
+.arr_empty:
+    inc rsi
+    mov [rip+i], rsi
+    xor rax, rax
+    ret
+.arr_close:
+    inc rsi
+    mov [rip+i], rsi
+    xor rax, rax
+    ret
+.err_eof:
+    mov rax, [rip+len]
+    mov [rip+error_offset], rax
+    mov rax, 1
+    ret
+.err_comma:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.err:
+    mov [rip+error_offset], rsi
+    mov rax, 1
+    ret
+.err_ret:
+    mov rax, 1
+    ret
+
+convert_to_str:
+    mov rbx, rax
+    lea rdi, [rip+out_num_buf+31]
+    mov byte [rdi], 0
+    xor rcx, rcx
+    test rbx, rbx
+    jnz .conv_loop
+    dec rdi
+    mov byte [rdi], '0'
+    inc rcx
+    jmp .conv_done
+.conv_loop:
+    xor rdx, rdx
+    mov r8, 10
+    div r8
+    add dl, '0'
+    dec rdi
+    mov [rdi], dl
+    inc rcx
+    mov rbx, rax
+    test rbx, rbx
+    jnz .conv_loop
+.conv_done:
+    mov rsi, rdi
+    mov rdx, rcx
+    ret
+
+.section .rodata
+msg_ok:
+    .ascii "ok\n"
+msg_err_prefix:
+    .ascii "error at "
+msg_nl:
+    .ascii "\n"
+
+.section .bss
+buf:
+    .zero 65536
+len:
+    .zero 8
+i:
+    .zero 8
+error_offset:
+    .zero 8
+out_num_buf:
+    .zero 32
+</previous>
+It failed:
+<failure>
+GNU as rejected the program:
+line 23: ambiguous operand size for `mov'
+line 93: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 116: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 161: symbol `.err_eof' is already defined
+line 169: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 178: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 194: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 228: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 256: symbol `.err_eof' is already defined
+line 265: symbol `.err' is already defined
+line 273: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 279: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 290: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 303: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 313: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 319: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 328: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 338: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 348: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+line 362: `byte ptr [rip+buf+rsi]' is not a valid base/index expression
+(+39 more errors)
+</failure>
+Write a corrected, complete version. Same output format; output only the code.

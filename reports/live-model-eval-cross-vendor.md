@@ -424,7 +424,9 @@ These results say what such a desktop setup can do, not what the same models do 
 | Model | Round 1 (48) | Round 2 (62) | Long (54) | Adversarial (60) | Pass@1 | Within 4 | Mean attempts |
 |---|---|---|---|---|---|---|---|
 | Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 21 | 34 | 22 | 26 | **103/224 (46%)** | 187/224 (83%) | 2.09 |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 23 | 30 | 13 | 27 | **93/224 (42%)** | 142/224 (63%) | 2.38 |
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 21 | 33 | 15 | 24 | **93/224 (42%)** | 170/224 (76%) | 2.22 |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 27 | 30 | 12 | 21 | **90/224 (40%)** | 144/224 (64%) | 2.40 |
 | Aleph Alpha Kolibri-1 FP8, token budget (local) | 20 | 21 | 1 | 16 | **58/224 (26%)** | 97/224 (43%) | 2.99 |
 | ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | 16 | 16 | 0 | 12 | **44/224 (20%)** | 101/224 (45%) | 3.05 |
 | Qwen3-Coder-Next Q4 (local) | 5 | 5 | 0 | 2 | **12/224 (5%)** | 31/224 (14%) | 3.73 |
@@ -437,7 +439,9 @@ These results say what such a desktop setup can do, not what the same models do 
 | Model | Stream | Structured | IR (QBE) |
 |---|---|---|---|
 | Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 58/76 (76%) | 39/74 (53%) | 6/74 (8%) |
+| Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 61/76 (80%) | 32/74 (43%) | 0/74 (0%) |
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 54/76 (71%) | 31/74 (42%) | 8/74 (11%) |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 56/76 (74%) | 34/74 (46%) | 0/74 (0%) |
 | Aleph Alpha Kolibri-1 FP8, token budget (local) | 36/76 (47%) | 22/74 (30%) | 0/74 (0%) |
 | ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local) | 24/76 (32%) | 20/74 (27%) | 0/74 (0%) |
 | Qwen3-Coder-Next Q4 (local) | 12/76 (16%) | 0/74 (0%) | 0/74 (0%) |
@@ -450,8 +454,8 @@ These results say what such a desktop setup can do, not what the same models do 
 † partial, by decision (2026-10-01): local runs were trimmed to save days of GPU time once it was clear they score
 in single digits. Qwen3-Coder-Next ran all four batteries; Qwen3-30B-A3B and Qwen2.5-14B stopped early in the long
 battery (115 and 114 of 224 cells); Qwen3.6-35B-A3B ran round1 and round2 only (110 cells), once with thinking off
-and once with thinking on (`local:<model>@nothink` / `@think`, Ollama's `think` field). Kolibri-1, Qwen3.8-Flash-Next, MiMo-V2.6-Flash-MOPD and Apriel-1.6-15B-Thinker ran every battery, apps and hex included (apps 3/96,
-41/96, 49/96 and 0/96 first attempt:
+and once with thinking on (`local:<model>@nothink` / `@think`, Ollama's `think` field). Kolibri-1, Qwen3.8-Flash-Next, MiMo-V2.6-Flash-MOPD, Muse Glimmer 30B (BF16 and FP8) and Apriel-1.6-15B-Thinker ran every battery, apps and hex included (apps 3/96,
+41/96, 49/96, 26/96 and 22/96, and 0/96 first attempt; Glimmer's hex programs skipped on the gate:
 [app report](live-model-eval-apps.md)).
 
 - **Xiaomi MiMo-V2.6-Flash-MOPD is now the best local model: 103/224 (46%) first attempt, 187/224 (83%) within
@@ -469,6 +473,27 @@ and once with thinking on (`local:<model>@nothink` / `@think`, Ollama's `think` 
   timeout: it is an httpx read timeout, applied per streamed chunk, so it never bounds a streaming call's total
   length (confirmed server-side by the cluster's operator, 11-25; playbook in
   [eval/mimo-v2.6-flash-mopd/](../eval/mimo-v2.6-flash-mopd/README.md)).
+- **Meta Muse Glimmer 30B (BF16): 93/224 (42%) first attempt, 142/224 (63%) within four** (2026-11-26 to 11-28),
+  level with Qwen3.8-Flash-Next on first attempt but 28 cells behind it within four. A 29.8B dense model, served on the same two-Spark cluster and gateway: vLLM 0.31.0 with Ray (the image and commit
+  MiMo ran on), tensor-parallel across both Sparks, the BF16 weights (the reference quant; FP8 follows as its own
+  row), the official DFlash drafter for speculative decoding, context 131,072. It always reasons (the template
+  ignores `enable_thinking: false`). Same token-budget rule. Calls at once (speed only): functions 4, hex functions
+  4 (the runner's cap), apps 2. The route is named per quant, so a swap could never score the wrong weights. It is
+  strong on stream (61/76, 80%) and fails QBE entirely (0/74: all 292 of its compile failures are QBE, mostly
+  malformed syntax); structured 32/74 (43%), with 45 failed attempts there on syntax. Unlike Qwen3.8-Flash-Next and
+  MiMo, the budget barely binds on functions: 5 of 391 failed attempts used it up, and a median call took 7
+  minutes. Hex functions 2/16 (6/16 within four: under the gate, so no hex programs), apps 26/96 (62/96 within
+  four). No refusals. One stop, an internet outage at the cluster's site that broke name lookup on 11-27, lost no
+  cells.
+- **Meta Muse Glimmer 30B (FP8): 90/224 (40%) first attempt, 144/224 (64%) within four** (2026-11-28 to 11-30): the
+  same model, server and settings as the BF16 row with only the weights swapped (the operator changed nothing
+  else; per-quant route names made a mix-up impossible). No difference from BF16 is significant (Fisher exact,
+  two-sided: functions first attempt p = 0.85, within four p = 0.92; apps 22/96 vs 26/96 p = 0.62, within four
+  58/96 vs 62/96 p = 0.65), and hex functions are identical (2/16, 6/16 within four, under the gate). FP8 was
+  faster: functions in about 14 hours against about 21 for BF16, a median call 4.8 minutes against 7.2. The
+  pattern is the same: stream 56/76 (74%), structured 34/74 (46%), QBE 0/74 (all 291 compile failures QBE); 6 of
+  393 failed function attempts used up the budget. No refusals and no infrastructure errors. On this benchmark,
+  quantising Glimmer to FP8 costs nothing measurable.
 - **Qwen3.8-Flash-Next: 93/224 (42%) first attempt, 170/224 (76%) within four** (finished
   2026-11-22). It is served not on this machine but on the user's two-Spark DGX cluster: vLLM 0.31.0, tensor-parallel
   across both Sparks, NVFP4 weights, MTP x2 speculative decoding, thinking at the template default (xhigh), the

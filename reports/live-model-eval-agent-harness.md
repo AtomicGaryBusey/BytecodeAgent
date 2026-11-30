@@ -37,8 +37,8 @@ From `eval/harness_tables.py`. Function batteries (224 cells):
 
 | Model (harness) | Round 1 (48) | Round 2 (62) | Long (54) | Adversarial (60) | Pass@1 | Within 4 | Mean attempts |
 |---|---|---|---|---|---|---|---|
-| Meta Muse Wonder 1.0 (Muse Code harness) | 48 | 62 | 52 | 60 | **222/224 (99%)** | 224/224 (100%) | 1.01 |
 | Meta Muse Spark 1.3 (Muse Code harness) | 48 | 62 | 52 | 60 | **222/224 (99%)** | 224/224 (100%) | 1.01 |
+| Meta Muse Wonder 1.0 (Muse Code harness) | 48 | 62 | 52 | 60 | **222/224 (99%)** | 224/224 (100%) | 1.01 |
 | Meta Muse Wonder Full 1.0 (Muse Code harness) | 48 | 61 | 54 | 58 | **221/224 (99%)** | 224/224 (100%) | 1.01 |
 | Meta Muse Ember 1.0 (Muse Code harness) | 37 | 46 | 39 | 47 | **169/224 (75%)** | 223/224 (100%) | 1.34 |
 | DeepSeek V4.1 Flash (Vibe harness) | 34 | 47 | 36 | 40 | **157/224 (70%)** | 224/224 (100%) | 1.39 |
@@ -51,8 +51,8 @@ By path, and the app and hex batteries:
 
 | Model (harness) | Stream | Structured | IR (QBE) | Apps, first attempt (96) | Apps within 4 | Hex functions, first / within 4 (16) | Hex programs, first / within 4 (16) |
 |---|---|---|---|---|---|---|---|
-| Meta Muse Wonder 1.0 (Muse Code harness) | 76/76 | 74/74 | 72/74 | 95/96 | 96/96 | 15/16 / 16/16 | 10/16 / 16/16 |
 | Meta Muse Spark 1.3 (Muse Code harness) | 76/76 | 73/74 | 73/74 | 90/96 | 96/96 | 15/16 / 16/16 | 14/16 / 16/16 |
+| Meta Muse Wonder 1.0 (Muse Code harness) | 76/76 | 74/74 | 72/74 | 95/96 | 96/96 | 15/16 / 16/16 | 10/16 / 16/16 |
 | Meta Muse Wonder Full 1.0 (Muse Code harness) | 75/76 | 73/74 | 73/74 | 95/96 | 96/96 | 14/16 / 16/16 | 15/16 / 16/16 |
 | Meta Muse Ember 1.0 (Muse Code harness) | 70/76 | 68/74 | 31/74 | 78/96 | 96/96 | 9/16 / 16/16 | 4/16 / 13/16 |
 | DeepSeek V4.1 Flash (Vibe harness) | 67/76 | 44/74 | 46/74 | 81/96 | 96/96 | 10/16 / 16/16 | 2/16 / 6/16 |
@@ -65,8 +65,8 @@ What the harness added, from each CLI's own record of every scored attempt (all 
 
 | Model (harness) | Scored attempts | CLI versions | Timeouts | Median call | Median input / output tokens | Denied tool attempts | Harness lookups | Guard resamples | Infra retries (not scored) |
 |---|---|---|---|---|---|---|---|---|---|
-| Meta Muse Wonder 1.0 (Muse Code harness) | 363 | muse 1.4.20 ×361, muse 1.4.18 ×2 | 0 | 21 s | 20,668 / 3,329 | none possible (no tools sent) | — | 59 in 59 attempts (16%) | 10 |
 | Meta Muse Spark 1.3 (Muse Code harness) | 366 | muse 1.4.15 ×341, muse 1.4.18 ×25 | 9 | 85 s | 19,691 / 9,971 | none possible (no tools sent) | — | 66 in 66 attempts (18%) | 7 |
+| Meta Muse Wonder 1.0 (Muse Code harness) | 363 | muse 1.4.20 ×361, muse 1.4.18 ×2 | 0 | 21 s | 20,668 / 3,329 | none possible (no tools sent) | — | 59 in 59 attempts (16%) | 10 |
 | Meta Muse Wonder Full 1.0 (Muse Code harness) | 360 | muse 1.4.18 ×344, muse 1.4.20 ×16 | 1 | 39 s | 20,670 / 2,776 | none possible (no tools sent) | — | 66 in 66 attempts (18%) | 13 |
 | Meta Muse Ember 1.0 (Muse Code harness) | 479 | muse 1.4.20 ×474, muse 1.4.18 ×5 | 0 | 16 s | 20,670 / 7,149 | none possible (no tools sent) | — | 96 in 96 attempts (20%) | 6 |
 | DeepSeek V4.1 Flash (Vibe harness) | 504 | vibe 3.1.2 ×504 | 64 | 18 s | 9,188 / 2,864 | 214 in 174 attempts | 70 | — | 0 |

@@ -36,6 +36,8 @@ NEW_NAMES = {
     "MiMo-V2.6-Flash-MOPD": "Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster)",
     "local:vllm:Muse-Glimmer-30B-BF16": "Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster)",
     "Muse-Glimmer-30B-BF16": "Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster)",  # hex tables' key
+    "local:vllm:Muse-Glimmer-30B-FP8": "Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster)",
+    "Muse-Glimmer-30B-FP8": "Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster)",  # hex tables' key
     "local:vllm:ServiceNow-AI/Apriel-1.6-15b-Thinker": "ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local)",
     "ServiceNow-AI/Apriel-1.6-15b-Thinker": "ServiceNow Apriel-1.6-15B-Thinker BF16, token budget (local)",
 }
@@ -65,9 +67,8 @@ IN_PROGRESS = (
     # Codex GPT-6.2 Sol and Astra (user 2026-11-22), Codex 0.171.0
     "smoke-codex-gpt-6.2-sol-20261122", "smoke-codex-gpt-6.2-astra-20261122",  # smoke checks (full runs reported)
     "smoke-mimo-flash-mopd-20261122",  # MiMo-V2.6-Flash-MOPD smoke check (the full benchmark is reported)
-    # Meta Muse Glimmer 30B BF16 on the DGX Spark cluster (user 2026-11-25; live 11-26): FP8 follows
-    "smoke-glimmer-30b-bf16-budget-20261126", "glimmer-30b-bf16-budget-20261126", "hex-glimmer-30b-bf16-budget-20261126",
-    "apps-glimmer-30b-bf16-budget-20261126", "apps-hex-glimmer-30b-bf16-budget-20261126",
+    "smoke-glimmer-30b-bf16-budget-20261126",  # Glimmer BF16 smoke check (the full benchmark is reported; FP8 follows)
+    "smoke-glimmer-30b-fp8-budget-20261128",  # Glimmer FP8 smoke check (the full benchmark is reported)
     # The declared study rerun (user go-ahead 2026-11-25; complete, reported in live-model-eval-declared.md by
     # eval/declared_tables.py): kept here for good so neither arm becomes a hex-table row
     "apps-hex-declared-opus-20261125",
