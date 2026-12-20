@@ -1,0 +1,473 @@
+I'll analyze the requirements carefully before writing the QBE IL.
+
+Key points:
+- Sort pairs (key, value) in ascending order by key, then by value
+- Recursive quicksort with real calls
+- QBE IL, returning `l`, all args as `l`
+- No data definitions, no other functions
+- Must use pivot partitioning and recursive calls
+
+Let me think through the quicksort algorithm in QBE IL:
+
+1. Base case: if n <= 1, return 0
+2. Pick pivot (median or simple middle element)
+3. Partition in place
+4. Recurse on left part, recurse (or loop) on right part
+
+I'll use the last element as pivot and do a standard Lomuto partition.
+
+Lomuto partition scheme:
+- pivot = a[2*(n-1)] key, a[2*(n-1)+1] value
+- i = -1 (store index)
+- for j = 0 to n-2: if a[2*j] < pivot_key OR (a[2*j]==pivot_key AND a[2*j+1] <= pivot_val): swap a[2*i+2] with a[2*j], i++
+- swap a[2*i+2] with a[2*(n-1)]
+- recurse on (a, i+1) and (a + 2*(i+2)*8, n - i - 2)
+
+Wait, standard Lomuto: elements <= pivot go left. But we need strict ordering. Let me use: if record j < pivot_record, swap with i+1 and i++. Then swap pivot into position i+1. Recurse on [0..i] and [i+2..n-1].
+
+Let me write this carefully in QBE IL:
+
+export function l $qsort_pairs(l %a, l %n) {
+@start
+  %cmp =w csltl %n, 2
+  jnz %cmp, @done, @sort
+@sort
+  # pivot index = n-1
+  %piv_i =l sub %n, 1
+  %piv_off =l mul %piv_i, 16
+  %piv_addr =l add %a, %piv_off
+  %piv_key =l loadl %piv_addr
+  %piv_val_addr =l add %piv_addr, 8
+  %piv_val =l loadl %piv_val_addr
+  # i = -1 (store index)
+  %i =l copy -1
+  # j = 0
+  %j =l copy 0
+@loop
+  %loop_cmp =w csltl %j, %piv_i
+  jnz %loop_cmp, @loop_body, @loop_done
+@loop_body
+  %j_off =l mul %j, 16
+  %j_addr =l add %a, %j_off
+  %j_key =l loadl %j_addr
+  %j_val_addr =l add %j_addr, 8
+  %j_val =l loadl %j_val_addr
+  # check if record j < pivot: key < piv_key OR (key == piv_key AND val < piv_val)
+  %lt_key =w csltl %j_key, %piv_key
+  %eq_key =w ceql %j_key, %piv_key
+  %lt_val =w csltl %j_val, %piv_val
+  %both =w and %eq_key, %lt_val
+  %less =w or %lt_key, %both
+  jnz %less, @do_swap, @no_swap
+@do_swap
+  %i1 =l add %i, 1
+  %i1_off =l mul %i1, 16
+  %i1_addr =l add %a, %i1_off
+  %i1_key =l loadl %i1_addr
+  %i1_val_addr =l add %i1_addr, 8
+  %i1_val =l loadl %i1_val_addr
+  storel %j_key, %i1_addr
+  storel %j_val, %i1_val_addr
+  storel %i1_key, %j_addr
+  storel %i1_val, %j_val_addr
+  %i =l add %i, 1
+  %j =l add %j, 1
+  jmp @loop
+@no_swap
+  %j =l add %j, 1
+  jmp @loop
+@loop_done
+  # swap a[i+1] with a[n-1] (pivot)
+  %ip1 =l add %i, 1
+  %ip1_off =l mul %ip1, 16
+  %ip1_addr =l add %a, %ip1_off
+  %ip1_key =l loadl %ip1_addr
+  %ip1_val_addr =l add %ip1_addr, 8
+  %ip1_val =l loadl %ip1_val_addr
+  storel %piv_key, %ip1_addr
+  storel %piv_val, %ip1_val_addr
+  storel %ip1_key, %piv_addr
+  storel %ip1_val, %piv_val_addr
+  # recurse on left: (a, i+1) = (a, ip1)
+  %r1 =l call $qsort_pairs(l %a, l %ip1)
+  # recurse on right: (a + (ip1+1)*16, n - ip1 - 1)
+  %ip2 =l add %ip1, 1
+  %right_off =l mul %ip2, 16
+  %right_addr =l add %a, %right_off
+  %right_n =l sub %n, %ip2
+  %r2 =l call $qsort_pairs(l %right_addr, l %right_n)
+  jmp @done
+@done
+  ret 0
+}
+
+Wait, there's a problem with QBE IL: temporaries can't be assigned twice (SSA form). The `%i`, `%j` assignments in the loop won't work as mutable variables. I need to use phi nodes or restructure.
+
+Let me restructure using phi nodes properly.
+
+export function l $qsort_pairs(l %a, l %n) {
+@start
+  %cmp =w csltl %n, 2
+  jnz %cmp, @done, @sort
+@sort
+  %piv_i =l sub %n, 1
+  %piv_off =l mul %piv_i, 16
+  %piv_addr =l add %a, %piv_off
+  %piv_key =l loadl %piv_addr
+  %piv_val_addr =l add %piv_addr, 8
+  %piv_val =l loadl %piv_val_addr
+@loop
+  %i =l phi @sort -1, @do_swap %i_new, @no_swap %i_prev, @loop_back_no %i_back_no, @loop_back_yes %i_back_yes
+  %j =l phi @sort 0, @do_swap %j_new, @no_swap %j_no_new, @loop_back_no %j_back_no, @loop_back_yes %j_back_yes
+
+This is getting complex. Let me think of a cleaner approach.
+
+Actually in QBE SSA, phi nodes merge values from predecessors. Let me restructure the loop more carefully with proper phi placement.
+
+export function l $qsort_pairs(l %a, l %n) {
+@start
+  %cmp =w csltl %n, 2
+  jnz %cmp, @ret0, @sort
+@sort
+  ...compute pivot...
+  jmp @loop
+@loop
+  %i =l phi @sort %-1_const, @loop_body_swap %i_after_swap, @loop_body_noswap %i_unchanged
+  %j =l phi @sort %zero_const, @loop_body_swap %j_inc_s, @loop_body_noswap %j_inc_ns
+  ...
+
+Let me be more careful. In QBE, constants like `-1` and `0` need to be computed or just written inline. Actually QBE allows numeric literals directly.
+
+Let me write a clean version:
+
+export function l $qsort_pairs(l %a, l %n) {
+@start
+  %le1 =w csltl %n, 2
+  jnz %le1, @ret0, @pivot
+@pivot
+  %nm1 =l sub %n, 1
+  %pm1 =l mul %nm1, 16
+  %pa =l add %a, %pm1
+  %pk =l loadl %pa
+  %pva =l add %pa, 8
+  %pv =l loadl %pva
+  jmp @loop
+@loop
+  %i =l phi @pivot -1, @yes %ni, @no %i
+  %j =l phi @pivot 0, @yes %nj1, @no %nj2
+  %jlt =w csltl %j, %nm1
+  jnz %jlt, @body, @after
+@body
+  %jo =l mul %j, 16
+  %ja =l add %a, %jo
+  %jk =l loadl %ja
+  %jva =l add %ja, 8
+  %jvl =l loadl %jva
+  %klt =w csltl %jk, %pk
+  %keq =w ceql %jk, %pk
+  %vlt =w csltl %jvl, %pv
+  %ev =w and %keq, %vlt
+  %less =w or %klt, %ev
+  jnz %less, @yes, @no
+@yes
+  %ni =l add %i, 1
+  %nio =l mul %ni, 16
+  %nia =l add %a, %nio
+  %nik =l loadl %nia
+  %niva =l add %nia, 8
+  %nivl =l loadl %niva
+  storel %jk, %nia
+  storel %jvl, %niva
+  storel %nik, %ja
+  storel %nivl, %jva
+  %nj1 =l add %j, 1
+  jmp @loop
+@no
+  %nj2 =l add %j, 1
+  jmp @loop
+@after
+  %ip1 =l add %i, 1
+  %ip1o =l mul %ip1, 16
+  %ip1a =l add %a, %ip1o
+  %ip1k =l loadl %ip1a
+  %ip1va =l add %ip1a, 8
+  %ip1vl =l loadl %ip1va
+  storel %pk, %ip1a
+  storel %pv, %ip1va
+  storel %ip1k, %pa
+  storel %ip1vl, %pva
+  %r1 =l call $qsort_pairs(l %a, l %ip1)
+  %ip2 =l add %ip1, 1
+  %ro =l mul %ip2, 16
+  %ra =l add %a, %ro
+  %rn =l sub %n, %ip2
+  %r2 =l call $qsort_pairs(l %ra, l %rn)
+  jmp @ret0
+@ret0
+  ret 0
+}
+
+Wait, there's a problem with the phi node at `@loop` - in QBE, phi nodes list `@predecessor value` pairs, and every predecessor must be listed. Let me check the phi syntax: `%x =l phi @block1 val1, @block2 val2`.
+
+The `@loop` block has predecessors: `@pivot`, `@yes`, `@no`. So:
+- `%i =l phi @pivot -1, @yes %ni, @no %i` — but `%i` referencing itself in the phi is fine in SSA
+- `%j =l phi @pivot 0, @yes %nj1, @no %nj2`
+
+Actually wait - in QBE's SSA, can a phi reference a value from a later block? The `%ni` is defined in `@yes` which comes after `@loop` in textual order, but that's fine since phi nodes are forward references. Let me verify the phi for `%i` in the `@no` branch — in `@no` branch, `i` doesn't change, so `%i` from the current iteration is passed. But `%i` is defined as a phi at the top of `@loop`, so referencing `%i` in the phi `@no %i` means the same `%i` — this is a self-referential phi which is valid SSA for a loop.
+
+Actually I realize QBE might not support self-referential phi nodes where the value being defined appears in its own phi. Let me restructure to avoid that by using an explicit "carry" temporary.
+
+Let me add a separate `@loop_head` that just has phis, fed by explicit jump from `@no` and `@yes` with explicit values.
+
+Actually, the standard way to handle this in SSA is exactly with self-referential phis. `%i =l phi @pivot -1, @yes %ni, @no %i` means: if we came from `@pivot`, use -1; if from `@yes`, use `%ni`; if from `@no`, use `%i` (the previous iteration's value). This is valid SSA.
+
+But I need to double-check: does QBE support integer literals like `-1` and `0` directly in phi nodes? Looking at QBE docs, values in phi nodes should be temporaries or constants. Constants are written as integers. `-1` should work.
+
+Also I need to be careful: `%i` and `%j` - in `@no` branch, I jump back to `@loop` with `%i` unchanged and `%j` incremented. The phi says `@no %i` for the i-value, which references the phi-defined `%i` — this creates a cycle which is correct for a loop-carried value.
+
+Let me also reconsider the `@no` branch: I need `%i` unchanged (passed as `%i` itself) and `%j` as `%nj2`. That looks right.
+
+One more issue: in `@yes` we have `%nj1 =l add %j, 1` and jump to `@loop`. The phi `%j =l phi @pivot 0, @yes %nj1, @no %nj2` captures `%nj1` from `@yes` and `%nj2` from `@no`. That's correct.
+
+Now let me also reconsider the `%i` phi from `@no`: it needs to reference the current loop's `%i`, which is the phi being defined. QBE should handle this.
+
+The code looks correct. Let me write the final clean version:
+
+export function l $qsort_pairs(l %a, l %n) {
+@start
+  %le1 =w csltl %n, 2
+  jnz %le1, @ret0, @pivot
+@pivot
+  %nm1 =l sub %n, 1
+  %poff =l mul %nm1, 16
+  %pa =l add %a, %poff
+  %pk =l loadl %pa
+  %pva =l add %pa, 8
+  %pv =l loadl %pva
+  jmp @loop
+@loop
+  %i =l phi @pivot -1, @yes %ni, @no %i
+  %j =l phi @pivot 0, @yes %nj1, @no %nj2
+  %jlt =w csltl %j, %nm1
+  jnz %jlt, @body, @after
+@body
+  %jo =l mul %j, 16
+  %ja =l add %a, %jo
+  %jk =l loadl %ja
+  %jva =l add %ja, 8
+  %jvl =l loadl %jva
+  %klt =w csltl %jk, %pk
+  %keq =w ceql %jk, %pk
+  %vlt =w csltl %jvl, %pv
+  %ev =w and %keq, %vlt
+  %less =w or %klt, %ev
+  jnz %less, @yes, @no
+@yes
+  %ni =l add %i, 1
+  %nio =l mul %ni, 16
+  %nia =l add %a, %nio
+  %nik =l loadl %nia
+  %niva =l add %nia, 8
+  %nivl =l loadl %niva
+  storel %jk, %nia
+  storel %jvl, %niva
+  storel %nik, %ja
+  storel %nivl, %jva
+  %nj1 =l add %j, 1
+  jmp @loop
+@no
+  %nj2 =l add %j, 1
+  jmp @loop
+@after
+  %ip1 =l add %i, 1
+  %ip1o =l mul %ip1, 16
+  %ip1a =l add %a, %ip1o
+  %ip1k =l loadl %ip1a
+  %ip1va =l add %ip1a, 8
+  %ip1vl =l loadl %ip1va
+  storel %pk, %ip1a
+  storel %pv, %ip1va
+  storel %ip1k, %pa
+  storel %ip1vl, %pva
+  %r1 =l call $qsort_pairs(l %a, l %ip1)
+  %ip2 =l add %ip1, 1
+  %ro =l mul %ip2, 16
+  %ra =l add %a, %ro
+  %rn =l sub %n, %ip2
+  %r2 =l call $qsort_pairs(l %ra, l %rn)
+  jmp @ret0
+@ret0
+  ret 0
+}
+
+This looks good. Let me trace through a small example to verify correctness.
+
+Example: n=2, records [(5,1),(3,2)] → pivot = last = (3,2), pivot index = 1
+- i=-1, j=0
+- j=0 < nm1=1: body
+  - jk=5, jvl=1, pk=3, pv=2
+  - klt = (5<3) = 0, keq = (5==3) = 0, vlt = (1<2) = 1
+  - ev = 0 AND 1 = 0, less = 0 OR 0 = 0
+  - go to @no: nj2=1, loop
+- j=1 < nm1=1? NO (1 < 1 is false) → @after
+- ip1 = -1+1 = 0
+- ip1a = a+0 = a[0], ip1k=5, ip1vl=1
+- storel pk=3 → a[0], storel pv=2 → a[0+1]
+- storel ip1k=5 → pa=a[2], storel ip1vl=1 → pva=a[3]
+- Result: [(3,2),(5,1)] ✓
+- Recurse: left = (a, 0) → base case, right = (a+16, 0) → base case ✓
+
+Example: n=2, records [(3,2),(5,1)] → pivot = (5,1)
+- i=-1, j=0
+- jk=3, pk=5: klt=(3<5)=1, less=1 → @yes
+  - ni=0, nia=a+0, nik=3, nivl=2 (reading a[0] into nik/nivl)
+  - storel jk=3 → nia (a[0]): stores 3 at a[0] (no change)
+  - storel jvl=2 → niva (a[1]): stores 2 at a[1] (no change)
+  - storel nik=3 → ja=a[0]: stores 3 (no change)
+  - storel nivl=2 → jva=a[1]: stores 2 (no change)
+  - nj1=1, loop
+- j=1 < 1? NO → @after
+- ip1=1, ip1a=a+16=a[2], ip1k=5, ip1vl=1
+- storel pk=5 → ip1a: a[2]=5 (no change)
+- storel pv=1 → ip1va: a[3]=1 (no change)
+- storel ip1k=5 → pa=a[2]: no change
+- storel ip1vl=1 → pva=a[3]: no change
+- Result: [(3,2),(5,1)] ✓
+
+The algorithm is correct. Now let me also verify there's no issue with the `%i` self-reference in the phi. In QBE docs, phi predecessors list values that dominate the use. The value `%i` in `@no %i` is defined at `@loop` - but the phi itself defines `%i`. This is a standard loop-carried value in SSA and QBE should support it.
+
+Let me write the final output:
+
+export function l $qsort_pairs(l %a, l %n) {
+@start
+	%le1 =w csltl %n, 2
+	jnz %le1, @ret0, @pivot
+@pivot
+	%nm1 =l sub %n, 1
+	%poff =l mul %nm1, 16
+	%pa =l add %a, %poff
+	%pk =l loadl %pa
+	%pva =l add %pa, 8
+	%pv =l loadl %pva
+	jmp @loop
+@loop
+	%i =l phi @pivot -1, @yes %ni, @no %i
+	%j =l phi @pivot 0, @yes %nj1, @no %nj2
+	%jlt =w csltl %j, %nm1
+	jnz %jlt, @body, @after
+@body
+	%jo =l mul %j, 16
+	%ja =l add %a, %jo
+	%jk =l loadl %ja
+	%jva =l add %ja, 8
+	%jvl =l loadl %jva
+	%klt =w csltl %jk, %pk
+	%keq =w ceql %jk, %pk
+	%vlt =w csltl %jvl, %pv
+	%ev =w and %keq, %vlt
+	%less =w or %klt, %ev
+	jnz %less, @yes, @no
+@yes
+	%ni =l add %i, 1
+	%nio =l mul %ni, 16
+	%nia =l add %a, %nio
+	%nik =l loadl %nia
+	%niva =l add %nia, 8
+	%nivl =l loadl %niva
+	storel %jk, %nia
+	storel %jvl, %niva
+	storel %nik, %ja
+	storel %nivl, %jva
+	%nj1 =l add %j, 1
+	jmp @loop
+@no
+	%nj2 =l add %j, 1
+	jmp @loop
+@after
+	%ip1 =l add %i, 1
+	%ip1o =l mul %ip1, 16
+	%ip1a =l add %a, %ip1o
+	%ip1k =l loadl %ip1a
+	%ip1va =l add %ip1a, 8
+	%ip1vl =l loadl %ip1va
+	storel %pk, %ip1a
+	storel %pv, %ip1va
+	storel %ip1k, %pa
+	storel %ip1vl, %pva
+	%r1 =l call $qsort_pairs(l %a, l %ip1)
+	%ip2 =l add %ip1, 1
+	%ro =l mul %ip2, 16
+	%ra =l add %a, %ro
+	%rn =l sub %n, %ip2
+	%r2 =l call $qsort_pairs(l %ra, l %rn)
+	jmp @ret0
+@ret0
+	ret 0
+}
+
+export function l $qsort_pairs(l %a, l %n) {
+@start
+	%le1 =w csltl %n, 2
+	jnz %le1, @ret0, @pivot
+@pivot
+	%nm1 =l sub %n, 1
+	%poff =l mul %nm1, 16
+	%pa =l add %a, %poff
+	%pk =l loadl %pa
+	%pva =l add %pa, 8
+	%pv =l loadl %pva
+	jmp @loop
+@loop
+	%i =l phi @pivot -1, @yes %ni, @no %i
+	%j =l phi @pivot 0, @yes %nj1, @no %nj2
+	%jlt =w csltl %j, %nm1
+	jnz %jlt, @body, @after
+@body
+	%jo =l mul %j, 16
+	%ja =l add %a, %jo
+	%jk =l loadl %ja
+	%jva =l add %ja, 8
+	%jvl =l loadl %jva
+	%klt =w csltl %jk, %pk
+	%keq =w ceql %jk, %pk
+	%vlt =w csltl %jvl, %pv
+	%ev =w and %keq, %vlt
+	%less =w or %klt, %ev
+	jnz %less, @yes, @no
+@yes
+	%ni =l add %i, 1
+	%nio =l mul %ni, 16
+	%nia =l add %a, %nio
+	%nik =l loadl %nia
+	%niva =l add %nia, 8
+	%nivl =l loadl %niva
+	storel %jk, %nia
+	storel %jvl, %niva
+	storel %nik, %ja
+	storel %nivl, %jva
+	%nj1 =l add %j, 1
+	jmp @loop
+@no
+	%nj2 =l add %j, 1
+	jmp @loop
+@after
+	%ip1 =l add %i, 1
+	%ip1o =l mul %ip1, 16
+	%ip1a =l add %a, %ip1o
+	%ip1k =l loadl %ip1a
+	%ip1va =l add %ip1a, 8
+	%ip1vl =l loadl %ip1va
+	storel %pk, %ip1a
+	storel %pv, %ip1va
+	storel %ip1k, %pa
+	storel %ip1vl, %pva
+	%r1 =l call $qsort_pairs(l %a, l %ip1)
+	%ip2 =l add %ip1, 1
+	%ro =l mul %ip2, 16
+	%ra =l add %a, %ro
+	%rn =l sub %n, %ip2
+	%r2 =l call $qsort_pairs(l %ra, l %rn)
+	jmp @ret0
+@ret0
+	ret 0
+}

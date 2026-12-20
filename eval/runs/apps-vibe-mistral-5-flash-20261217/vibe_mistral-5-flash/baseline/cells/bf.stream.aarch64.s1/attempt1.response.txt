@@ -1,0 +1,297 @@
+// bf -- Brainfuck interpreter for AArch64 (ARMv8-A) Linux.
+// Static executable, no libc / no crt: _start is the entry point and every
+// system call is issued directly with svc #0 (read=63, write=64, exit=93).
+//
+// stdin : program bytes, then the first '!' (0x21), then the program's input.
+// stdout: exactly the bytes emitted by the '.' command.
+//
+// Machine: 30000 byte cells (tape, zeroed), data pointer at cell 0.
+// Brackets are validated before running; unbalanced -> no output, exit 1.
+// A '!' sentinel byte is stored just past the end of the program; the dispatch
+// map sends it to the halt handler, so the run loop needs no end check.
+
+        .text
+        .globl _start
+_start:
+        // ---- read all of stdin into inbuf ----
+        // x18 = inbuf base, x19 = write cursor, x16 = read limit
+        adrp x18, inbuf
+        add  x18, x18, :lo12:inbuf
+        mov  x19, x18
+        adrp x16, inbuf_limit
+        add  x16, x16, :lo12:inbuf_limit
+read_loop:
+        cmp  x19, x16
+        b.hs read_done
+        mov  x0, #0                  // fd = 0 (stdin)
+        mov  x1, x19                 // buf
+        sub  x2, x16, x19            // count
+        mov  x8, #63                 // read
+        svc  #0
+        cmp  x0, #0
+        b.le read_done               // 0 = EOF, negative = error
+        add  x19, x19, x0
+        b    read_loop
+read_done:
+        // x19 = one past the last byte read
+        // ---- split at the first '!' ----
+        // x29 = prog_end, x24 = input cursor, x25 = input end
+        mov  x0, x18
+        mov  x1, x19
+find_bang:
+        cmp  x0, x1
+        b.hs no_bang
+        ldrb w2, [x0], #1
+        cmp  w2, #0x21
+        b.eq found_bang
+        b    find_bang
+found_bang:
+        sub  x29, x0, #1             // address of the '!'
+        mov  x24, x0                 // input starts after '!'
+        mov  x25, x1
+        b    parts_ready
+no_bang:
+        mov  x29, x1                 // whole input is the program
+        mov  x24, x1                 // input is empty
+        mov  x25, x1
+parts_ready:
+        mov  w0, #0x21
+        strb w0, [x29]               // sentinel: map['!'] = halt slot
+        // ---- bracket check + match table ----
+        // x28 = match_tab, x15 = stack base, x16 = stack top,
+        // x14 = stack limit, x19 = scan cursor
+        adrp x28, match_tab
+        add  x28, x28, :lo12:match_tab
+        adrp x15, bstack
+        add  x15, x15, :lo12:bstack
+        mov  x16, x15
+        adrp x14, bstack_end
+        add  x14, x14, :lo12:bstack_end
+        mov  x19, x18
+validate_loop:
+        cmp  x19, x29
+        b.hs validate_done
+        ldrb w0, [x19], #1
+        cmp  w0, #0x5B               // '['
+        b.eq v_open
+        cmp  w0, #0x5D               // ']'
+        b.eq v_close
+        b    validate_loop
+v_open:
+        cmp  x16, x14
+        b.hs unbalanced              // nesting too deep
+        sub  x0, x19, x18
+        sub  x0, x0, #1              // offset of '['
+        str  w0, [x16], #4
+        b    validate_loop
+v_close:
+        cmp  x16, x15
+        b.ls unbalanced              // ']' with no open '['
+        sub  x16, x16, #4
+        ldr  w1, [x16]               // offset of matching '['
+        sub  x0, x19, x18
+        sub  x0, x0, #1              // offset of ']'
+        str  w0, [x28, x1, lsl #2]   // match[open]  = close
+        str  w1, [x28, x0, lsl #2]   // match[close] = open
+        b    validate_loop
+validate_done:
+        cmp  x16, x15
+        b.ne unbalanced              // unclosed '[' left over
+        // ---- set up the machine ----
+        adrp x20, map_table
+        add  x20, x20, :lo12:map_table
+        adrp x21, h_right
+        add  x21, x21, :lo12:h_right
+        sub  x21, x21, #128          // handler base = slot 0 address
+        adrp x22, tape
+        add  x22, x22, :lo12:tape
+        mov  x23, x22                // data pointer -> cell 0
+        adrp x17, outbuf
+        add  x17, x17, :lo12:outbuf
+        mov  x26, x17                // output cursor
+        adrp x27, outbuf_limit
+        add  x27, x27, :lo12:outbuf_limit
+        mov  x19, x18                // instruction pointer
+        b    loop
+        // ---- main dispatch loop ----
+        // x19 = IP, x20 = map_table, x21 = handler base (slot size 128)
+loop:
+        ldrb w0, [x19], #1           // next program byte
+        ldrb w0, [x20, x0]           // -> handler slot (0 = comment)
+        cbz  w0, loop
+        lsl  w0, w0, #7              // slot * 128
+        add  x1, x21, x0
+        br   x1
+
+        .balign 128
+h_right:                             // slot 1: '>'
+        add  x23, x23, #1
+        b    loop
+
+        .balign 128
+h_left:                              // slot 2: '<'
+        sub  x23, x23, #1
+        b    loop
+
+        .balign 128
+h_plus:                              // slot 3: '+'
+        ldrb w0, [x23]
+        add  w0, w0, #1
+        strb w0, [x23]
+        b    loop
+
+        .balign 128
+h_minus:                             // slot 4: '-'
+        ldrb w0, [x23]
+        sub  w0, w0, #1
+        strb w0, [x23]
+        b    loop
+
+        .balign 128
+h_dot:                               // slot 5: '.'
+        ldrb w0, [x23]
+        strb w0, [x26], #1
+        cmp  x26, x27
+        b.eq h_dot_full
+        b    loop
+h_dot_full:
+        mov  x1, x17
+        sub  x2, x26, x17
+h_dot_flush:
+        cbz  x2, h_dot_done
+        mov  x0, #1                  // fd = 1 (stdout)
+        mov  x8, #64                 // write
+        svc  #0
+        cmp  x0, #0
+        b.le h_dot_done
+        add  x1, x1, x0
+        sub  x2, x2, x0
+        b    h_dot_flush
+h_dot_done:
+        mov  x26, x17
+        b    loop
+
+        .balign 128
+h_comma:                             // slot 6: ','
+        cmp  x24, x25
+        b.hs h_comma_zero            // input exhausted -> store 0
+        ldrb w0, [x24], #1
+        strb w0, [x23]
+        b    loop
+h_comma_zero:
+        strb wzr, [x23]
+        b    loop
+
+        .balign 128
+h_open:                              // slot 7: '['
+        ldrb w0, [x23]
+        cbnz w0, loop                // cell != 0 -> continue
+        sub  x0, x19, x18
+        sub  x0, x0, #1              // offset of '['
+        ldr  w1, [x28, x0, lsl #2]   // offset of matching ']'
+        add  x19, x18, x1
+        add  x19, x19, #1            // IP = just after ']'
+        b    loop
+
+        .balign 128
+h_close:                             // slot 8: ']'
+        ldrb w0, [x23]
+        cbz  w0, loop                // cell == 0 -> continue
+        sub  x0, x19, x18
+        sub  x0, x0, #1              // offset of ']'
+        ldr  w1, [x28, x0, lsl #2]   // offset of matching '['
+        add  x19, x18, x1
+        add  x19, x19, #1            // IP = just after '['
+        b    loop
+
+        .balign 128
+h_halt:                              // slot 9: sentinel '!' = end of program
+        mov  x1, x17
+        sub  x2, x26, x17
+h_halt_flush:
+        cbz  x2, h_halt_exit
+        mov  x0, #1                  // fd = 1 (stdout)
+        mov  x8, #64                 // write
+        svc  #0
+        cmp  x0, #0
+        b.le h_halt_exit
+        add  x1, x1, x0
+        sub  x2, x2, x0
+        b    h_halt_flush
+h_halt_exit:
+        mov  x0, #0                  // status 0
+        mov  x8, #93                 // exit
+        svc  #0
+h_halt_spin:
+        b    h_halt_spin
+
+unbalanced:                          // bad brackets: no output, exit 1
+        mov  x0, #1
+        mov  x8, #93                 // exit
+        svc  #0
+unbalanced_spin:
+        b    unbalanced_spin
+
+        // ---- read-only data: program byte -> handler slot ----
+        .section .rodata
+        .balign 16
+map_table:
+        // 0x00-0x0F
+        .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        // 0x10-0x1F
+        .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        // 0x20-0x2F: '!'=>9 (halt), '+'=>3, ','=>6, '-'=>4, '.'=>5
+        .byte 0,9,0,0,0,0,0,0,0,0,0,3,6,4,5,0
+        // 0x30-0x3F: '<'=>2, '>'=>1
+        .byte 0,0,0,0,0,0,0,0,0,0,0,0,2,0,1,0
+        // 0x40-0x4F
+        .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        // 0x50-0x5F: '['=>7, ']'=>8
+        .byte 0,0,0,0,0,0,0,0,0,0,0,7,0,8,0,0
+        // 0x60-0x6F
+        .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        // 0x70-0x7F
+        .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        // 0x80-0x8F
+        .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        // 0x90-0x9F
+        .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        // 0xA0-0xAF
+        .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        // 0xB0-0xBF
+        .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        // 0xC0-0xCF
+        .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        // 0xD0-0xDF
+        .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        // 0xE0-0xEF
+        .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        // 0xF0-0xFF
+        .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+
+        // ---- zero-initialised working storage ----
+        .bss
+        .balign 16
+inbuf:                               // whole of stdin (plus sentinel slack)
+        .zero 131071
+inbuf_limit:                         // read limit; one byte left for sentinel
+        .zero 1
+
+        .balign 16
+match_tab:                           // u32 match offset per program byte
+        .zero 524288
+
+        .balign 16
+bstack:                              // u32 stack of open '[' offsets
+        .zero 16384
+bstack_end:
+
+        .balign 16
+tape:                                // 30000 byte cells, all zero
+        .zero 30000
+
+        .balign 16
+outbuf:                              // buffered '.' output
+        .zero 65536
+outbuf_limit:                        // flush threshold
+        .zero 64

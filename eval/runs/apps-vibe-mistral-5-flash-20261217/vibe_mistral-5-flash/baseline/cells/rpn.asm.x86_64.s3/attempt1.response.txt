@@ -1,0 +1,287 @@
+.globl _start
+
+.section .rodata
+errmsg:
+    .byte 0x65, 0x72, 0x72, 0x6f, 0x72, 0x0a
+int64min:
+    .quad 0x8000000000000000
+
+.bss
+.balign 8
+inbuf:
+    .zero 131072
+inbuf_end:
+
+.balign 8
+stackbase:
+    .zero 262144
+stackend:
+
+.balign 8
+outbuf:
+    .zero 32
+
+.text
+_start:
+# read all of stdin into inbuf
+# r12 = write cursor, r15 = end of buffer
+    lea r12, [rip + inbuf]
+    lea r15, [rip + inbuf_end]
+read_loop:
+    cmp r12, r15
+    jae read_done
+    xor eax, eax
+    xor edi, edi
+    mov rsi, r12
+    mov rdx, r15
+    sub rdx, r12
+    syscall
+    test rax, rax
+    jle read_done
+    add r12, rax
+    jmp read_loop
+read_done:
+# r12 = end of input, r13 = start of current line
+    lea r13, [rip + inbuf]
+line_loop:
+    cmp r13, r12
+    jae all_done
+    mov rbx, r13
+find_nl:
+    cmp rbx, r12
+    jae no_nl
+    cmp byte ptr [rbx], 0x0a
+    je have_nl
+    inc rbx
+    jmp find_nl
+have_nl:
+    lea rbp, [rbx + 1]
+    jmp process_line
+no_nl:
+    mov rbp, r12
+process_line:
+# line is [r13, rbx), next line starts at rbp
+    mov r14, r13
+    lea r10, [rip + stackbase]
+    lea r15, [rip + stackend]
+token_loop:
+    cmp r14, rbx
+    jae tokens_done
+    movzx eax, byte ptr [r14]
+    cmp al, 0x20
+    je skip_sep
+    cmp al, 0x09
+    je skip_sep
+    jmp token_begin
+skip_sep:
+    inc r14
+    jmp token_loop
+token_begin:
+    mov rcx, r14
+find_tok_end:
+    cmp rcx, rbx
+    jae tok_have_end
+    movzx eax, byte ptr [rcx]
+    cmp al, 0x20
+    je tok_have_end
+    cmp al, 0x09
+    je tok_have_end
+    inc rcx
+    jmp find_tok_end
+tok_have_end:
+# token is [r14, rcx); rcx stays intact until next_token
+    mov rdx, rcx
+    sub rdx, r14
+    cmp rdx, 1
+    ja tok_long
+# length 1: operator or single digit
+    movzx eax, byte ptr [r14]
+    cmp al, 0x2b
+    je do_operator
+    cmp al, 0x2d
+    je do_operator
+    cmp al, 0x2a
+    je do_operator
+    cmp al, 0x2f
+    je do_operator
+    cmp al, 0x25
+    je do_operator
+    sub eax, 0x30
+    cmp eax, 9
+    ja line_error
+    cmp r10, r15
+    jae line_error
+    mov qword ptr [r10], rax
+    add r10, 8
+    jmp next_token
+tok_long:
+# length >= 2: must be optional '-' plus 1..18 digits
+    mov rsi, r14
+    mov rdi, rdx
+    cmp byte ptr [rsi], 0x2d
+    jne tok_nosign
+    inc rsi
+    dec rdi
+tok_nosign:
+    cmp rdi, 1
+    jb line_error
+    cmp rdi, 18
+    ja line_error
+    xor eax, eax
+    mov r8, rsi
+    mov r9, rdi
+tok_digitloop:
+    movzx edx, byte ptr [r8]
+    sub edx, 0x30
+    cmp edx, 9
+    ja line_error
+    imul rax, rax, 10
+    add rax, rdx
+    inc r8
+    dec r9
+    jnz tok_digitloop
+    cmp byte ptr [r14], 0x2d
+    jne tok_pos
+    neg rax
+tok_pos:
+    cmp r10, r15
+    jae line_error
+    mov qword ptr [r10], rax
+    add r10, 8
+    jmp next_token
+next_token:
+    mov r14, rcx
+    jmp token_loop
+do_operator:
+# operator char at [r14]; need at least two values on stack
+    movzx eax, byte ptr [r14]
+    lea rdx, [rip + stackbase]
+    mov rsi, r10
+    sub rsi, rdx
+    cmp rsi, 16
+    jb line_error
+    mov r8, qword ptr [r10 - 8]
+    mov r9, qword ptr [r10 - 16]
+    sub r10, 16
+    cmp al, 0x2b
+    je op_add
+    cmp al, 0x2d
+    je op_sub
+    cmp al, 0x2a
+    je op_mul
+    cmp al, 0x2f
+    je op_div
+    jmp op_mod
+op_add:
+    add r9, r8
+    mov qword ptr [r10], r9
+    add r10, 8
+    jmp next_token
+op_sub:
+    sub r9, r8
+    mov qword ptr [r10], r9
+    add r10, 8
+    jmp next_token
+op_mul:
+    imul r9, r8
+    mov qword ptr [r10], r9
+    add r10, 8
+    jmp next_token
+op_div:
+    test r8, r8
+    jz line_error
+    cmp r8, -1
+    jne op_div_go
+    cmp r9, qword ptr [rip + int64min]
+    je line_error
+op_div_go:
+    mov rax, r9
+    cqo
+    idiv r8
+    mov qword ptr [r10], rax
+    add r10, 8
+    jmp next_token
+op_mod:
+    test r8, r8
+    jz line_error
+    cmp r8, -1
+    jne op_mod_go
+    cmp r9, qword ptr [rip + int64min]
+    je line_error
+op_mod_go:
+    mov rax, r9
+    cqo
+    idiv r8
+    mov qword ptr [r10], rdx
+    add r10, 8
+    jmp next_token
+tokens_done:
+# stack must hold exactly one value
+    lea rax, [rip + stackbase]
+    mov rdx, r10
+    sub rdx, rax
+    cmp rdx, 8
+    jne line_error
+    mov rax, qword ptr [r10 - 8]
+    call print_int
+    mov r13, rbp
+    jmp line_loop
+line_error:
+    lea rsi, [rip + errmsg]
+    mov edx, 6
+    call write_all
+    mov r13, rbp
+    jmp line_loop
+all_done:
+    mov eax, 60
+    xor edi, edi
+    syscall
+    ud2
+# print_int: rax = signed 64-bit value, print decimal plus newline on fd 1
+print_int:
+    lea rsi, [rip + outbuf]
+    add rsi, 31
+    mov byte ptr [rsi], 0x0a
+    dec rsi
+    mov r8, rax
+    xor r9d, r9d
+    test r8, r8
+    jns pi_nonneg
+    mov r9d, 1
+    neg r8
+pi_nonneg:
+    mov rax, r8
+    mov ecx, 10
+pi_digitloop:
+    xor edx, edx
+    div rcx
+    add dl, 0x30
+    mov byte ptr [rsi], dl
+    dec rsi
+    test rax, rax
+    jnz pi_digitloop
+    test r9d, r9d
+    jz pi_nosign
+    mov byte ptr [rsi], 0x2d
+    dec rsi
+pi_nosign:
+    inc rsi
+    lea rdx, [rip + outbuf]
+    add rdx, 32
+    sub rdx, rsi
+    jmp write_all
+# write_all: rsi = buffer, rdx = count, write everything to fd 1
+write_all:
+    test rdx, rdx
+    jz wa_done
+wa_loop:
+    mov eax, 1
+    mov edi, 1
+    syscall
+    test rax, rax
+    jle wa_done
+    add rsi, rax
+    sub rdx, rax
+    jnz wa_loop
+wa_done:
+    ret

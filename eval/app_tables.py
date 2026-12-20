@@ -12,7 +12,7 @@ from model_names import NEW_NAMES, in_progress  # noqa: E402
 
 recs = {}
 for f in sorted(glob.glob("eval/runs/apps-*/*/baseline/results.jsonl") + glob.glob("eval/runs/kolibri-budget-apps-*/*/baseline/results.jsonl")):
-    if "/vibe_" in f or "/muse_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
+    if "/vibe_" in f or "/muse_" in f or "/bob_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
         continue
     if "smoke" in f or in_progress(f):
         continue
@@ -30,6 +30,8 @@ for f in sorted(glob.glob("eval/runs/apps-*/*/baseline/results.jsonl") + glob.gl
             label = "local:" + (r.get("model") or subj[6:]) + ("" if think is None else "@think" if think else "@nothink")
         elif subj.startswith("vllm_"):  # vLLM-served open-weight models sit with the local ones
             label = "local:vllm:" + (r.get("model") or subj[5:])
+        elif subj.startswith("llamacpp_"):  # llama-server GGUF models (the 32 GB Mac study's own table)
+            label = "local:llamacpp:" + (r.get("model") or subj[9:])
         else:
             label = subj
         recs[(label, r["cell"])] = r

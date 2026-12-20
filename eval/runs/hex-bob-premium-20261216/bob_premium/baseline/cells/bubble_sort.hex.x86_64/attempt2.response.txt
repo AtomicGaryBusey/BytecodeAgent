@@ -1,0 +1,210 @@
+The disassembly shows two bugs:
+
+1. `lea r8, [rbx + r12*8]` encoded as `4f 8d 04 e3` decodes as `lea r8, [r11 + r12*8]` — wrong base register encoding.
+2. `mov r9, [r8]` encoded as `4c 8b 08` decodes as `mov r9, [rax]` — wrong register.
+
+The REX prefix encoding was off. Let me fix by using different registers to avoid encoding ambiguities. I'll compute the address differently: use `r8` as j*8 offset, then add `rbx`.
+
+Also the `jle` for n<=1 jumps to offset `+0x3b` which lands at `pop rbp` (after popping r12), not at the separate ret — that's wrong for n=0 case (no pushes done yet). Fix by putting the early-exit ret before the pushes, or adjust the jump.
+
+Let me rewrite cleanly using simpler register choices and hand-encode carefully.
+
+48 85 f6                    ; test rsi, rsi
+7e 2f                       ; jle +47 -> early ret
+53                          ; push rbx
+55                          ; push rbp
+41 54                       ; push r12
+48 89 fb                    ; mov rbx, rdi       ; rbx = a
+48 8d 6e ff                 ; lea rbp, [rsi-1]   ; rbp = n-1 (outer i)
+; outer_top (offset 0x11):
+4d 31 e4                    ; xor r12, r12       ; r12 = j = 0
+; inner_top (offset 0x14):
+4c 39 e5                    ; cmp rbp, r12       ; cmp i, j
+7e 1a                       ; jle +26 -> inner_done (offset 0x30)
+48 89 d8                    ; mov rax, rbx       ; rax = a
+4e 8d 04 e0                 ; lea r8, [rax + r12*8]  ; r8 = &a[j]  -- uses rax base
+4c 8b 08                    ; mov r9, [rax]      ; BUG still - use r8 not rax
+; Use plain rax-based loads instead
+48 8b 00                    ; mov rax, [rax]  -- no, need address in reg
+
+Let me think more carefully and just use `rax` for the address:
+
+48 85 f6                    ; test rsi, rsi
+7e 2b                       ; jle -> early ret
+53                          ; push rbx
+55                          ; push rbp
+48 89 fb                    ; mov rbx, rdi
+48 8d 6e ff                 ; lea rbp, [rsi-1]
+4d 31 e4                    ; xor r12, r12
+4c 39 e5                    ; cmp rbp, r12
+7e 1a                       ; jle -> inner_done
+48 8d 04 eb                 ; lea rax, [rbx + rbp*8] -- no, need j not i
+
+Let me just carefully encode using `rcx` for j and avoid REX.X/REX.B pitfalls by using `lea rax, [rbx + rcx*8]`:
+
+48 85 f6                    ; test rsi, rsi
+7e 29                       ; jle +41 -> early_ret
+53                          ; push rbx
+55                          ; push rbp
+48 89 fb                    ; mov rbx, rdi        ; rbx = a
+48 8d 6e ff                 ; lea rbp, [rsi-1]    ; rbp = n-1
+31 c9                       ; xor ecx, ecx        ; rcx = j = 0 (outer_top at +0x11)
+48 39 e9                    ; cmp rcx, rbp        ; j < i? (inner_top at +0x13)
+7d 17                       ; jge +23 -> inner_done
+48 8d 04 cb                 ; lea rax, [rbx + rcx*8]  ; rax = &a[j]
+48 8b 10                    ; mov rdx, [rax]      ; rdx = a[j]
+48 8b 48 08                 ; mov rcx_save ... 
+
+`rcx` is used as j index but `mov rcx, [rax+8]` would clobber j. Use `rsi` (clobberable) for temp:
+
+48 85 f6                    ; test rsi, rsi
+7e 2c                       ; jle +44 -> early_ret
+53                          ; push rbx
+55                          ; push rbp
+48 89 fb                    ; mov rbx, rdi
+48 8d 6e ff                 ; lea rbp, [rsi-1]
+31 ed                       ; xor ebp... no, rbp is i
+
+Use `r8` for i, `r9` for j, plain `rax`/`rdx`/`rcx` for loads:
+
+48 85 f6                    ; test rsi, rsi
+7e 2b                       ; jle -> early_ret (+43)
+53                          ; push rbx
+41 54                       ; push r12
+41 55                       ; push r13
+48 89 fb                    ; mov rbx, rdi
+4c 8d 66 ff                 ; lea r12, [rsi-1]    ; r12 = i
+4d 31 ed                    ; xor r13, r13        ; r13 = j  (outer_top)
+4d 39 e5                    ; cmp r13, r12        ; j < i?  (inner_top)
+7d 18                       ; jge -> inner_done
+48 8d 04 eb                 ; lea rax, [rbx + rbp*... 
+
+This keeps getting tangled. Let me just use `rax` as address scratch, `rdx`/`rcx` as value temporaries, `r8` as i, `r9` as j:
+
+Carefully encode each instruction with correct REX:
+
+- `lea rax, [rbx + r9*8]`: base=rbx(3), index=r9(9=1,001) → REX.X=1, ModRM=0x04, SIB: scale=3(8x), index=001, base=011 → SIB=0b11_001_011=0xCB; opcode 48+REX.X=4A, but need REX.W too: REX=0100_1010=0x4A. `4a 8d 04 cb`
+
+Let me verify: REX = 0100 W R X B. W=1(64bit), R=0(rax<8), X=1(r9 index needs ext), B=0(rbx<8) → 0100_1010 = 0x4A. ModRM for `[sib]` with no disp: mod=00, reg=000(rax), rm=100(SIB) → 0x04. SIB: scale=11(8), index=001(r9 low bits), base=011(rbx) → 0b11_001_011 = 0xCB. So `4a 8d 04 cb` ✓
+
+48 85 f6                    ; test rsi, rsi
+7e 2d                       ; jle +45 -> early_ret
+53                          ; push rbx
+41 50                       ; push r8
+41 51                       ; push r9
+48 89 fb                    ; mov rbx, rdi         ; rbx = a
+4c 8d 46 ff                 ; lea r8, [rsi-1]      ; r8 = i = n-1
+; outer_top (offset 0x11):
+4d 31 c9                    ; xor r9, r9           ; r9 = j = 0
+; inner_top (offset 0x14):
+4d 39 c1                    ; cmp r9, r8           ; j vs i
+7d 16                       ; jge +22 -> inner_done (offset 0x2c)
+4a 8d 04 cb                 ; lea rax, [rbx + r9*8] ; rax = &a[j]
+48 8b 10                    ; mov rdx, [rax]       ; rdx = a[j]
+48 8b 48 08                 ; mov rcx, [rax+8]     ; rcx = a[j+1]
+48 39 ca                    ; cmp rdx, rcx         ; a[j] vs a[j+1]
+7e 06                       ; jle +6 -> no_swap
+48 89 08                    ; mov [rax], rcx       ; a[j] = a[j+1]
+48 89 50 08                 ; mov [rax+8], rdx     ; a[j+1] = a[j]
+; no_swap (offset 0x2a):
+49 ff c1                    ; inc r9               ; j++
+eb e6                       ; jmp -26 -> inner_top (offset 0x14)
+; inner_done (offset 0x2e... let me count):
+
+Let me count bytes from offset 0:
+- `48 85 f6` = 3 bytes → offset 0x03
+- `7e 2d` = 2 → 0x05
+- `53` = 1 → 0x06
+- `41 50` = 2 → 0x08
+- `41 51` = 2 → 0x0a
+- `48 89 fb` = 3 → 0x0d
+- `4c 8d 46 ff` = 4 → 0x11  ← outer_top
+- `4d 31 c9` = 3 → 0x14  ← also outer_top (xor r9)... wait i want outer_top to be the xor
+
+Actually `lea r8, [rsi-1]` only runs once. outer_top should be `xor r9, r9`.
+
+- offset 0x00: `48 85 f6` (3) → 0x03
+- offset 0x03: `7e 2d` (2) → 0x05  [jle target TBD]
+- offset 0x05: `53` (1) → 0x06
+- offset 0x06: `41 50` (2) → 0x08
+- offset 0x08: `41 51` (2) → 0x0a
+- offset 0x0a: `48 89 fb` (3) → 0x0d
+- offset 0x0d: `4c 8d 46 ff` (4) → 0x11
+- offset 0x11: `4d 31 c9` (3) → 0x14  ← outer_top
+- offset 0x14: `4d 39 c1` (3) → 0x17  ← inner_top
+- offset 0x17: `7d 16` (2) → 0x19  [jge -> inner_done]
+- offset 0x19: `4a 8d 04 cb` (4) → 0x1d
+- offset 0x1d: `48 8b 10` (3) → 0x20
+- offset 0x20: `48 8b 48 08` (4) → 0x24
+- offset 0x24: `48 39 ca` (3) → 0x27
+- offset 0x27: `7e 06` (2) → 0x29  [jle -> no_swap]
+- offset 0x29: `48 89 08` (3) → 0x2c
+- offset 0x2c: `48 89 50 08` (4) → 0x30  ← no_swap (jle target)
+- offset 0x30: `49 ff c1` (3) → 0x33
+- offset 0x33: `eb e5` (2) → 0x35  [jmp -> inner_top at 0x14; disp = 0x14 - 0x35 = -0x21 = 0xe5... wait: from end of jmp (0x35) to target (0x14): 0x14 - 0x35 = -0x21 = 0xdf] Hmm: -0x21 = -33, as signed byte = 0xdf? -33 = 0xDF. So `eb df`.
+
+Wait: `jle +6` at offset 0x27, end of instruction at 0x29, target 0x29+6=0x2f. But no_swap should be at 0x30. Off by one. Let me recount:
+
+- offset 0x29: `48 89 08` (3) → ends at 0x2c
+- offset 0x2c: `48 89 50 08` (4) → ends at 0x30
+
+no_swap should skip the two swap instructions (3+4=7 bytes). `jle +7` → disp=0x07, end of jle is 0x29, target = 0x29+7=0x30 ✓. So `7e 07`.
+
+- inner_done: offset 0x30... no wait, after inc r9 and jmp:
+- offset 0x30: `49 ff c1` (3) → 0x33
+- offset 0x33: `eb df` (2) → 0x35  [jmp to 0x14: disp = 0x14-0x35 = -33 = 0xDF ✓]
+- offset 0x35: inner_done: `49 ff c8` dec r8 (3) → 0x38
+- offset 0x38: `4d 85 c0` test r8, r8 (3) → 0x3b... or use `jg` back to outer_top
+
+Actually for outer loop: dec r8, if r8 > 0 jmp to outer_top (0x11):
+- offset 0x35: `49 ff c8` (3) → 0x38
+- offset 0x38: `7f d7` jg → disp = 0x11 - 0x3a = -0x29 = 0xD7. End of jg is 0x3a, target 0x11: 0x11-0x3a = -0x29 = 0xD7 ✓
+
+- offset 0x3a: `41 59` pop r9 (2) → 0x3c
+- offset 0x3c: `41 58` pop r8 (2) → 0x3e
+- offset 0x3e: `5b` pop rbx (1) → 0x3f
+- offset 0x3f: `48 31 c0` xor rax, rax (3) → 0x42
+- offset 0x42: `c3` ret (1) → 0x43
+- offset 0x43: early_ret: `48 31 c0` (3) → 0x46
+- offset 0x46: `c3` ret
+
+jle at offset 0x03, end 0x05, target 0x43: disp = 0x43 - 0x05 = 0x3e = 62.
+
+jge at offset 0x17, end 0x19, target 0x35: disp = 0x35 - 0x19 = 0x1c = 28.
+
+Also need to verify `4c 8d 46 ff`: REX=4C (W=1,R=1,X=0,B=0), opcode 8D, ModRM: mod=01(disp8), reg=000(r8 low=0, but R=1 so r8), rm=110(rsi). mod=01, reg=000, rm=110 → 0b01_000_110 = 0x46. disp=-1=0xFF. So `4c 8d 46 ff` ✓
+
+Now `jge` displacement: I wrote `7d 16` but calculated 0x1c above. Let me recheck: end of jge instruction = 0x17+2 = 0x19, target = inner_done = 0x35, disp = 0x35-0x19 = 0x1c. So `7d 1c`.
+
+Also check `jg` for outer: `7f d7`: end = 0x3a, target = 0x11, disp = 0x11-0x3a = -41 = 0xD7 ✓
+
+Also check inner_done is at 0x35 (after `eb df` ends at 0x35) ✓
+
+48 85 f6                    ; test rsi, rsi
+7e 3e                       ; jle +62 -> early_ret (0x43)
+53                          ; push rbx
+41 50                       ; push r8
+41 51                       ; push r9
+48 89 fb                    ; mov rbx, rdi
+4c 8d 46 ff                 ; lea r8, [rsi-1]
+4d 31 c9                    ; xor r9, r9
+4d 39 c1                    ; cmp r9, r8
+7d 1c                       ; jge +28 -> inner_done (0x35)
+4a 8d 04 cb                 ; lea rax, [rbx + r9*8]
+48 8b 10                    ; mov rdx, [rax]
+48 8b 48 08                 ; mov rcx, [rax+8]
+48 39 ca                    ; cmp rdx, rcx
+7e 07                       ; jle +7 -> no_swap (0x30)
+48 89 08                    ; mov [rax], rcx
+48 89 50 08                 ; mov [rax+8], rdx
+49 ff c1                    ; inc r9
+eb df                       ; jmp -33 -> inner_top (0x14)
+49 ff c8                    ; dec r8
+7f d7                       ; jg -41 -> outer_top (0x11)
+41 59                       ; pop r9
+41 58                       ; pop r8
+5b                          ; pop rbx
+48 31 c0                    ; xor rax, rax
+c3                          ; ret
+48 31 c0                    ; xor rax, rax
+c3                          ; ret

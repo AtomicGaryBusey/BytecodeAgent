@@ -1,0 +1,370 @@
+.globl _start
+
+.section .rodata
+error_msg:
+    .ascii "error\n"
+error_msg_len = . - error_msg
+
+.bss
+.align 8
+input_buf:
+    .zero 65536
+stack_buf:
+    .zero 800   # 100 * 8 bytes for stack
+out_buf:
+    .zero 32    # output buffer for number
+
+.text
+
+# _start: entry point
+_start:
+    # Read all input into input_buf
+    lea rdi, [rip + input_buf]
+    mov r12, rdi        # r12 = start of input_buf
+    mov r13, 0          # r13 = total bytes read
+read_loop:
+    mov rax, 0          # read
+    mov rdi, 0          # stdin
+    lea rsi, [r12 + r13]
+    mov rdx, 65536
+    sub rdx, r13
+    jle read_done
+    syscall
+    test rax, rax
+    jle read_done
+    add r13, rax
+    jmp read_loop
+read_done:
+    # r12 = input_buf, r13 = length
+    # r14 = current position in input
+    mov r14, 0          # current position
+
+process_lines:
+    # Check if we're at end of input
+    cmp r14, r13
+    jge all_done
+
+    # Find end of line (newline or end of input)
+    # r15 = line start
+    mov r15, r14
+
+    # Process one line
+    # Find line end
+    mov rbx, r14
+find_line_end:
+    cmp rbx, r13
+    jge line_end_found
+    lea rsi, [r12 + rbx]
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x0A
+    je line_end_found
+    inc rbx
+    jmp find_line_end
+line_end_found:
+    # Line is from r14 to rbx (exclusive), newline at rbx if < r13
+    # Advance r14 past the newline
+    mov r14, rbx
+    cmp r14, r13
+    jge skip_nl
+    inc r14             # skip the newline
+skip_nl:
+
+    # Now evaluate the line from r15 to rbx
+    # Use stack in stack_buf
+    # rsp-based stack: use dedicated stack_buf
+    # We'll use a simple stack pointer in rbp
+    lea rbp, [rip + stack_buf]
+    mov r9, 0           # stack depth (number of elements)
+    mov r8, r15         # current position in line
+    mov rdi, rbx        # end of line
+
+    # error flag: we'll use a register
+    # Process tokens
+eval_line:
+    mov rsi, r8
+    cmp rsi, rdi
+    jge eval_done
+
+    # Skip separators (space, tab)
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 0x20
+    je skip_sep
+    cmp al, 0x09
+    je skip_sep
+    jmp not_sep
+skip_sep:
+    inc r8
+    jmp eval_line
+not_sep:
+    # We have a token starting at r8
+    # Find token end
+    mov rbx, r8
+find_tok_end:
+    cmp rbx, rdi
+    jge tok_end_found
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, 0x20
+    je tok_end_found
+    cmp al, 0x09
+    je tok_end_found
+    inc rbx
+    jmp find_tok_end
+tok_end_found:
+    # Token is from r8 to rbx
+    # Token length = rbx - r8
+    mov rcx, rbx
+    sub rcx, r8
+    # Move r8 past token
+    # Keep token start in rsi = r8, length in rcx
+
+    # Check if operator (single char)
+    cmp rcx, 1
+    jne not_single_char
+    movzx eax, byte ptr [r12 + r8]
+    cmp al, '+'
+    je do_add
+    cmp al, '-'
+    je do_sub
+    cmp al, '*'
+    je do_mul
+    cmp al, '/'
+    je do_div
+    cmp al, '%'
+    je do_mod
+    jmp try_literal
+not_single_char:
+    # Could be integer literal starting with '-'
+    jmp try_literal
+
+do_add:
+    mov r8, rbx
+    cmp r9, 2
+    jl error_line
+    mov rax, qword ptr [rbp + r9*8 - 8]
+    mov rdx, qword ptr [rbp + r9*8 - 16]
+    add rdx, rax
+    sub r9, 1
+    mov qword ptr [rbp + r9*8 - 8], rdx
+    jmp eval_line
+
+do_sub:
+    mov r8, rbx
+    cmp r9, 2
+    jl error_line
+    mov rax, qword ptr [rbp + r9*8 - 8]
+    mov rdx, qword ptr [rbp + r9*8 - 16]
+    sub rdx, rax
+    sub r9, 1
+    mov qword ptr [rbp + r9*8 - 8], rdx
+    jmp eval_line
+
+do_mul:
+    mov r8, rbx
+    cmp r9, 2
+    jl error_line
+    mov rax, qword ptr [rbp + r9*8 - 8]
+    mov rdx, qword ptr [rbp + r9*8 - 16]
+    imul rdx, rax
+    sub r9, 1
+    mov qword ptr [rbp + r9*8 - 8], rdx
+    jmp eval_line
+
+do_div:
+    mov r8, rbx
+    cmp r9, 2
+    jl error_line
+    mov rax, qword ptr [rbp + r9*8 - 8]   # b
+    mov rdx, qword ptr [rbp + r9*8 - 16]  # a
+    # Check b == 0
+    test rax, rax
+    jz error_line
+    # Check overflow: a == INT64_MIN and b == -1
+    mov rcx, 0x8000000000000000
+    cmp rdx, rcx
+    jne do_div_ok
+    cmp rax, -1
+    je error_line
+do_div_ok:
+    # idiv: rdx:rax / operand
+    # We want rdx / rax (a / b)
+    # Save b in rcx
+    mov rcx, rax
+    mov rax, rdx
+    cqo
+    idiv rcx
+    sub r9, 1
+    mov qword ptr [rbp + r9*8 - 8], rax
+    jmp eval_line
+
+do_mod:
+    mov r8, rbx
+    cmp r9, 2
+    jl error_line
+    mov rax, qword ptr [rbp + r9*8 - 8]   # b
+    mov rdx, qword ptr [rbp + r9*8 - 16]  # a
+    test rax, rax
+    jz error_line
+    mov rcx, 0x8000000000000000
+    cmp rdx, rcx
+    jne do_mod_ok
+    cmp rax, -1
+    je error_line
+do_mod_ok:
+    mov rcx, rax
+    mov rax, rdx
+    cqo
+    idiv rcx
+    sub r9, 1
+    mov qword ptr [rbp + r9*8 - 8], rdx
+    jmp eval_line
+
+try_literal:
+    # Token starts at r12+r8, length rcx
+    # Must be: optional '-' followed by 1..18 digits
+    # Check 19+ digits => error
+    mov rsi, r8
+    mov r8, rbx         # advance r8 past token
+
+    # Parse: check for leading '-'
+    movzx eax, byte ptr [r12 + rsi]
+    mov r10, 0          # negative flag
+    mov r11, rsi        # digit start
+    cmp al, '-'
+    jne parse_digits
+    # leading '-'
+    mov r10, 1
+    inc r11
+    # digit count = rcx - 1
+    sub rcx, 1
+    jz error_line       # just '-' alone but len=1 handled as operator; len>1 with just '-' impossible
+                        # Actually if token is just '-' it was already handled as operator
+                        # Here token len >= 2, so after '-' at least 1 char
+parse_digits:
+    # r11 = start of digits, rcx = number of digits (or token_len if no '-')
+    # but we need to recompute digit count
+    # digit_count = rbx - r11
+    mov rcx, rbx
+    sub rcx, r11
+    # Must be 1..18
+    cmp rcx, 0
+    jle error_line
+    cmp rcx, 18
+    jg error_line
+
+    # Parse digits
+    mov rax, 0          # accumulator
+    mov r11, r11        # start of digits
+parse_digit_loop:
+    cmp r11, rbx
+    jge parse_done
+    movzx edx, byte ptr [r12 + r11]
+    sub edx, '0'
+    cmp edx, 9
+    ja error_line
+    imul rax, rax, 10
+    add rax, rdx
+    inc r11
+    jmp parse_digit_loop
+parse_done:
+    # Apply sign
+    test r10, r10
+    jz push_literal
+    neg rax
+push_literal:
+    # Push onto stack
+    cmp r9, 99
+    jge error_line
+    mov qword ptr [rbp + r9*8], rax
+    inc r9
+    jmp eval_line
+
+error_line:
+    # Print "error\n"
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + error_msg]
+    mov rdx, error_msg_len
+    syscall
+    jmp process_lines
+
+eval_done:
+    # Check stack has exactly 1 element
+    cmp r9, 1
+    jne error_line
+
+    # Print the value
+    mov rax, qword ptr [rbp]
+    call print_int64
+    jmp process_lines
+
+all_done:
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+# print_int64: print rax as decimal followed by newline to stdout
+# Clobbers: rax, rcx, rdx, rdi, rsi, r10, r11
+print_int64:
+    lea r10, [rip + out_buf]
+    mov r11, 31         # index from end
+    mov byte ptr [r10 + r11], 0x0A  # newline at end
+    dec r11
+
+    # Check sign
+    mov rcx, 0
+    test rax, rax
+    jns pos_num
+    # negative
+    mov rcx, 1
+    # negate: but INT64_MIN can't be negated directly
+    # Use unsigned approach
+    neg rax
+    # If overflow (was INT64_MIN), rax is still INT64_MIN (0x8000000000000000)
+    # We handle this by checking: if neg caused carry, number was INT64_MIN
+    # Actually neg sets CF if rax != 0, and if rax was INT64_MIN, neg gives INT64_MIN (overflow)
+    # Let's use a different approach: use unsigned division
+pos_num:
+    # Convert to digits (unsigned for correctness with INT64_MIN)
+    # For INT64_MIN, negating gives INT64_MIN; treat as special case
+    # Actually: if rcx=1 and rax < 0 after neg, it was INT64_MIN
+    test rcx, rcx
+    jz convert_loop
+    test rax, rax
+    jns convert_loop
+    # rax is INT64_MIN after neg - it's still negative
+    # INT64_MIN = -9223372036854775808
+    # Hard-code: write "9223372036854775808"
+    # Last digit: 8
+    mov byte ptr [r10 + r11], '8'
+    dec r11
+    # Divide by 10 to get 922337203685477580
+    mov rax, 922337203685477580
+    jmp convert_loop
+
+convert_loop:
+    # Divide rax by 10
+    mov rdx, 0
+    mov rdi, 10
+    div rdi             # rax = quotient, rdx = remainder (unsigned)
+    add dl, '0'
+    mov byte ptr [r10 + r11], dl
+    dec r11
+    test rax, rax
+    jnz convert_loop
+
+    # Add sign if negative
+    test rcx, rcx
+    jz no_sign
+    mov byte ptr [r10 + r11], '-'
+    dec r11
+no_sign:
+    # String starts at r10 + r11 + 1, ends at r10 + 31 (inclusive, the \n)
+    inc r11
+    lea rsi, [r10 + r11]
+    mov rdx, 32
+    sub rdx, r11
+
+    mov rax, 1
+    mov rdi, 1
+    syscall
+    ret

@@ -1,0 +1,467 @@
+I'll analyze the requirements carefully before implementing.
+
+Key points:
+- `mp_mul(a, na, b, nb, r)` — args: rdi=a, rsi=na, rdx=b, rcx=nb, r8=r
+- Returns smallest k such that r[k..na+nb-1] are all zero
+- 0 <= na, nb <= 8, so result has at most 16 limbs
+- Schoolbook O(na*nb) with 128-bit products via `mul`
+- Must zero-initialize r first, then accumulate
+- No ADX (no adcx/adox), use adc
+
+Let me think through the implementation:
+
+1. Save callee-saved registers we'll use
+2. Handle edge cases (na=0 or nb=0: zero limbs to write, return 0)
+3. Zero r[0..na+nb-1]
+4. Double loop: for i in 0..na-1, for j in 0..nb-1: r[i+j] += a[i]*b[j] with carry to r[i+j+1]
+5. Compute return value: scan from top of r downward
+
+The tricky part: when adding a 128-bit product into r[i+j] and r[i+j+1], carries can propagate further. I need to handle carry chain carefully.
+
+For the inner loop: `mulq` gives rdx:rax = a[i] * b[j]. Then add rax to r[i+j], add rdx+carry to r[i+j+1], and propagate carry upward.
+
+I'll use callee-saved registers: rbx, rbp, r12, r13, r14, r15.
+
+- r12 = a
+- r13 = na  
+- r14 = b
+- r15 = nb
+- rbp = r (output)
+- rbx = loop counters / scratch
+
+```
+mp_mul:
+  push rbp, rbx, r12, r13, r14, r15  (6 pushes = 48 bytes, rsp now 8+48=56 mod 16... 
+  at entry rsp is 8 mod 16, after 6 pushes (48 bytes) rsp is 8+48=56... 56 mod 16 = 8. Still 8 mod 16)
+```
+
+Wait: at entry rsp ≡ 8 (mod 16). After 6 pushes of 8 bytes = 48 bytes subtracted: rsp ≡ 8-48 ≡ 8+16-48... Let me just compute: 8 mod 16 = 8. 48 mod 16 = 0. So rsp ≡ 8 mod 16 still. No calls are made, so alignment doesn't matter here.
+
+```
+mp_mul:
+    push r15
+    push r14
+    push r13
+    push r12
+    push rbp
+    push rbx
+    # rsp now -= 48; at entry rsp%16=8, now rsp%16=8 (48%16=0)
+    mov r12, rdi        # a
+    mov r13, rsi        # na
+    mov r14, rdx        # b
+    mov r15, rcx        # nb
+    mov rbp, r8         # r
+    
+    # if na<=0 or nb<=0, product is 0, return 0
+    test r13, r13
+    jle .Lreturn_zero
+    test r15, r15
+    jle .Lreturn_zero
+    
+    # zero r[0..na+nb-1]
+    # count = na+nb
+    lea rcx, [r13 + r15]
+    xor eax, eax
+    mov rdi, rbp
+    # rep stosq needs rcx=count, rdi=dest, rax=value
+    rep stosq
+    
+    # schoolbook: for i=0..na-1, for j=0..nb-1
+    #   128-bit product: a[i]*b[j] -> rdx:rax
+    #   add to r[i+j], carry to r[i+j+1], propagate
+    xor r13d, ... # use as loop var? 
+```
+
+I'll use rbx for i, r13 still = na (save it), use a separate counter. Let me re-plan registers more carefully.
+
+After saving, I have: r12=a, r13=na, r14=b, r15=nb, rbp=r. For loop vars I can use rbx and other scratch regs (rax, rcx, rdx, rdi, rsi, r8, r9, r10, r11 are all caller-saved = free to clobber).
+
+```
+mp_mul:
+    push r15
+    push r14
+    push r13
+    push r12
+    push rbp
+    push rbx
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov r15, rcx
+    mov rbp, r8
+    test r13, r13
+    jle .Lreturn_zero
+    test r15, r15
+    jle .Lreturn_zero
+    # zero output
+    lea rcx, [r13 + r15]
+    xor eax, eax
+    mov rdi, rbp
+    rep stosq
+    # outer loop: rbx = i = 0..na-1
+    xor ebx, ebx
+.Louter:
+    cmp rbx, r13
+    jge .Ldone
+    # inner loop: rsi = j = 0..nb-1
+    xor esi, esi
+.Linner:
+    cmp rsi, r15
+    jge .Lnext_i
+    # rax = a[i], multiply by b[j]
+    mov rax, qword ptr [r12 + rbx*8]
+    mulq qword ptr [r14 + rsi*8]   # rdx:rax = a[i]*b[j]
+    # add rax to r[i+j]
+    lea rcx, [rbx + rsi]
+    add qword ptr [rbp + rcx*8], rax
+    # add rdx + carry to r[i+j+1]
+    adc qword ptr [rbp + rcx*8 + 8], rdx
+    # propagate carry
+    jnc .Lno_carry
+    lea rcx, [rcx + 2]
+.Lcarry_prop:
+    adc qword ptr [rbp + rcx*8], 0
+    jc .Lcarry_next
+    jmp .Lno_carry
+.Lcarry_next:
+    inc rcx
+    jmp .Lcarry_prop
+.Lno_carry:
+    inc rsi
+    jmp .Linner
+.Lnext_i:
+    inc rbx
+    jmp .Louter
+.Ldone:
+    # compute return value: find highest non-zero limb
+    lea rax, [r13 + r15]   # total limbs
+.Lscan:
+    test rax, rax
+    jz .Lret
+    cmp qword ptr [rbp + rax*8 - 8], 0
+    jne .Lret
+    dec rax
+    jmp .Lscan
+.Lret:
+    pop rbx
+    pop rbp
+    pop r12
+    pop r13
+    pop r14
+    pop r15
+    ret
+.Lreturn_zero:
+    xor eax, eax
+    pop rbx
+    pop rbp
+    pop r12
+    pop r13
+    pop r14
+    pop r15
+    ret
+```
+
+Wait, there's a bug in carry propagation: after `adc [rbp+rcx*8+8], rdx`, I set rcx = rcx+2 but then do `adc [rbp+rcx*8], 0` which uses the carry from the previous adc. That's correct. But the loop structure with jmp is a bit convoluted. Let me reconsider using a cleaner carry loop.
+
+Also, `mulq` with a memory operand — the AT&T mnemonic is `mulq`, but in Intel syntax it's `mul qword ptr [...]`. Let me use Intel syntax throughout.
+
+Also note: `rep stosq` clobbers rdi, rcx, rax — that's fine since they're caller-saved.
+
+One issue: `.Lcarry_prop` loop — after `adc [rbp+rcx*8], 0`, if carry is set I need `inc rcx` and loop. If no carry, done. The jump sequence I had was slightly off. Let me restructure:
+
+```
+    adc qword ptr [rbp + rcx*8 + 8], rdx
+    lea rcx, [rcx + 2]      # rcx = i+j+2, doesn't affect flags
+    jnc .Lno_carry
+.Lcarry_prop:
+    adc qword ptr [rbp + rcx*8], 0
+    jnc .Lno_carry
+    inc rcx
+    jmp .Lcarry_prop
+.Lno_carry:
+```
+
+`lea` doesn't affect flags, so the `jnc` after it checks the carry from the `adc rdx` instruction. 
+
+The maximum carry chain length: i+j can be at most 14 (7+7), and total limbs is at most 16, so carry propagates at most to index 15 from i+j+1. The chain is bounded.
+
+This looks correct. Let me write the final clean version:
+
+mp_mul:
+    push r15
+    push r14
+    push r13
+    push r12
+    push rbp
+    push rbx
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov r15, rcx
+    mov rbp, r8
+    test r13, r13
+    jle .Lreturn_zero
+    test r15, r15
+    jle .Lreturn_zero
+    lea rcx, [r13 + r15]
+    xor eax, eax
+    mov rdi, rbp
+    rep stosq
+    xor ebx, ebx
+.Louter:
+    cmp rbx, r13
+    jge .Ldone
+    xor esi, esi
+.Linner:
+    cmp rsi, r15
+    jge .Lnext_i
+    mov rax, qword ptr [r12 + rbx*8]
+    mul qword ptr [r14 + rsi*8]
+    lea rcx, [rbx + rsi]
+    add qword ptr [rbp + rcx*8], rax
+    adc qword ptr [rbp + rcx*8 + 8], rdx
+    lea rcx, [rcx + 2]
+    jnc .Lno_carry
+.Lcarry_prop:
+    adc qword ptr [rbp + rcx*8], 0
+    jnc .Lno_carry
+    inc rcx
+    jmp .Lcarry_prop
+.Lno_carry:
+    inc rsi
+    jmp .Linner
+.Lnext_i:
+    inc rbx
+    jmp .Louter
+.Ldone:
+    lea rax, [r13 + r15]
+.Lscan:
+    test rax, rax
+    jz .Lret
+    cmp qword ptr [rbp + rax*8 - 8], 0
+    jne .Lret
+    dec rax
+    jmp .Lscan
+.Lret:
+    pop rbx
+    pop rbp
+    pop r12
+    pop r13
+    pop r14
+    pop r15
+    ret
+.Lreturn_zero:
+    xor eax, eax
+    pop rbx
+    pop rbp
+    pop r12
+    pop r13
+    pop r14
+    pop r15
+    ret
+
+Wait, when na=0 or nb=0, we should write 0 limbs (na+nb=0 limbs to r), and return 0. We skip the zeroing loop which is fine (0 iterations), so just returning 0 is correct. But we need to be careful: if na=0 but nb>0 (or vice versa), we still write 0 limbs because na+nb... wait, if na=0 then na+nb = nb limbs should be written. But A=0 so the product is 0. We need to zero those nb limbs!
+
+Let me re-read: "Write the full product A*B to r[0..na+nb-1]". If na=0, then na+nb-1 = nb-1, so we write r[0..nb-1]. These should all be 0. Same if nb=0.
+
+So I should still zero the output even when na=0 or nb=0. Let me handle the zero case after zeroing:
+
+```
+    test r13, r13
+    jle .Lzero_output
+    test r15, r15
+    jle .Lzero_output
+    # ... normal path with zeroing included
+    
+.Lzero_output:
+    # zero r[0..na+nb-1] and return 0
+    lea rcx, [r13+r15]
+    test rcx, rcx
+    jz .Lreturn_zero_no_write
+    xor eax, eax
+    mov rdi, rbp
+    rep stosq
+.Lreturn_zero_no_write:
+    xor eax, eax
+    # pop and ret
+```
+
+Actually simpler: always zero the output first (whether or not we proceed with multiplication), then check if na or nb is 0 and skip the multiply loops.
+
+mp_mul:
+    push r15
+    push r14
+    push r13
+    push r12
+    push rbp
+    push rbx
+    mov r12, rdi        # a
+    mov r13, rsi        # na
+    mov r14, rdx        # b
+    mov r15, rcx        # nb
+    mov rbp, r8         # r
+    # zero r[0..na+nb-1]
+    lea rcx, [r13 + r15]
+    jle ... # hmm, rcx might be negative? na,nb can be 0 but spec says 0<=na,nb<=8 so they're non-negative
+    # Actually na,nb are int64_t but constrained 0..8, so na+nb is 0..16, always >= 0
+    test rcx, rcx
+    jz .Lskip_zero
+    xor eax, eax
+    mov rdi, rbp
+    rep stosq
+.Lskip_zero:
+    test r13, r13
+    jz .Ldone
+    test r15, r15
+    jz .Ldone
+    xor ebx, ebx
+.Louter:
+    ...
+
+This is cleaner. Let me finalize:
+
+mp_mul:
+    push r15
+    push r14
+    push r13
+    push r12
+    push rbp
+    push rbx
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov r15, rcx
+    mov rbp, r8
+    lea rcx, [r13 + r15]
+    test rcx, rcx
+    jz .Ldone
+    xor eax, eax
+    mov rdi, rbp
+    rep stosq
+    test r13, r13
+    jz .Ldone
+    test r15, r15
+    jz .Ldone
+    xor ebx, ebx
+.Louter:
+    cmp rbx, r13
+    jge .Ldone
+    xor esi, esi
+.Linner:
+    cmp rsi, r15
+    jge .Lnext_i
+    mov rax, qword ptr [r12 + rbx*8]
+    mul qword ptr [r14 + rsi*8]
+    lea rcx, [rbx + rsi]
+    add qword ptr [rbp + rcx*8], rax
+    adc qword ptr [rbp + rcx*8 + 8], rdx
+    lea rcx, [rcx + 2]
+    jnc .Lno_carry
+.Lcarry_prop:
+    adc qword ptr [rbp + rcx*8], 0
+    jnc .Lno_carry
+    inc rcx
+    jmp .Lcarry_prop
+.Lno_carry:
+    inc rsi
+    jmp .Linner
+.Lnext_i:
+    inc rbx
+    jmp .Louter
+.Ldone:
+    lea rax, [r13 + r15]
+.Lscan:
+    test rax, rax
+    jz .Lret
+    cmp qword ptr [rbp + rax*8 - 8], 0
+    jne .Lret
+    dec rax
+    jmp .Lscan
+.Lret:
+    pop rbx
+    pop rbp
+    pop r12
+    pop r13
+    pop r14
+    pop r15
+    ret
+
+This looks correct. Let me trace through the example: a={2^64-1}, na=1; b={2^64-1}, nb=1; r has 2 limbs.
+
+- Zero r[0..1] = {0,0}
+- i=0, j=0: rax = 2^64-1, mul [b+0] = (2^64-1)*(2^64-1) = 2^128 - 2*2^64 + 1
+  - rdx:rax = (2^64-2) : 1  (since (2^64-1)^2 = 2^128 - 2^65 + 1, so low 64 bits = 1, high = 2^64-2)
+  - rcx = 0+0 = 0
+  - add r[0], rax=1 → r[0]=1, no carry
+  - adc r[1], rdx=(2^64-2) → r[1]=2^64-2, no carry
+  - lea rcx, [2], jnc → no carry, skip
+- After: r={1, 2^64-2}
+- Scan: rax=2, r[1]=2^64-2 ≠ 0, return 2 ✓
+
+The code is correct.
+
+mp_mul:
+    push r15
+    push r14
+    push r13
+    push r12
+    push rbp
+    push rbx
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov r15, rcx
+    mov rbp, r8
+    lea rcx, [r13 + r15]
+    test rcx, rcx
+    jz .Ldone
+    xor eax, eax
+    mov rdi, rbp
+    rep stosq
+    test r13, r13
+    jz .Ldone
+    test r15, r15
+    jz .Ldone
+    xor ebx, ebx
+.Louter:
+    cmp rbx, r13
+    jge .Ldone
+    xor esi, esi
+.Linner:
+    cmp rsi, r15
+    jge .Lnext_i
+    mov rax, qword ptr [r12 + rbx*8]
+    mul qword ptr [r14 + rsi*8]
+    lea rcx, [rbx + rsi]
+    add qword ptr [rbp + rcx*8], rax
+    adc qword ptr [rbp + rcx*8 + 8], rdx
+    lea rcx, [rcx + 2]
+    jnc .Lno_carry
+.Lcarry_prop:
+    adc qword ptr [rbp + rcx*8], 0
+    jnc .Lno_carry
+    inc rcx
+    jmp .Lcarry_prop
+.Lno_carry:
+    inc rsi
+    jmp .Linner
+.Lnext_i:
+    inc rbx
+    jmp .Louter
+.Ldone:
+    lea rax, [r13 + r15]
+.Lscan:
+    test rax, rax
+    jz .Lret
+    cmp qword ptr [rbp + rax*8 - 8], 0
+    jne .Lret
+    dec rax
+    jmp .Lscan
+.Lret:
+    pop rbx
+    pop rbp
+    pop r12
+    pop r13
+    pop r14
+    pop r15
+    ret

@@ -1,0 +1,226 @@
+// bf: Brainfuck interpreter for AArch64 Linux, static, no libc.
+// stdin = program bytes, then first '!' (0x21), then the program's input.
+// Reads all of stdin, validates brackets, runs the program, writes output.
+
+    .equ SYS_read, 63
+    .equ SYS_write, 64
+    .equ SYS_exit, 93
+    .equ INBUF_SIZE, 65536
+    .equ BSTACK_SIZE, 2048
+
+    .text
+    .globl _start
+
+_start:
+    // ---- read all of stdin into inbuf ----
+    adrp x19, inbuf
+    add  x19, x19, :lo12:inbuf     // x19 = inbuf (program base)
+    mov  x20, #0                   // x20 = total bytes read
+1:
+    mov  x2, #INBUF_SIZE
+    sub  x2, x2, x20               // space left in inbuf
+    cbz  x2, 2f
+    mov  x0, #0                    // fd 0 = stdin
+    add  x1, x19, x20              // buf = inbuf + total
+    mov  x8, #SYS_read
+    svc  #0
+    cmp  x0, #0
+    b.le 2f                        // 0 = EOF (negative = error)
+    add  x20, x20, x0
+    b    1b
+2:
+    // ---- split at the first '!' ----
+    mov  x0, #0
+3:
+    cmp  x0, x20
+    b.hs 4f                        // no '!' anywhere
+    ldrb w1, [x19, x0]
+    cmp  w1, #0x21
+    b.eq 5f
+    add  x0, x0, #1
+    b    3b
+4:                                  // no '!': whole input is the program
+    mov  x21, x20                  // x21 = prog_len
+    add  x22, x19, x20             // x22 = input_cur = end
+    mov  x23, x22                  // x23 = input_end = end
+    b    6f
+5:                                  // '!' found at index x0
+    mov  x21, x0                   // prog_len = index of '!'
+    add  x22, x19, x0
+    add  x22, x22, #1              // input_cur = inbuf + idx + 1
+    add  x23, x19, x20             // input_end = inbuf + total
+6:
+    // ---- bracket check + build match table ----
+    adrp x26, matchtab
+    add  x26, x26, :lo12:matchtab  // x26 = match table (one word per program byte)
+    adrp x4, bstack
+    add  x4, x4, :lo12:bstack      // x4 = bracket stack
+    mov  x0, #0                    // i = 0
+    mov  x2, #0                    // depth = 0
+7:
+    cmp  x0, x21
+    b.hs 8f
+    ldrb w1, [x19, x0]
+    cmp  w1, #0x5b                 // '['
+    b.eq 9f
+    cmp  w1, #0x5d                 // ']'
+    b.eq 10f
+    add  x0, x0, #1
+    b    7b
+9:                                  // '[': push its position
+    cmp  x2, #BSTACK_SIZE
+    b.hs unbalanced
+    str  w0, [x4, x2, lsl #2]
+    add  x2, x2, #1
+    add  x0, x0, #1
+    b    7b
+10:                                 // ']': pop and link the pair
+    cbz  x2, unbalanced
+    sub  x2, x2, #1
+    ldr  w3, [x4, x2, lsl #2]      // j = position of matching '['
+    str  w3, [x26, x0, lsl #2]     // match[i] = j
+    str  w0, [x26, x3, lsl #2]     // match[j] = i
+    add  x0, x0, #1
+    b    7b
+8:
+    cbnz x2, unbalanced            // unclosed '[' left over
+
+    // ---- init machine state ----
+    adrp x24, tape
+    add  x24, x24, :lo12:tape      // x24 = current tape cell
+    mov  x25, #0                   // x25 = pc
+    adrp x27, outbuf
+    add  x27, x27, :lo12:outbuf    // x27 = output write pointer
+    adrp x28, outbuf_end
+    add  x28, x28, :lo12:outbuf_end // x28 = end of output buffer
+
+    // ---- execute ----
+exec_loop:
+    cmp  x25, x21
+    b.hs exec_done
+    ldrb w0, [x19, x25]            // c = prog[pc]
+    sub  w1, w0, #0x2b
+    cmp  w1, #3
+    b.ls disp_pm                   // c in { '+', ',', '-', '.' }
+    cmp  w1, #0x11                 // '<' (0x3c)
+    b.eq cmd_left
+    cmp  w1, #0x13                 // '>' (0x3e)
+    b.eq cmd_right
+    cmp  w1, #0x30                 // '[' (0x5b)
+    b.eq cmd_lbracket
+    cmp  w1, #0x32                 // ']' (0x5d)
+    b.eq cmd_rbracket
+    add  x25, x25, #1              // any other byte: comment, ignore
+    b    exec_loop
+
+disp_pm:
+    cbz  w1, cmd_plus              // 0x2b '+'
+    cmp  w1, #1
+    b.eq cmd_comma                 // 0x2c ','
+    cmp  w1, #2
+    b.eq cmd_minus                 // 0x2d '-'
+    b    cmd_dot                   // 0x2e '.'
+
+cmd_right:
+    add  x24, x24, #1
+    add  x25, x25, #1
+    b    exec_loop
+cmd_left:
+    sub  x24, x24, #1
+    add  x25, x25, #1
+    b    exec_loop
+cmd_plus:
+    ldrb w2, [x24]
+    add  w2, w2, #1
+    strb w2, [x24]
+    add  x25, x25, #1
+    b    exec_loop
+cmd_minus:
+    ldrb w2, [x24]
+    sub  w2, w2, #1
+    strb w2, [x24]
+    add  x25, x25, #1
+    b    exec_loop
+cmd_dot:
+    ldrb w2, [x24]
+    strb w2, [x27], #1             // append cell byte to output buffer
+    cmp  x27, x28
+    b.ne 11f
+    bl   flush                     // buffer full: write it out
+11:
+    add  x25, x25, #1
+    b    exec_loop
+cmd_comma:
+    cmp  x22, x23
+    b.hs 12f                       // program input exhausted
+    ldrb w2, [x22], #1             // cell = next input byte
+    strb w2, [x24]
+    add  x25, x25, #1
+    b    exec_loop
+12:
+    strb wzr, [x24]                // cell = 0
+    add  x25, x25, #1
+    b    exec_loop
+cmd_lbracket:
+    ldrb w2, [x24]
+    cbnz w2, 13f                   // cell != 0: continue after '['
+    ldr  w2, [x26, x25, lsl #2]    // cell == 0: pc = match[pc] + 1
+    add  x25, x2, #1
+    b    exec_loop
+13:
+    add  x25, x25, #1
+    b    exec_loop
+cmd_rbracket:
+    ldrb w2, [x24]
+    cbz  w2, 14f                   // cell == 0: continue after ']'
+    ldr  w2, [x26, x25, lsl #2]    // cell != 0: pc = match[pc] + 1
+    add  x25, x2, #1
+    b    exec_loop
+14:
+    add  x25, x25, #1
+    b    exec_loop
+
+exec_done:
+    bl   flush                     // write remaining output
+    mov  x0, #0
+    mov  x8, #SYS_exit
+    svc  #0
+
+unbalanced:
+    mov  x0, #1
+    mov  x8, #SYS_exit
+    svc  #0
+
+// flush: write(1, outbuf, out_cur - outbuf), then reset out_cur to outbuf.
+// clobbers x0, x1, x2, x8; preserves x19-x26 and x28.
+flush:
+    adrp x1, outbuf
+    add  x1, x1, :lo12:outbuf
+    sub  x2, x27, x1               // bytes pending
+15:
+    cbz  x2, 16f
+    mov  x0, #1                    // fd 1 = stdout
+    mov  x8, #SYS_write
+    svc  #0
+    cmp  x0, #0
+    b.le 16f                       // write failed: stop
+    add  x1, x1, x0
+    sub  x2, x2, x0
+    b    15b
+16:
+    adrp x27, outbuf
+    add  x27, x27, :lo12:outbuf
+    ret
+
+    .bss
+    .p2align 4
+inbuf:      .zero 65536            // all of stdin; program = prefix before '!'
+    .p2align 4
+tape:       .zero 30000            // 30000 byte cells, all zero
+    .p2align 4
+matchtab:   .zero 262144           // 65536 words: matching bracket position
+    .p2align 4
+bstack:     .zero 8192             // 2048 words: positions of unmatched '['
+    .p2align 4
+outbuf:     .zero 65536            // buffered output bytes
+outbuf_end:

@@ -1,0 +1,333 @@
+.equ SYS_read, 63
+.equ SYS_write, 64
+.equ SYS_exit, 93
+.equ INBUF_SIZE, 4096
+.equ MAX_TOKEN, 1000
+.equ STACK_CAP, 512
+
+.text
+.globl _start
+_start:
+    adrp x19, inbuf
+    add x19, x19, :lo12:inbuf
+    adrp x20, tokbuf
+    add x20, x20, :lo12:tokbuf
+    adrp x21, stackbuf
+    add x21, x21, :lo12:stackbuf
+    adrp x22, outbuf
+    add x22, x22, :lo12:outbuf
+
+    mov w23, #0      // tok_active
+    mov w24, #0      // tok_len
+    mov w25, #0      // depth
+    mov w26, #0      // err_mode
+    mov w27, #0      // line_has_bytes
+
+read_more:
+    mov x0, #0
+    mov x1, x19
+    mov x2, #INBUF_SIZE
+    mov x8, #SYS_read
+    svc #0
+    cbz x0, at_eof
+
+    mov x9, x19
+    mov x10, x0
+
+byte_loop:
+    cbz x10, read_more
+    ldrb w11, [x9], #1
+    sub x10, x10, #1
+
+    cbnz w26, err_skip
+
+    mov w27, #1
+
+    cmp w11, #10
+    b.eq got_nl
+    cmp w11, #32
+    b.eq got_sep
+    cmp w11, #9
+    b.eq got_sep
+
+    cbnz w23, tok_add
+    mov w23, #1
+    mov w24, #0
+
+tok_add:
+    cmp w24, #MAX_TOKEN
+    b.hs token_error_now
+    strb w11, [x20, w24, uxtw]
+    add w24, w24, #1
+    b byte_loop
+
+got_sep:
+    cbz w23, byte_loop
+    bl finalize_token
+    b byte_loop
+
+got_nl:
+    cbz w23, after_tok_nl
+    bl finalize_token
+after_tok_nl:
+    cbnz w26, reset_line
+
+    cmp w25, #1
+    b.ne nl_error
+    ldr x0, [x21]
+    bl print_int_nl
+    b reset_line
+
+nl_error:
+    bl write_error
+
+reset_line:
+    mov w23, #0
+    mov w24, #0
+    mov w25, #0
+    mov w26, #0
+    mov w27, #0
+    b byte_loop
+
+err_skip:
+    cmp w11, #10
+    b.ne byte_loop
+    mov w23, #0
+    mov w24, #0
+    mov w25, #0
+    mov w26, #0
+    mov w27, #0
+    b byte_loop
+
+token_error_now:
+    mov w23, #0
+    mov w24, #0
+    mov w26, #1
+    bl write_error
+    b byte_loop
+
+at_eof:
+    cbnz w26, do_exit
+    cbz w27, do_exit
+
+    cbz w23, eof_eval
+    bl finalize_token
+    cbnz w26, do_exit
+
+eof_eval:
+    cmp w25, #1
+    b.ne eof_error
+    ldr x0, [x21]
+    bl print_int_nl
+    b do_exit
+
+eof_error:
+    bl write_error
+
+do_exit:
+    mov x0, #0
+    mov x8, #SYS_exit
+    svc #0
+
+finalize_token:
+    mov w12, w24
+    mov w23, #0
+    mov w24, #0
+
+    cmp w12, #1
+    b.ne tok_literal
+
+    ldrb w13, [x20]
+    cmp w13, #'+'
+    b.eq op_add
+    cmp w13, #'-'
+    b.eq op_sub
+    cmp w13, #'*'
+    b.eq op_mul
+    cmp w13, #'/'
+    b.eq op_div
+    cmp w13, #'%'
+    b.eq op_mod
+
+tok_literal:
+    mov w14, #0      // neg flag
+    mov w15, #0      // start index
+    ldrb w13, [x20]
+    cmp w13, #'-'
+    b.ne lit_after_sign
+    mov w14, #1
+    mov w15, #1
+
+lit_after_sign:
+    sub w16, w12, w15   // digits
+    cmp w16, #1
+    b.lt tok_error
+    cmp w16, #18
+    b.gt tok_error
+
+    add x0, x20, w15, uxtw
+    mov x1, #0
+    mov x2, #10
+    mov w3, #0
+
+lit_loop:
+    ldrb w4, [x0], #1
+    sub w5, w4, #48
+    cmp w5, #9
+    b.hi tok_error
+    madd x1, x1, x2, x5
+    add w3, w3, #1
+    cmp w3, w16
+    b.lo lit_loop
+
+    cbz w14, lit_push
+    neg x1, x1
+
+lit_push:
+    cmp w25, #STACK_CAP
+    b.hs tok_error
+    str x1, [x21, w25, uxtw #3]
+    add w25, w25, #1
+    ret
+
+op_prepare:
+    cmp w25, #2
+    b.lt tok_error
+    cmp w25, #STACK_CAP
+    b.hi tok_error
+    sub w25, w25, #1
+    ldr x7, [x21, w25, uxtw #3]   // b
+    sub w25, w25, #1
+    ldr x6, [x21, w25, uxtw #3]   // a
+    ret
+
+op_store:
+    str x12, [x21, w25, uxtw #3]
+    add w25, w25, #1
+    ret
+
+op_add:
+    bl op_prepare
+    cbnz w26, tok_ret
+    add x12, x6, x7
+    b op_store
+
+op_sub:
+    bl op_prepare
+    cbnz w26, tok_ret
+    sub x12, x6, x7
+    b op_store
+
+op_mul:
+    bl op_prepare
+    cbnz w26, tok_ret
+    mul x12, x6, x7
+    b op_store
+
+op_div:
+    bl op_prepare
+    cbnz w26, tok_ret
+    cbz x7, tok_error
+    mov x13, #1
+    lsl x13, x13, #63
+    cmp x6, x13
+    b.ne div_ok
+    cmn x7, #1
+    b.eq tok_error
+div_ok:
+    sdiv x12, x6, x7
+    b op_store
+
+op_mod:
+    bl op_prepare
+    cbnz w26, tok_ret
+    cbz x7, tok_error
+    mov x13, #1
+    lsl x13, x13, #63
+    cmp x6, x13
+    b.ne mod_ok
+    cmn x7, #1
+    b.eq tok_error
+mod_ok:
+    sdiv x13, x6, x7
+    msub x12, x13, x7, x6
+    b op_store
+
+tok_error:
+    mov w26, #1
+    bl write_error
+tok_ret:
+    ret
+
+write_error:
+    mov x0, #1
+    adrp x1, error_str
+    add x1, x1, :lo12:error_str
+    mov x2, #6
+    mov x8, #SYS_write
+    svc #0
+    ret
+
+print_int_nl:
+    add x3, x22, #32
+    mov w4, #10
+    sub x3, x3, #1
+    strb w4, [x3]
+
+    cmp x0, #0
+    b.ge pi_nonneg
+    mov w5, #1
+    neg x1, x0
+    b pi_mag_ready
+
+pi_nonneg:
+    mov w5, #0
+    mov x1, x0
+
+pi_mag_ready:
+    mov x2, #10
+    cbnz x1, pi_loop_entry
+    sub x3, x3, #1
+    mov w6, #'0'
+    strb w6, [x3]
+    b pi_sign
+
+pi_loop_entry:
+pi_loop:
+    udiv x7, x1, x2
+    msub x8, x7, x2, x1
+    sub x3, x3, #1
+    add w8, w8, #'0'
+    strb w8, [x3]
+    mov x1, x7
+    cbnz x1, pi_loop
+
+pi_sign:
+    cbz w5, pi_write
+    sub x3, x3, #1
+    mov w6, #'-'
+    strb w6, [x3]
+
+pi_write:
+    mov x0, #1
+    mov x1, x3
+    add x2, x22, #32
+    sub x2, x2, x3
+    mov x8, #SYS_write
+    svc #0
+    ret
+
+.section .rodata
+error_str:
+    .ascii "error\n"
+
+.section .bss
+.balign 16
+inbuf:
+    .zero INBUF_SIZE
+tokbuf:
+    .zero 1024
+stackbuf:
+    .zero 4096
+outbuf:
+    .zero 32

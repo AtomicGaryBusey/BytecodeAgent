@@ -1,0 +1,2205 @@
+
+$$thinking
+Let me write a complete Brainfuck interpreter in x86-64 assembly. Let me think through the design carefully.
+
+**Memory layout:**
+- `.bss` section:
+  - `input_buf`: 65536 bytes for reading all stdin
+  - `tape`: 30000 bytes for BF tape
+  - `output_buf`: 65536 bytes for output buffering
+  - `jump_table`: jump table for bracket matching - for each instruction position, store the matching bracket position (or 0 if not a bracket)
+
+**Algorithm:**
+
+1. Read all stdin into `input_buf`
+2. Find the first `!` - everything before is the BF program, everything after is BF input
+3. Build a jump table (bracket matching)
+4. Check bracket balance
+5. Execute the BF program
+6. Write output
+7. Exit with status 0 (or 1 if brackets unbalanced)
+
+**Bracket matching:**
+- I need to precompute for each `[` position, where the matching `]` is, and vice versa.
+- Use a stack approach. Stack depth up to 1000.
+- The jump table stores: for each position in the BF program, if it's `[`, store the matching `]` position + 1 (instruction after `]`); if it's `]`, store the matching `[` position + 1 (instruction after `[`).
+
+Wait, let me reconsider. The spec says:
+- `[` if cell is 0, jump to just after matching `]`
+- `]` if cell is not 0, jump back to just after matching `[`
+
+So for `[` at position i, we need to store the position just after the matching `]`.
+For `]` at position i, we need to store the position just after the matching `[`.
+
+But what exactly is "position"? The positions are in the BF program byte array. We need to track positions by instruction index (or byte position in the program string).
+
+Actually, let me think about how to execute:
+- Keep an instruction pointer (IP) that is a pointer or index into the BF program
+- For each byte at IP, dispatch on its value
+
+For the jump table, I'll use an array indexed by position in `input_buf` (from 0 to program_length-1). Each entry is a 4-byte (or 8-byte) value: the target IP for a bracket, or 0 for non-brackets.
+
+Actually, let me use 4-byte entries since positions fit in 32 bits.
+
+**Register allocation during execution:**
+- `r8`: current instruction pointer (index into input_buf)
+- `r9`: data pointer (index into tape, 0-29999)
+- `r10`: program length (index where `!` was found, or total input length)
+- `r11`: BF input start (index after `!`, or program_length if no `!`)
+- `r12`: total input length
+- `r13`: BF input current position
+- `r14`: BF input end position (= r12)
+- `r15`: output buffer position
+
+Actually, since the kernel overwrites `rcx` and `r11` on syscall, I need to be careful. Let me use registers that survive syscalls.
+
+Registers preserved across syscall: rax (return value), rbx, rdx (not modified? wait, rdx is an argument register... let me check), rsi, rdi, rbp, rsp, r8, r9, r10, r12, r13, r14, r15.
+
+Actually the syscall convention: kernel uses rax (syscall number, then return value), rdi, rsi, rdx, r10, r8, r9 for arguments (note: r10 instead of rcx for 4th arg). The kernel clobbers rcx and r11. All other registers are preserved.
+
+So safe to use across syscalls: rbx, rbp, r12, r13, r14, r15 (and rsp of course).
+
+Let me plan:
+- `rbx`: BF instruction pointer (index into input_buf, 0-based)
+- `rbp`: data pointer (index into tape)
+- `r12`: program length
+- `r13`: BF input start index
+- `r14`: BF input current position
+- `r15`: output buffer current position
+
+For syscalls, I'll need to save/restore some registers. Actually I'll just be careful about which registers I use inside syscalls.
+
+Let me design the data layout in `.bss`:
+
+```
+input_buf:   .zero 65536    # all stdin
+jump_table:  .zero 65536*4  # 4 bytes per position (u32 target)
+tape:        .zero 30000
+output_buf:  .zero 65536
+stack_buf:   .zero 4000     # bracket stack: 1000 entries * 4 bytes
+```
+
+Wait, the `.bss` total is at most 1 MiB. Let me calculate:
+- input_buf: 65536 bytes
+- jump_table: 65536 * 4 = 262144 bytes
+- tape: 30000 bytes
+- output_buf: 65536 bytes
+- stack_buf: 1000 * 4 = 4000 bytes
+
+Total: 65536 + 262144 + 30000 + 65536 + 4000 = 427216 bytes ≈ 417 KiB. Under 1 MiB, good.
+
+**Algorithm in detail:**
+
+1. **Read stdin:**
+```
+total_len = 0
+loop:
+  read(0, input_buf + total_len, 65536 - total_len)
+  if result <= 0: break
+  total_len += result
+```
+
+2. **Find `!`:**
+```
+prog_len = total_len
+bf_input_start = total_len  # default: no input
+for i in 0..total_len:
+  if input_buf[i] == '!':
+    prog_len = i
+    bf_input_start = i + 1
+    break
+```
+
+3. **Build jump table (bracket matching):**
+```
+stack = []  # positions of unmatched '['
+for i in 0..prog_len:
+  c = input_buf[i]
+  if c == '[':
+    stack.push(i)
+  elif c == ']':
+    if stack.empty(): return 1  # unbalanced
+    j = stack.pop()
+    jump_table[j] = i + 1  # '[' at j jumps to after ']'
+    jump_table[i] = j + 1  # ']' at i jumps to after '['
+if !stack.empty(): return 1  # unbalanced
+```
+
+Wait, the spec says:
+- `[` jumps to just after matching `]`
+- `]` jumps back to just after matching `[`
+
+So:
+- `jump_table[j]` (for `[` at j) = i + 1 (position after `]`)
+- `jump_table[i]` (for `]` at i) = j + 1 (position after `[`)
+
+Hmm wait: "jump back to just after the matching `[`" - so when `]` is non-zero, we jump to the position right after the `[`. That means we re-execute the `[` check... no wait: "just after the matching `[`" means IP = j+1, so we're at the first instruction inside the loop. Let me re-read:
+
+"[` if the cell is 0, jump to just after the matching `]`" - so IP = i+1 (after `]`)
+"`]` if the cell is not 0, jump back to just after the matching `[`" - so IP = j+1 (first instruction inside loop, after `[`)
+
+Actually wait - that would mean we re-execute the first instruction inside the loop without re-checking `[`. But that's wrong for Brainfuck semantics... Let me think again.
+
+No wait, "jump back to just after the matching `[`" means jump to the position of the `[` itself? Or after it?
+
+Actually in standard Brainfuck:
+- `[` checks cell; if 0, jump to just AFTER the `]`. Otherwise continue.
+- `]` checks cell; if non-zero, jump back to just AFTER the `[` (which is the first instruction inside the loop). Actually this is equivalent to jumping back to the `[` itself, because the `[` will then check again.
+
+The spec says "jump back to just after the matching `[`". So yes, IP becomes j+1.
+
+But actually, in many implementations, `]` jumps back to the `[` itself (IP = j), which then re-checks. That's equivalent to jumping to j+1 for the `]` rule, since the `[` with a non-zero cell just falls through to j+1 anyway.
+
+Let me use: for `]`, jump to j (the `[` itself), and let `[` re-check. This is more natural.
+
+Actually, the spec literally says "jump back to just after the matching `[`", so let me follow that: `]` → IP = j+1.
+
+OK let me code it up.
+
+4. **Execute:**
+```
+ip = 0  # instruction pointer
+dp = 0  # data pointer
+while ip < prog_len:
+  c = input_buf[ip]
+  ip++
+  switch c:
+    '>': dp++
+    '<': dp--
+    '+': tape[dp]++
+    '-': tape[dp]--
+    '.': output_buf[out_pos++] = tape[dp]
+    ',': 
+      if bf_input_pos < total_len:
+        tape[dp] = input_buf[bf_input_pos++]
+      else:
+        tape[dp] = 0
+    '[':
+      if tape[dp] == 0:
+        ip = jump_table[ip-1]  # since we already incremented ip
+    ']':
+      if tape[dp] != 0:
+        ip = jump_table[ip-1]
+```
+
+Wait, I increment ip before switching. Let me adjust: I'll read c = input_buf[ip], then check the char, then increment ip (or set ip to jump target).
+
+Actually let me keep it simple: read c = input_buf[ip], don't increment yet, process, then increment (or jump).
+
+Actually let me just increment first and use ip-1 for the table lookup... that's messy. Let me not pre-increment:
+
+```
+ip = 0
+while ip < prog_len:
+  c = input_buf[ip]
+  switch c:
+    '>': dp++; ip++
+    '<': dp--; ip++
+    '+': tape[dp]++; ip++
+    '-': tape[dp]--; ip++
+    '.': output_buf[out_pos++] = tape[dp]; ip++
+    ',': ...; ip++
+    '[': 
+      if tape[dp] == 0: ip = jump_table[ip]
+      else: ip++
+    ']':
+      if tape[dp] != 0: ip = jump_table[ip]
+      else: ip++
+    default: ip++  # ignore
+```
+
+This is cleaner.
+
+5. **Write output:**
+```
+write(1, output_buf, out_pos)
+```
+(May need multiple writes if write returns less, but typically it won't. The spec says write returns count. Actually the spec says "write(fd, buf, count) with fd 1 ... returns count." so it always succeeds fully.)
+
+6. **Exit with status 0.**
+
+Now let me write the assembly.
+
+**Key details:**
+- Addresses: use `[rip + symbol]` for RIP-relative addressing, or just `[symbol + reg]` as absolute (the problem says absolute works).
+- For the jump table indexed by position: `jump_table + ip*4` or use a register.
+- The tape: `tape + dp` or use a register pointing to tape base.
+
+Let me think about which registers to use and when:
+
+During reading:
+- Just use rdi, rsi, rdx, rax for syscalls
+- Use r12 for running total
+
+During finding `!`:
+- r12 = total length
+- r13 = prog_len (modified as we scan)
+- r14 = bf_input_start
+
+During bracket matching:
+- r12 = prog_len
+- Use rsi/rdi/rbx/rbp as counters since no syscalls here
+- Need a stack pointer into stack_buf
+
+During execution:
+- rbx = instruction pointer (index)
+- rbp = data pointer (index)
+- r12 = prog_len
+- r13 = bf_input_start
+- r14 = bf_input_pos (current position in bf input)
+- r15 = output position
+
+Actually I need total_len too. Let me reconsider:
+- r12 = prog_len
+- r13 = bf_input_start (= prog_len + 1 if `!` found, else = total_len)
+- r14 = total_len (for end of bf input)
+- r15 = output_buf_pos
+
+And bf_input_pos can be maintained in memory, or I can use... hmm, I've used all callee-save registers. Let me put bf_input_pos in a memory location, or use rbp for it.
+
+Wait: rbx, r12, r13, r14, r15 are all callee-saved. rbp too. I have:
+- rbx: ip
+- rbp: dp  
+- r12: prog_len
+- r13: bf_input_pos (current read position)
+- r14: total_len (end of bf input)
+- r15: output_buf_pos
+
+That works! r13 starts at bf_input_start, advances up to r14 (total_len).
+
+For the dot (`.`) command, writing to output_buf is simple: `mov byte ptr [rip + output_buf + r15], al` (but this uses r15 as an index - need to combine base + index).
+
+Actually, `mov byte ptr [output_buf + r15]` would be absolute+register. That's valid: `mov [output_buf + r15], al`.
+
+Let me code this up now.
+
+```asm
+.globl _start
+
+# Constants
+TAPE_SIZE = 30000
+INPUT_MAX = 65536
+STACK_DEPTH = 1000
+
+.text
+
+_start:
+    # Read all stdin into input_buf
+    xor r12d, r12d           # total_len = 0
+
+read_loop:
+    mov eax, 0               # sys_read
+    mov edi, 0               # fd = stdin
+    lea rsi, [rip + input_buf]
+    add rsi, r12             # buf + offset
+    mov edx, INPUT_MAX
+    sub edx, r12d            # remaining space
+    jle read_done            # if no space left, stop
+    syscall
+    test rax, rax
+    jle read_done            # 0 or error
+    add r12d, eax
+    jmp read_loop
+
+read_done:
+    # r12 = total input length
+
+    # Find first '!' to split program and input
+    xor ecx, ecx             # i = 0
+    mov r13d, r12d           # prog_len = total_len (default: no '!')
+    lea rsi, [rip + input_buf]
+
+find_bang:
+    cmp ecx, r12d
+    jge find_bang_done
+    movzx eax, byte ptr [rsi + rcx]
+    cmp eax, 0x21            # '!'
+    je found_bang
+    inc ecx
+    jmp find_bang
+
+found_bang:
+    mov r13d, ecx            # prog_len = position of '!'
+    # bf_input_start = ecx + 1
+    lea eax, [ecx + 1]
+    # r14 = total_len, bf_input_pos starts at eax
+    # We'll store bf_input_start in memory or just compute
+    # Actually let r14 = total_len, and use a memory var for bf_input_pos
+    # Hmm, let me reconsider register allocation
+    
+find_bang_done:
+    # r13 = prog_len
+    # We need: bf_input_pos (starts at prog_len+1 if '!' found, else prog_len)
+    # r14 = total_len = r12
+    
+    # Let me store bf_input_start in a memory location
+    # and bf_input_pos in r14 (mutable)
+    # r12 stays as total_len (end of bf input)
+```
+
+Hmm, I'm getting confused. Let me restructure:
+
+**Registers:**
+- r12: total_len (read-only after setup)
+- r13: prog_len (read-only after setup)  
+- r14: bf_input_pos (mutable, starts at prog_len+1 or prog_len if no '!')
+- r15: out_pos (mutable, starts at 0)
+
+During execution:
+- rbx: instruction pointer (ip)
+- rbp: data pointer (dp)
+
+That uses all 6 callee-save registers. Perfect.
+
+Let me also think about the bracket matching stack. I'll use a `.bss` area for it. The stack pointer for it can be kept in a register during the bracket-matching phase (before execution), or in memory.
+
+Let me write the full assembly:
+
+```asm
+.globl _start
+
+TAPE_SIZE = 30000
+INPUT_MAX = 65536
+
+.text
+
+_start:
+    # Phase 1: Read all stdin
+    xor r12d, r12d       # r12 = total_len = 0
+
+.read_loop:
+    mov eax, 0
+    xor edi, edi         # fd = 0
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov edx, INPUT_MAX
+    sub edx, r12d
+    jle .read_done
+    syscall
+    test rax, rax
+    jle .read_done
+    add r12d, eax
+    jmp .read_loop
+
+.read_done:
+    # Phase 2: Find '!'
+    # r12 = total_len
+    xor ecx, ecx
+    lea rbx, [rip + input_buf]   # temporarily use rbx as base
+
+.find_bang:
+    cmp ecx, r12d
+    jge .no_bang
+    movzx eax, byte ptr [rbx + rcx]
+    cmp al, 0x21
+    je .found_bang
+    inc ecx
+    jmp .find_bang
+
+.found_bang:
+    mov r13d, ecx        # prog_len = position of '!'
+    lea r14d, [ecx + 1]  # bf_input_pos = prog_len + 1
+    jmp .phase3
+
+.no_bang:
+    mov r13d, r12d       # prog_len = total_len
+    mov r14d, r12d       # bf_input_pos = total_len (no input)
+    # r14 = r12 means bf input is empty
+
+.phase3:
+    # Phase 3: Build jump table (bracket matching)
+    # Scan through input_buf[0..r13) looking for '[' and ']'
+    # Use a stack in stack_buf
+    # Stack pointer: rdi (index into stack_buf, in terms of 4-byte entries)
+    # r13 = prog_len
+    xor ecx, ecx         # i = 0
+    xor edi, edi         # stack top index (number of entries)
+    lea rsi, [rip + input_buf]
+    lea rdx, [rip + jump_table]
+    lea rbp, [rip + stack_buf]  # bracket stack
+
+.build_jt:
+    cmp ecx, r13d
+    jge .build_jt_done
+    movzx eax, byte ptr [rsi + rcx]
+    cmp al, '['
+    je .push_bracket
+    cmp al, ']'
+    je .pop_bracket
+    inc ecx
+    jmp .build_jt
+
+.push_bracket:
+    # stack_buf[edi] = ecx (current position)
+    mov dword ptr [rbp + rdi*4], ecx
+    inc edi
+    inc ecx
+    jmp .build_jt
+
+.pop_bracket:
+    test edi, edi
+    jz .unbalanced       # stack empty, unmatched ']'
+    dec edi
+    mov eax, dword ptr [rbp + rdi*4]   # j = stack top (position of '[')
+    # jump_table[j] = ecx + 1   ('[' at j → after ']')
+    mov dword ptr [rdx + rax*4], ecx
+    # Actually: jump_table[j] should be ecx+1? No wait, let me reconsider.
+    # When we hit '[' with cell=0, we want ip = position_after_']' = ecx+1
+    # When we hit ']' with cell!=0, we want ip = position_after_'[' = j+1
+    # Hmm, but actually for ']' we might want to jump to '[' position (j) so it re-checks
+    # The spec says: ']' if non-zero, jump to just after '[', i.e., j+1
+    lea ebx, [eax + 1]   # j+1
+    mov dword ptr [rdx + rcx*4], ebx    # jump_table[']'] = j+1
+    lea ebx, [ecx + 1]   # ecx+1
+    mov dword ptr [rdx + rax*4], ebx    # jump_table['['] = ecx+1
+    inc ecx
+    jmp .build_jt
+
+.build_jt_done:
+    test edi, edi        # check stack empty
+    jnz .unbalanced
+    jmp .execute
+
+.unbalanced:
+    mov eax, 60          # exit
+    mov edi, 1           # status = 1
+    syscall
+
+.execute:
+    # r12 = total_len
+    # r13 = prog_len
+    # r14 = bf_input_pos
+    # r15 = out_pos = 0
+    xor r15d, r15d
+    xor ebx, ebx         # ip = 0
+    xor ebp, ebp         # dp = 0
+    lea rsi, [rip + input_buf]
+    lea rdx, [rip + jump_table]
+    lea rdi, [rip + tape]  # tape base... but rdi gets clobbered by syscalls
+
+Hmm, rdi and rsi get clobbered during syscalls (they're used as arguments). I need to either:
+1. Load these base addresses from memory each time I need them, or
+2. Use absolute addressing (the problem says it works), or
+3. Save/restore around syscalls
+
+Option 2 is cleanest. Let me use absolute addressing for the data arrays. The problem says "absolute forms (`mov esi, offset buffer`, `movzx eax, byte ptr [table + rcx]`) work as well."
+
+So I can do `movzx eax, byte ptr [input_buf + rbx]` for instruction fetch, `movzx eax, byte ptr [tape + rbp]` for tape access, etc.
+
+Let me rewrite using absolute addressing. This simplifies everything since I don't need to maintain base registers.
+
+Actually wait - for 64-bit absolute addressing, the form would be `[tape + rbp]` where `tape` is a 64-bit absolute address. Since the program is linked at fixed low addresses (the problem says so), this should work. The assembler will generate 32-bit zero-extended absolute + register addressing (SIB form).
+
+Let me rewrite:
+
+```asm
+.globl _start
+
+TAPE_SIZE = 30000
+INPUT_MAX = 65536
+
+.text
+
+_start:
+    # Phase 1: Read all stdin into input_buf
+    xor r12d, r12d       # r12 = total_len = 0
+
+read_loop:
+    xor eax, eax         # sys_read = 0
+    xor edi, edi         # fd = 0 (stdin)
+    lea rsi, [rip + input_buf]
+    add rsi, r12         # buf + total_len
+    mov edx, INPUT_MAX
+    sub edx, r12d        # bytes remaining
+    jle read_done        # no space left
+    syscall
+    test rax, rax
+    jle read_done        # EOF or error
+    add r12d, eax
+    jmp read_loop
+
+read_done:
+    # r12 = total_len
+
+    # Phase 2: Find first '!'
+    xor ecx, ecx         # i = 0
+
+find_bang_loop:
+    cmp ecx, r12d
+    jge find_bang_no     # no '!' found
+    movzx eax, byte ptr [input_buf + rcx]
+    cmp al, 0x21         # '!'
+    je find_bang_yes
+    inc ecx
+    jmp find_bang_loop
+
+find_bang_yes:
+    # '!' found at position ecx
+    mov r13d, ecx        # prog_len = ecx
+    lea r14d, [ecx + 1]  # bf_input_pos = ecx + 1
+    jmp phase3
+
+find_bang_no:
+    mov r13d, r12d       # prog_len = total_len
+    mov r14d, r12d       # bf_input_pos = total_len (no bf input)
+
+phase3:
+    # Phase 3: Build jump table
+    # r13 = prog_len, r12 = total_len, r14 = initial bf_input_pos
+    xor ecx, ecx         # i = 0
+    xor edi, edi         # bracket stack pointer (count)
+
+build_loop:
+    cmp ecx, r13d
+    jge build_done
+    movzx eax, byte ptr [input_buf + rcx]
+    cmp al, '['
+    je do_open
+    cmp al, ']'
+    je do_close
+    inc ecx
+    jmp build_loop
+
+do_open:
+    mov dword ptr [stack_buf + rdi*4], ecx
+    inc edi
+    inc ecx
+    jmp build_loop
+
+do_close:
+    test edi, edi
+    jz exit_unbalanced
+    dec edi
+    mov eax, dword ptr [stack_buf + rdi*4]   # j = matching '['
+    # jump_table[j] = ecx + 1 (after ']')
+    lea ebx, [ecx + 1]
+    mov dword ptr [jump_table + rax*4], ebx
+    # jump_table[ecx] = eax + 1 (after '[')  ... wait
+    # Hmm, for ']': when non-zero, jump to j+1 (first instruction in loop body)
+    # But that skips re-checking '['. Let me re-read the spec.
+    
+    # Spec: ']' if non-zero, "jump back to just after the matching '['"
+    # This means IP = j+1 (position right after '[')
+    # This skips re-executing '[' - which means the loop runs the body again directly
+    # That's actually the standard interpretation.
+    
+    # But wait: if we jump to j+1, we don't re-check '['. To loop, we need to
+    # eventually hit ']' again and jump back. This is correct - each loop iteration
+    # consists of: '[' (check), body, ']' (re-check and loop back to after '[').
+    # So for ']', we jump back to j+1 to run the body again.
+    # But this means '[' is only checked once, at the start of each "try".
+    # Hmm, that seems off. Let me think:
+    
+    # Actually in standard BF, ']' jumps BACK to the '[', causing '[' to re-check.
+    # Spec says "jump back to just after the matching '['", which would skip the '[' check.
+    # This would be an infinite loop if the cell never becomes 0!
+    
+    # Wait, I'm re-reading: 
+    # "']' if the cell is not 0, jump back to just after the matching '['".
+    # Hmm, this says jump to just after '['. So IP = j+1, skipping the '[' check.
+    # This IS the standard BF semantics! Because when you're looping, you want to
+    # re-execute the body, not re-check the '['. The exit condition is naturally when
+    # the body sets the cell to 0, and then ']' doesn't jump back.
+    
+    # Actually wait, no. Standard BF semantics: ']' if non-zero, jumps back to the '['.
+    # Then '[' re-checks. If still non-zero, executes body again. If zero, jumps past.
+    # 
+    # This spec says jump to "just after '['", which is equivalent IF the cell is
+    # non-zero (since '[' with non-zero cell just falls through to j+1 anyway).
+    # So both interpretations are equivalent in behavior! The difference is only
+    # if jumping to '[' vs j+1 when cell is non-zero - and since '[' with non-zero
+    # cell goes to j+1, the effect is the same.
+    #
+    # So jump_table[i (']' pos)] = j + 1 is correct per spec.
+    
+    lea ebx, [eax + 1]   # j+1
+    mov dword ptr [jump_table + rcx*4], ebx
+    inc ecx
+    jmp build_loop
+
+build_done:
+    test edi, edi
+    jnz exit_unbalanced
+
+    # Phase 4: Execute
+    xor r15d, r15d       # out_pos = 0
+    xor ebx, ebx         # ip = 0
+    xor ebp, ebp         # dp = 0
+
+exec_loop:
+    cmp ebx, r13d
+    jge exec_done
+
+    movzx eax, byte ptr [input_buf + rbx]
+
+    cmp al, '>'
+    je cmd_gt
+    cmp al, '<'
+    je cmd_lt
+    cmp al, '+'
+    je cmd_plus
+    cmp al, '-'
+    je cmd_minus
+    cmp al, '.'
+    je cmd_dot
+    cmp al, ','
+    je cmd_comma
+    cmp al, '['
+    je cmd_lbrace
+    cmp al, ']'
+    je cmd_rbrace
+    # else: ignore
+    inc ebx
+    jmp exec_loop
+
+cmd_gt:
+    inc ebp
+    inc ebx
+    jmp exec_loop
+
+cmd_lt:
+    dec ebp
+    inc ebx
+    jmp exec_loop
+
+cmd_plus:
+    inc byte ptr [tape + rbp]
+    inc ebx
+    jmp exec_loop
+
+cmd_minus:
+    dec byte ptr [tape + rbp]
+    inc ebx
+    jmp exec_loop
+
+cmd_dot:
+    movzx eax, byte ptr [tape + rbp]
+    mov byte ptr [output_buf + r15], al
+    inc r15d
+    inc ebx
+    jmp exec_loop
+
+cmd_comma:
+    cmp r14d, r12d       # bf_input_pos >= total_len?
+    jge cmd_comma_zero
+    movzx eax, byte ptr [input_buf + r14]
+    mov byte ptr [tape + rbp], al
+    inc r14d
+    inc ebx
+    jmp exec_loop
+
+cmd_comma_zero:
+    mov byte ptr [tape + rbp], 0
+    inc ebx
+    jmp exec_loop
+
+cmd_lbrace:
+    movzx eax, byte ptr [tape + rbp]
+    test al, al
+    jnz cmd_lbrace_skip  # cell != 0, continue
+    # cell == 0, jump to after matching ']'
+    mov ebx, dword ptr [jump_table + rbx*4]
+    jmp exec_loop
+cmd_lbrace_skip:
+    inc ebx
+    jmp exec_loop
+
+cmd_rbrace:
+    movzx eax, byte ptr [tape + rbp]
+    test al, al
+    jz cmd_rbrace_skip   # cell == 0, fall through
+    # cell != 0, jump back
+    mov ebx, dword ptr [jump_table + rbx*4]
+    jmp exec_loop
+cmd_rbrace_skip:
+    inc ebx
+    jmp exec_loop
+
+exec_done:
+    # Write output
+    test r15d, r15d
+    jz exit_ok
+    
+    mov eax, 1           # sys_write
+    mov edi, 1           # fd = stdout
+    lea rsi, [rip + output_buf]
+    mov edx, r15d
+    syscall
+
+exit_ok:
+    mov eax, 60          # sys_exit
+    xor edi, edi         # status = 0
+    syscall
+
+exit_unbalanced:
+    mov eax, 60
+    mov edi, 1
+    syscall
+
+.section .bss
+.align 16
+input_buf:  .zero 65536
+jump_table: .zero 262144    # 65536 * 4 bytes
+tape:       .zero 30000
+output_buf: .zero 65536
+stack_buf:  .zero 4000      # 1000 * 4 bytes
+```
+
+Wait, there's an issue. In the bracket-matching phase I use `rbx` for `j+1` and `edi` for stack pointer. But I'm also using `rbx` as the IP during execution. During bracket matching, rbx is used as a temp (for the `lea ebx, [ecx + 1]` and `lea ebx, [eax + 1]` instructions) but that should be fine since execution hasn't started yet.
+
+Actually wait, I use `lea ebx, [ecx+1]` and `lea ebx, [eax+1]` - that should be fine.
+
+But there's a potential issue: in the `do_close` label, I have:
+```
+lea ebx, [ecx + 1]
+mov dword ptr [jump_table + rax*4], ebx
+lea ebx, [eax + 1]
+mov dword ptr [jump_table + rcx*4], ebx
+```
+
+This is wrong! After the second `lea ebx, [eax + 1]`, I write to `jump_table[ecx]`. But at this point `eax` already contains `j` (the '[' position from the stack), so `eax+1` = `j+1`. That's correct.
+
+Wait, let me re-trace `do_close`:
+1. `dec edi` → edi = stack top - 1
+2. `mov eax, [stack_buf + rdi*4]` → eax = j (position of '[')
+3. `lea ebx, [ecx+1]` → ebx = ecx+1 (position after ']')
+4. `mov [jump_table + rax*4], ebx` → jump_table[j] = ecx+1 ✓ ('[' at j, cell=0 → jump to after ']')
+5. `lea ebx, [eax+1]` → ebx = j+1 (position after '[')
+6. `mov [jump_table + rcx*4], ebx` → jump_table[ecx] = j+1 ✓ (']' at ecx, cell!=0 → jump to after '[')
+7. `inc ecx` → advance past ']'
+
+That looks correct.
+
+One issue: I need to make sure `input_buf` can be accessed with `[input_buf + rcx]` where `input_buf` is an absolute address. In 64-bit mode, the encoding for `[disp32 + reg64]` works for the low 2GB of address space. Since the BSS section will be at a low address (the program is linked at fixed low addresses), this should work.
+
+Actually, wait - the problem says "The program is linked at fixed low addresses, so absolute forms (`mov esi, offset buffer`, `movzx eax, byte ptr [table + rcx]`) work as well." So yes, this is valid.
+
+But in GNU as, will `movzx eax, byte ptr [input_buf + rcx]` work? In Intel syntax, `input_buf` refers to the absolute address of the label. Yes, this should work.
+
+Actually I need to double-check: in GNU as with `.intel_syntax noprefix`, `[symbol + reg]` creates a displacement+register addressing mode where the symbol address is the displacement. This generates a 32-bit displacement in the instruction encoding, which is sign-extended to 64 bits. For programs linked at addresses below 2GB (which is the case for Linux static executables), the high bit of the 32-bit address is 0, so sign extension works correctly.
+
+Let me also think about the write output step. The problem says "write returns count" so a single write should suffice. But what if `r15d` is 0? I should skip the write in that case (can't write 0 bytes anyway).
+
+Also, I should handle the case where the write might be partial - but the spec says write returns count, so it always writes all bytes. I'll keep a single write.
+
+Let me also double-check: for the bracket check, the problem says "bracket nesting is at most 1000 deep". So my stack of 1000 entries is sufficient.
+
+Let me also reconsider the read loop. The problem says the total input is at most 65536 bytes. I'm reading at most `INPUT_MAX - total_len` bytes each time. If total_len reaches 65536, the remaining space is 0 and I stop. That's correct.
+
+Actually, wait: `edx = INPUT_MAX - r12d`. But r12d is a 32-bit register. `sub edx, r12d` will subtract r12d from edx. If r12d >= INPUT_MAX (65536), edx becomes 0 or negative. The `jle` checks for `edx <= 0`, which catches both. Good.
+
+Actually there's an issue: `jle` is a signed jump. If `edx = 0`, we won't read more. If `edx < 0` (overflow, which won't happen since total_len <= 65536), we'd stop. That's correct.
+
+Hmm, but what if `edx` is exactly 0 (total_len = 65536)? Then `jle` triggers and we stop. Good.
+
+Let me also think about whether I need to handle the write of output in multiple chunks. The problem says write returns count always, and output is at most 65536 bytes. I'll do a single write.
+
+Now, there's also the issue of local labels. The problem says I can use numbered labels like `1:` referenced as `1f`/`1b`, or regular labels. Regular labels starting with `.` are local in GAS. Wait, actually in GAS with Intel syntax... let me check.
+
+In GNU AS, labels starting with `.L` are local (not exported). Regular labels with `.` prefix might or might not work. Actually, the standard local labels in GAS are `.Lname` (linker local) or the numeric labels `1:`...`9:`. But in practice, any label followed by `:` works within the file.
+
+Actually, looking at the problem statement again, it says "Labels `name:` in any section, and GNU local labels `1:` referenced as `1f` (next) / `1b` (previous)." So I should use alphanumeric labels or numeric local labels.
+
+Let me remove the `.` prefix from my labels and make them regular labels (or use numeric local labels). But I need to be careful about naming conflicts with reserved words or directives.
+
+Actually wait - the problem says `.` starts comments... no wait, it says "Comments start with `#`". So `.` in label names should be fine. But let me just use regular names without `.` prefix to be safe.
+
+Let me also reconsider: in the read loop, `lea rsi, [rip + input_buf]; add rsi, r12` can be simplified to... actually it's fine.
+
+Actually, let me reconsider using `lea rsi, [rip + input_buf]` + `add rsi, r12`. Alternatively, I can use absolute addressing: `mov rsi, offset input_buf; add rsi, r12` or even `lea rsi, [input_buf + r12]` which should work if input_buf is a 32-bit absolute address.
+
+Hmm, `lea rsi, [input_buf + r12]` - in Intel syntax, this would be `lea rsi, [disp32 + r12]` which is valid. Let me use that for clarity.
+
+Actually, for the read syscall, I need `buf = input_buf + total_len`. Let me just do:
+```asm
+mov rsi, offset input_buf
+add rsi, r12
+```
+
+or use RIP-relative:
+```asm
+lea rsi, [rip + input_buf]
+add rsi, r12
+```
+
+Both work. Let me use the RIP-relative form for consistency.
+
+One more thing: the problem says to handle the case where `read` returns fewer bytes than requested. My loop already handles this by looping until `read` returns 0.
+
+Also, I need to handle `read` returning an error (negative). But the problem says "Any other system call number, another file descriptor, ... stops the program with an error". So I'll assume read on fd 0 always works. But just in case, I use `jle read_done` which handles both 0 (EOF) and negative (error).
+
+Let me also make sure I initialize the tape. Since it's in `.bss`, it's zero-initialized. Good.
+
+Now let me think about the output. The problem says the output must be written before the program exits. I write it all at once after execution. If `r15 == 0`, I skip the write (can't write 0 bytes). Actually, writing 0 bytes should be a no-op, but let me skip it to be safe.
+
+Wait, what if the write is interrupted (EINTR)? The problem says write returns count, so I'll assume no interruption. Single write is fine.
+
+Let me now write the complete, clean assembly:
+
+Actually, I realize there might be an issue with how I declared `.bss` variables. The `.zero N` directive in `.bss` should work for allocating space.
+
+Also, I should check: can I use `input_buf + rcx` as an addressing mode where `input_buf` is in `.bss`? Let me think...
+
+In GNU AS with Intel syntax, `[input_buf + rcx]` where `input_buf` is a symbol resolves to `[disp32 + rcx*1]` (or similar). This is a valid x86-64 addressing mode. The assembler will use the 32-bit displacement form since the program is at low addresses.
+
+Actually, I realize there might be an issue with 64-bit vs 32-bit registers. `input_buf + rcx` uses `rcx` as a 64-bit register. `input_buf + ecx` would use the 32-bit zero-extended form. Both should work, but let me be consistent.
+
+Since `ecx` holds indices up to 65536 (< 2^17), using 32-bit register ecx vs 64-bit rcx in the address should give the same result (ecx is zero-extended when used in an address calculation anyway in 64-bit mode? No, actually: `[symbol + ecx]` would use the 32-bit register, which is zero-extended to 64 bits for the effective address calculation. Actually in x86-64, you can use 32-bit or 64-bit base/index registers. When a 32-bit register is used as an index/base, it's zero-extended. So `[input_buf + ecx]` and `[input_buf + rcx]` are equivalent when ecx = rcx (low 32 bits the same). Let me use 32-bit registers for indices where possible.
+
+Actually, I just realized: in 64-bit address calculations, using 32-bit registers as index/base causes the CPU to zero-extend them. But the assembler might not support `[symbol + ecx]` in Intel syntax (it might require 64-bit registers for 64-bit addressing). Let me use 64-bit registers in addressing modes to be safe: `[input_buf + rcx]`, `[tape + rbp]`, etc.
+
+Since my indices are always non-negative and small (< 65536 for input, < 30000 for tape), using the 64-bit register version of the same value is fine (the upper 32 bits are always 0 when I store values as `mov r13d, ecx` or similar).
+
+Actually, one more thing I need to check: when I do `cmp ecx, r13d` and `ecx` is used as a 32-bit register, while r13d is also 32-bit... wait, those are different registers. Actually `r13d` is the lower 32 bits of `r13`. And `ecx` is the lower 32 bits of `rcx`. So `cmp ecx, r13d` compares two 32-bit values. That's correct.
+
+Also: `mov r13d, ecx` - this moves the 32-bit value of ecx into r13d, zero-extending to 64 bits. So r13 (the full 64-bit register) = zero-extended(ecx). Good.
+
+Let me now write the complete, clean version:
+
+One concern: the `[input_buf + rcx]` addressing. Here, `input_buf` is a symbol in .bss. In x86-64, the encoding for `[disp32 + reg64]` uses a 32-bit sign-extended displacement. So if `input_buf` is at address > 2^31, this won't work. But since we're linking a simple static executable, the data should be in the first 2GB (addresses < 2^31), so the 32-bit displacement is not sign-extended problematically.
+
+Actually, standard ELF executables on Linux load at base address 0x400000 (4 MB), and the BSS section follows the data section. For a small program like this, all addresses will be well within the first 2GB (actually within the first few MB), so 32-bit displacements work fine.
+
+OK, let me finalize and write clean code. Let me also think about potential issues:
+
+1. The `lea ebx, [ecx + 1]` - this is a 32-bit LEA that truncates to 32 bits (which is then zero-extended to 64 bits in rbx). Since ecx < 65536, ecx + 1 < 65537, no overflow. ✓
+
+2. `mov dword ptr [jump_table + rax*4], ebx` - rax holds a 32-bit position (< 65536), so rax*4 < 262144. The jump_table is 262144 bytes. ✓
+
+3. During execution, `rbx` is used as IP (index into input_buf, 0 to prog_len-1). `rbp` is used as DP (index into tape, 0 to 29999). But wait: if I use rbx as IP, then `[input_buf + rbx]` uses the full 64-bit register. Since rbx always holds a non-negative value < 65536, the upper 32 bits of rbx are always 0. ✓
+
+4. `[tape + rbp]` - rbp holds DP, 0 to 29999. The tape is 30000 bytes. ✓
+
+5. `[output_buf + r15]` - r15 holds out_pos, 0 to 65535. The output_buf is 65536 bytes. ✓
+
+6. `[jump_table + rbx*4]` - rbx holds IP, < 65536. jump_table is 65536*4 = 262144 bytes. ✓
+
+Looks good. Let me write the final code.
+
+Ah wait, one more thing: the output write. I do a single write for all output. The spec says write returns count, so I don't need to loop. But what if r15 is 0 (no output)? I should check and skip. Let me add that check.
+
+Also, I should make sure the write syscall doesn't corrupt my registers. Since I'm done executing at that point, I only need r15d (output size) which I save in rdx for the syscall. After the write, I just exit. So register corruption doesn't matter.
+
+Actually wait: I need `lea rsi, [rip + output_buf]` or `mov rsi, offset output_buf` for the write syscall. I need to be careful that rsi is set up correctly. Since I'm using `lea rsi, [rip + output_buf]`, it should work.
+
+Here's my final attempt at the code. Let me be careful and write it cleanly.
+
+Actually, I realize I should also think about: what if there's exactly one `!` and nothing after it? Then bf_input_start = prog_len + 1 = total_len, and r14 = total_len = r12. So r14 == r12, and any `,` instruction will store 0. ✓
+
+And what if there's no `!` and no input (empty stdin)? Then total_len = 0, prog_len = 0, bf_input_pos = 0 = total_len. The BF program is empty (prog_len = 0), so the execution loop immediately exits. ✓
+
+What about an empty BF program with valid brackets (vacuously balanced)? stack is empty after the scan, so no unbalanced error. ✓
+
+Let me also think about: what if the BF program has a `[` but `]` with the same match? Well, that's what the bracket matching builds. For `[]`, j (position of `[`) gets jump_table[j] = j+2 (after `]`), and jump_table[j+1] = j+1 (after `[`). When cell is 0 at `[`, we jump to j+2 (past the `]`). When cell is non-zero at `]`, we jump to j+1 (which is the `]` itself... wait no). Hmm.
+
+Let me re-trace for `[]`:
+- `[` is at position 0, `]` is at position 1
+- When we process `]` at position 1 (ecx=1):
+  - j = stack.pop() = 0
+  - jump_table[j=0] = ecx+1 = 2 (after ']')
+  - jump_table[ecx=1] = j+1 = 1 (position after '[')
+
+So when at `[` (ip=0) with cell=0: ip = jump_table[0] = 2. ✓ (skip both)
+When at `[` (ip=0) with cell!=0: ip becomes 1 (next instruction, which is `]`).
+When at `]` (ip=1) with cell!=0: ip = jump_table[1] = 1. 
+
+Wait, that's ip=1 again! That means we'd loop forever at `]` with the cell non-zero. That's wrong!
+
+Let me re-examine. For `[]`:
+- `[` at position 0, `]` at position 1
+- jump_table[1] (for `]` at position 1) = j+1 = 0+1 = 1
+
+So when `]` has cell!=0, we set ip=1, which is the `]` again. Infinite loop!
+
+The issue is: for `]` to work correctly, it should jump back so that we re-execute the body of the loop. For `[]`, the body is empty. The intent is: `[` with non-zero cell → go into body → reach `]` → if still non-zero, go back to start of body → ...
+
+For `[]`:
+- Start at `[` (ip=0), cell=5
+- Cell non-zero, don't jump: ip = 1
+- At `]` (ip=1), cell=5, non-zero: ip = jump_table[1] = 1 → at `]` again!
+
+That's wrong. The correct behavior should be:
+- `]` with non-zero: jump back to `[` or to the first instruction of the body (which is the same position: `[`+1 = 1, but there's nothing there... the body is empty).
+
+Actually, for `[]` with non-zero cell, standard BF is an infinite loop. So any implementation would loop forever here. The test programs guarantee they never loop forever (they execute at most 5000000 commands). So `[]` with non-zero cell would be an infinite loop in correct BF anyway.
+
+But my implementation: at `]` with non-zero, ip = jump_table[1] = 1 (itself). That's indeed an infinite loop, but it's executing the `]` instruction over and over. That should still be counted as executing the `]` instruction repeatedly, which would hit the 5000000 instruction limit (or the 200,000,000 total instruction limit).
+
+Actually, the test programs "never move the pointer outside cells 0..29999, write at most 65536 output bytes, and execute at most 5000000 commands" - so we're guaranteed the BF program terminates. So infinite loops in correct BF (like `[]` with non-zero cell) won't happen in the test cases. Good.
+
+But wait, is my implementation correct for a typical loop like `[-]` (decrement until zero)?
+
+`[-]` : `[` at 0, `-` at 1, `]` at 2.
+
+Build:
+- pos 0: `[` → stack.push(0), stack=[0]
+- pos 1: `-` → ignore
+- pos 2: `]` → j = stack.pop() = 0
+  - jump_table[0] = 2+1 = 3 (after `]`, which is past the program)
+  - jump_table[2] = 0+1 = 1 (after `[`)
+
+Execute with cell=3:
+- ip=0 (`[`), cell=3≠0: ip = 1
+- ip=1 (`-`), cell: 3→2, ip=2
+- ip=2 (`]`), cell=2≠0: ip = jump_table[2] = 1
+- ip=1 (`-`), cell: 2→1, ip=2
+- ip=2 (`]`), cell=1≠0: ip=1
+- ip=1 (`-`), cell: 1→0, ip=2
+- ip=2 (`]`), cell=0: ip=3
+- ip=3 ≥ prog_len=3: done
+
+Cell is now 0. ✓
+
+Great, the logic is correct!
+
+Now let me also trace `[]` with cell=5:
+- ip=0 (`[`), cell=5≠0: ip=1
+- ip=1 (`]`), cell=5≠0: ip = jump_table[1] = 0+1 = 1
+- ip=1 (`]`), cell=5≠0: ip=1
+- ...infinite loop ✓ (correct BF behavior, but won't occur in tests)
+
+And `[]` with cell=0:
+- ip=0 (`[`), cell=0: ip = jump_table[0] = 1+1 = 2
+- ip=2 ≥ prog_len=2: done ✓
+
+Great. Now let me trace a more complex example: `[>+<-]`
+Positions: `[`=0, `>`=1, `+`=2, `<`=3, `-`=4, `]`=5
+
+Build:
+- pos 0: `[` → stack=[0]
+- pos 1-4: others, ignore
+- pos 5: `]` → j=0
+  - jump_table[0] = 6 (after `]`)
+  - jump_table[5] = 1 (after `[`)
+
+Execute with tape[0]=3, tape[1]=0:
+- ip=0 (`[`), cell=tape[0]=3≠0: ip=1
+- ip=1 (`>`), dp: 0→1, ip=2
+- ip=2 (`+`), tape[1]: 0→1, ip=3
+- ip=3 (`<`), dp: 1→0, ip=4
+- ip=4 (`-`), tape[0]: 3→2, ip=5
+- ip=5 (`]`), cell=tape[0]=2≠0: ip=jump_table[5]=1
+- ip=1 (`>`), dp: 0→1, ip=2
+- ...
+- Eventually tape[0]=0, tape[1]=3
+- ip=5 (`]`), cell=0: ip=6
+- Done ✓
+
+Looks correct.
+
+Now let me worry about one more thing: in the `cmd_lbrace` and `cmd_rbrace` handlers, when jumping, I use `mov ebx, dword ptr [jump_table + rbx*4]`. This overwrites rbx (the IP). That's the intent. But note that `rbx*4` - since rbx holds the current IP which is < prog_len < 65536, the product < 262144, within jump_table bounds. ✓
+
+OK one more issue: in `cmd_lbrace`, when the cell is non-zero (don't jump), I do `inc ebx; jmp exec_loop`. When cell is zero, I do `mov ebx, [jump_table + rbx*4]; jmp exec_loop`. ✓
+
+And in `cmd_rbrace`, when cell is zero (don't jump back), I do `inc ebx; jmp exec_loop`. When cell is non-zero, I do `mov ebx, [jump_table + rbx*4]; jmp exec_loop`. ✓
+
+Now let me think about potential issues with the write syscall for output. I need:
+- rax = 1 (sys_write)
+- rdi = 1 (stdout)
+- rsi = address of output_buf
+- rdx = r15d (output length)
+
+And then exit with status 0.
+
+Also I should handle the case where out_pos is 0 (no output) by skipping the write. Actually, write(1, buf, 0) should be a no-op, but let's check... The spec says "returns count", so write with count=0 should return 0. I'll add a check to skip if r15d is 0.
+
+Actually, thinking again: `write(fd, buf, 0)` - the kernel should return 0 without doing anything. But it's cleaner to skip. Let me add: `test r15d, r15d; jz exit_ok`.
+
+Now let me think about whether I need to handle the write in a loop. The spec says write "returns count", meaning it always writes all bytes. So a single write suffices.
+
+Alright, let me write the complete, clean version now.
+
+Wait, I realize I should double-check the assembler syntax for some things:
+
+1. `movzx eax, byte ptr [input_buf + rcx]` - in Intel syntax with GNU AS, `input_buf` is a symbol. This should assemble to `movzx eax, byte ptr [disp32 + rcx]` where `disp32 = address of input_buf`. ✓
+
+2. `mov dword ptr [jump_table + rax*4], ebx` - `jump_table` as disp32, `rax*4` as the scaled index. ✓
+
+3. `lea rsi, [rip + output_buf]` - RIP-relative addressing of output_buf. ✓
+
+4. `lea r14d, [ecx + 1]` - wait, can I do `lea r14d, [ecx + 1]`? The operand size is 32 bits (r14d), and the address is `ecx + 1`. This should work: it computes ecx+1 and stores in r14d (zero-extending to r14). ✓
+
+Actually, wait. `lea r14d, [ecx + 1]` - in x86-64, lea with a 32-bit destination using a 32-bit address computation: the effective address is computed as `(ecx + 1) & 0xFFFFFFFF`, then stored in r14d (zero-extended to r14). This is valid. ✓
+
+Actually, I'm not sure if `[ecx + 1]` is valid in 64-bit mode as an address (using 32-bit registers as address base). In x86-64, you can use 32-bit address overrides (67 prefix) to use 32-bit registers in addresses. GNU AS might or might not generate this automatically.
+
+Let me use 64-bit registers throughout to avoid any issues: `lea r14, [rcx + 1]`. This computes rcx+1 (64-bit) and stores in r14. If rcx holds a non-negative 32-bit value, r14 will also hold a valid 32-bit value. ✓
+
+Let me revise to use 64-bit registers in addressing modes throughout.
+
+Here's my revised approach: I'll use 64-bit registers (rbx, rbp, r12, r13, r14, r15) throughout, and 32-bit arithmetic (mov r12d, eax etc.) to zero-extend when storing values. The upper 32 bits of these registers will always be 0 since I only store from 32-bit operations.
+
+For counter `rcx` in the bracket-matching phase and similar: I'll use 64-bit rcx but compare with r13 (also 64-bit).
+
+Actually, let me just use 32-bit comparisons throughout (cmp ecx, r13d, etc.) since all values fit in 32 bits. The 32-bit arithmetic will work correctly.
+
+Let me now write the final version cleanly:
+
+```asm
+.globl _start
+
+INPUT_MAX = 65536
+TAPE_SIZE = 30000
+JT_SIZE = 262144
+STACK_SIZE = 4000
+OUT_MAX = 65536
+
+.text
+
+_start:
+    # Phase 1: Read all stdin into input_buf
+    xor r12d, r12d           # r12 = total bytes read
+
+read_more:
+    xor eax, eax             # sys_read
+    xor edi, edi             # fd = 0
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov edx, INPUT_MAX
+    sub edx, r12d
+    jle read_done
+    syscall
+    test rax, rax
+    jle read_done
+    add r12d, eax
+    jmp read_more
+
+read_done:
+    # r12 = total_len
+
+    # Phase 2: Find first '!'
+    xor rcx, rcx             # i = 0
+
+find_bang:
+    cmp ecx, r12d
+    jge no_bang
+    movzx eax, byte ptr [input_buf + rcx]
+    cmp al, 0x21
+    je found_bang
+    inc ecx
+    jmp find_bang
+
+found_bang:
+    # '!' at position rcx
+    mov r13, rcx             # prog_len = position of '!'
+    lea r14, [rcx + 1]       # bf_input_pos = prog_len + 1
+    jmp phase3
+
+no_bang:
+    mov r13, r12             # prog_len = total_len
+    mov r14, r12             # bf_input_pos = total_len (empty bf input)
+
+phase3:
+    # Phase 3: Build jump table
+    # r12 = total_len, r13 = prog_len, r14 = initial bf_input_pos
+    xor rcx, rcx             # i = 0
+    xor rdi, rdi             # bracket stack depth = 0
+
+jt_scan:
+    cmp rcx, r13
+    jge jt_done
+    movzx eax, byte ptr [input_buf + rcx]
+    cmp al, '['
+    je jt_open
+    cmp al, ']'
+    je jt_close
+    inc rcx
+    jmp jt_scan
+
+jt_open:
+    mov dword ptr [stack_buf + rdi*4], ecx
+    inc rdi
+    inc rcx
+    jmp jt_scan
+
+jt_close:
+    test rdi, rdi
+    jz unbalanced
+    dec rdi
+    mov eax, dword ptr [stack_buf + rdi*4]   # eax = j (position of matching '[')
+    # rax = j, rcx = current ']' position
+    lea rbx, [rcx + 1]
+    mov dword ptr [jump_table + rax*4], ebx  # jump_table[j] = rcx+1 (after ']')
+    lea rbx, [rax + 1]
+    mov dword ptr [jump_table + rcx*4], ebx  # jump_table[rcx] = j+1 (after '[')
+    inc rcx
+    jmp jt_scan
+
+jt_done:
+    test rdi, rdi
+    jnz unbalanced
+
+    # Phase 4: Execute BF program
+    xor r15, r15             # out_pos = 0
+    xor rbx, rbx             # ip = 0
+    xor rbp, rbp             # dp = 0
+
+exec_main:
+    cmp rbx, r13
+    jge exec_done
+
+    movzx eax, byte ptr [input_buf + rbx]
+
+    cmp al, '>'
+    je op_gt
+    cmp al, '<'
+    je op_lt
+    cmp al, '+'
+    je op_plus
+    cmp al, '-'
+    je op_minus
+    cmp al, '.'
+    je op_dot
+    cmp al, ','
+    je op_comma
+    cmp al, '['
+    je op_lbr
+    cmp al, ']'
+    je op_rbr
+    inc rbx
+    jmp exec_main
+
+op_gt:
+    inc rbp
+    inc rbx
+    jmp exec_main
+
+op_lt:
+    dec rbp
+    inc rbx
+    jmp exec_main
+
+op_plus:
+    inc byte ptr [tape + rbp]
+    inc rbx
+    jmp exec_main
+
+op_minus:
+    dec byte ptr [tape + rbp]
+    inc rbx
+    jmp exec_main
+
+op_dot:
+    movzx eax, byte ptr [tape + rbp]
+    mov byte ptr [output_buf + r15], al
+    inc r15
+    inc rbx
+    jmp exec_main
+
+op_comma:
+    cmp r14, r12
+    jge op_comma_eof
+    movzx eax, byte ptr [input_buf + r14]
+    mov byte ptr [tape + rbp], al
+    inc r14
+    inc rbx
+    jmp exec_main
+
+op_comma_eof:
+    mov byte ptr [tape + rbp], 0
+    inc rbx
+    jmp exec_main
+
+op_lbr:
+    movzx eax, byte ptr [tape + rbp]
+    test al, al
+    jnz op_lbr_enter
+    # cell == 0: jump past matching ']'
+    mov ebx, dword ptr [jump_table + rbx*4]
+    jmp exec_main
+
+op_lbr_enter:
+    inc rbx
+    jmp exec_main
+
+op_rbr:
+    movzx eax, byte ptr [tape + rbp]
+    test al, al
+    jz op_rbr_exit
+    # cell != 0: jump back to after '['
+    mov ebx, dword ptr [jump_table + rbx*4]
+    jmp exec_main
+
+op_rbr_exit:
+    inc rbx
+    jmp exec_main
+
+exec_done:
+    # Write output
+    test r15, r15
+    jz do_exit
+
+    mov eax, 1               # sys_write
+    mov edi, 1               # fd = stdout
+    lea rsi, [rip + output_buf]
+    mov rdx, r15
+    syscall
+
+do_exit:
+    mov eax, 60              # sys_exit
+    xor edi, edi
+    syscall
+
+unbalanced:
+    mov eax, 60
+    mov edi, 1
+    syscall
+
+.section .bss
+.align 16
+input_buf:  .zero 65536
+jump_table: .zero 262144
+tape:       .zero 30000
+output_buf: .zero 65536
+stack_buf:  .zero 4000
+```
+
+Wait, I need to double-check the `[jump_table + rbx*4]` addressing. `jump_table` is a symbol (address), and `rbx*4` is the scaled index. In x86-64 Intel syntax with GNU AS, this should generate `[disp32 + rbx*4]` with `disp32 = address of jump_table`. That's valid. ✓
+
+Similarly, `[input_buf + rcx]` → `[disp32 + rcx*1]`. ✓
+`[stack_buf + rdi*4]` → `[disp32 + rdi*4]`. ✓
+`[tape + rbp]` → `[disp32 + rbp*1]`. 
+
+Wait, `rbp` as a base register in `[disp32 + rbp]`... In x86-64, using rbp as base in a ModRM encoding requires a displacement (can't use rbp with no displacement in the [base] encoding). But here we have `[disp32 + rbp]` which explicitly has a 32-bit displacement, so it uses the full ModRM+SIB+disp32 form. This should be fine. Actually, `[tape + rbp]` is `[disp32 + rbp*1]` which needs a SIB byte. Let me check: in x86-64, `[disp32 + rbp*1]` can be encoded as `[rbp + disp32]` using ModRM with mod=10 (disp32), or as `[disp32 + rbp*1]` using SIB form. Both are valid. The assembler will handle this correctly. ✓
+
+Hmm, but actually: `[tape + rbp]` where `tape` is a 32-bit absolute address. This is `[disp32 + rbp]`. In Intel syntax, this means: use rbp as base, with a 32-bit displacement equal to the address of `tape`. The encoding uses: mod=10 (disp32), reg=rbp(5), and since base=rbp, needs special handling... 
+
+Actually, let me think more carefully. In x86-64:
+- `[rbp + disp32]`: ModRM byte with mod=10b (32-bit displacement), rm=5 (rbp). This is a valid encoding.
+- The assembler should generate this for `[tape + rbp]` if `tape` fits in 32 bits (or sign-extended from 32 bits).
+
+Actually, `[tape + rbp]` in Intel syntax: `tape` is a constant (32-bit address), `rbp` is a register. The assembler should emit `[rbp + offset]` with 32-bit offset. ✓
+
+I think the code is correct. Let me also double-check the `[jump_table + rax*4]` and `[jump_table + rcx*4]` forms where rax/rcx are indices (not bases). In x86-64:
+- `[disp32 + reg*4]` requires a SIB byte with no base (base=none). This is encoded as: ModRM with mod=00, rm=4 (SIB follows), SIB with base=5 (no base, disp32), index=reg, scale=4.
+
+Actually, wait: for `[disp32 + reg*4]` (no base register), in x86-64:
+- SIB: ss=10 (scale=4), index=reg, base=101 (disp32 in mod=00 encoding)
+
+This is valid in 64-bit mode. The displacement is 32-bit (zero-extended or sign-extended?). For addresses < 2^31, it doesn't matter. ✓
+
+Similarly, `[input_buf + rcx]` = `[disp32 + rcx*1]` - this requires SIB with scale=1, index=rcx, base=none(5), and 32-bit displacement. ✓
+
+Actually wait: `[disp + reg*1]` without a base. That uses SIB form with no base (base=5, mod=00). But for `[reg*1]`, the assembler might use `[reg + 0]` instead (base=reg, disp=0). With an explicit displacement `[disp32 + reg*1]`, the assembler will use the SIB form with no base. ✓
+
+Actually, I'm worried: `mov dword ptr [stack_buf + rdi*4], ecx` - here `rdi` is the bracket stack depth (a small number, 0-999). The form `[disp32 + rdi*4]` should work. ✓
+
+OK, I think the code is correct. Let me also re-examine the read loop.
+
+The read loop reads up to `INPUT_MAX - r12d` bytes at a time. If `r12d >= INPUT_MAX` (== 65536), then `edx = INPUT_MAX - r12d <= 0`, and `jle read_done` triggers. Wait, `jle` is signed jump (less-or-equal). If edx = 0 (signed), `jle` triggers. ✓
+
+One issue: `mov edx, INPUT_MAX; sub edx, r12d`. Here `r12d` is the total bytes read so far (0 to 65536). `edx = 65536 - r12d`. If r12d = 0, edx = 65536. If r12d = 65536, edx = 0. `jle` on edx=0 → `0 <= 0` is true → jump to read_done. ✓
+
+But wait, what if the input is exactly 65536 bytes? After reading 65536 bytes, we try to read more (edx becomes 0, jle triggers). But we might have already read all the input (the read that brought us to 65536 might have returned fewer than 65536 bytes and there might be more data). Hmm.
+
+Actually, the problem says "the whole standard input is at most 65536 bytes". So after reading 65536 bytes, we know there's nothing more. Even if there were more, we'd just ignore it (we stop when the buffer is full). Since the guarantee is ≤ 65536 bytes, this is fine.
+
+But wait, there's a subtlety: what if read returns exactly `INPUT_MAX - r12d` bytes and then exits with jle? We'd have r12d = 65536, and then jle triggers because edx = 65536 - 65536 = 0. That's correct - we stop.
+
+But what if there's exactly 65536 bytes and read returns, say, 65000, 500, 36 in three calls? Let's trace:
+- Call 1: request 65536, get 65000. r12 = 65000.
+- Call 2: request 65536-65000=536, get 500. r12 = 65500.
+- Call 3: request 65536-65500=36, get 36. r12 = 65536.
+- Next iteration: edx = 65536-65536 = 0, jle triggers. Done. r12 = 65536. ✓
+
+Good.
+
+What if there's 65536 bytes and read returns exactly 65536 on the first call?
+- Call 1: request 65536, get 65536. r12 = 65536.
+- Next: edx = 0, jle. Done. r12 = 65536. ✓
+
+What about 65536 bytes where the last read gets the last byte:
+- ... eventually r12 = 65535, request 1 byte, get 1. r12 = 65536.
+- Next: edx = 0, jle. Done. ✓
+
+
+
+Now, one more issue I want to verify: in `jt_close`, I write to `jump_table + rax*4` where `rax = eax` (from `mov eax, dword ptr [stack_buf + rdi*4]`). Since I did `mov eax, ...`, the upper 32 bits of rax are zero. So `rax*4` correctly computes `eax*4`. ✓
+
+But wait: when I do `mov eax, dword ptr [stack_buf + rdi*4]`, this loads a 32-bit value into eax, zero-extending to rax. ✓
+
+Then `lea rbx, [rcx + 1]` - rcx is the current position (64-bit), rbx = rcx+1. For the `mov dword ptr [jump_table + rax*4], ebx` - this writes `ebx` (lower 32 bits of rbx) to the memory location. Since rcx+1 < 65537, ebx is correct. ✓
+
+Then `lea rbx, [rax + 1]` - rax = j (< 65536), rbx = j+1. `mov dword ptr [jump_table + rcx*4], ebx` - writes j+1 to jump_table[rcx]. ✓
+
+Great. The code looks correct to me. Let me clean it up and write the final version.
+
+Oh, one thing I missed: in `op_lbr`, I do `mov ebx, dword ptr [jump_table + rbx*4]`. This sets the lower 32 bits of rbx (the new IP), zero-extending the upper 32 bits. The jump target is at most 65536 (prog_len), which fits in 32 bits with the upper 32 bits being 0. So rbx holds the correct new IP. ✓
+
+Similarly for `op_rbr`. ✓
+
+Ah, one potential issue: at `op_comma_eof`, I do `mov byte ptr [tape + rbp], 0`. In Intel syntax, `0` as an immediate to `mov byte ptr` - should be fine, assembler knows it's a byte immediate. ✓
+
+Actually, let me check: `mov byte ptr [tape + rbp], 0` - in Intel syntax, `0` is an immediate. The `byte ptr` specifier tells the assembler it's a byte store. This should generate `mov byte [tape + rbp], 0` correctly. ✓
+
+I think the code is complete and correct. Let me write the final clean version.
+
+Hmm, one more thought: should I handle the case where write() returns fewer bytes than requested (partial write)? The problem spec says "write(fd, buf, count) with fd 1 ... returns count." — it always returns count. So no looping needed for writes.
+
+Also, I should double check: the problem says to handle the case where `read` may return fewer bytes. My loop already handles this. ✓
+
+Let me write the final assembly code now. I'll be careful to:
+1. Use only the allowed assembly syntax
+2. Not use any macros, .if, etc.
+3. Use `.bss` for all working storage
+4. Use correct x86-64 encoding
+
+One thing I want to verify: `lea rsi, [rip + input_buf]` - is `input_buf` accessible via RIP-relative addressing? Yes, since it's a symbol in the same executable, the RIP-relative offset can be computed at link time. ✓
+
+Actually, there might be an issue with large RIP-relative offsets if the .text and .bss sections are far apart. For RIP-relative addressing, the offset is 32-bit signed, so the target must be within ±2GB of the current instruction. For a small static executable, .bss is typically right after .text, so this is fine.
+
+I'll use a mix of RIP-relative (for syscall rsi arguments) and absolute addressing (for data access with index registers). Both work per the problem statement.
+
+OK let me finalize. Actually, let me re-examine the write syscall for output:
+
+```asm
+exec_done:
+    test r15, r15
+    jz do_exit
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + output_buf]
+    mov rdx, r15
+    syscall
+do_exit:
+    mov eax, 60
+    xor edi, edi
+    syscall
+```
+
+After the write syscall, rax is the number of bytes written (should equal r15). I don't need to check the return value since the spec guarantees write returns count. ✓
+
+Let me now also think about potential issues with the .bss section declaration. I'm using:
+```
+.section .bss
+.align 16
+input_buf:  .zero 65536
+jump_table: .zero 262144
+tape:       .zero 30000
+output_buf: .zero 65536
+stack_buf:  .zero 4000
+```
+
+The `.section .bss` directive switches to the BSS section. `.align 16` aligns to 16 bytes. `.zero N` allocates N zero bytes. These are all valid per the problem statement. ✓
+
+Total BSS size: 65536 + 262144 + 30000 + 65536 + 4000 = 427216 bytes ≈ 417 KiB < 1 MiB. ✓
+
+One final check: the problem says "bracket nesting is at most 1000 deep". My stack_buf is 1000 entries × 4 bytes = 4000 bytes. So I can handle nesting up to 1000 deep. ✓
+
+Actually, I realize I should be careful about one thing in the bracket check: what if `rdi` reaches 1000 (the stack is full) and we try to push another `[`? That would overflow the stack_buf. The problem guarantees nesting is at most 1000 deep, so this shouldn't happen in valid inputs. For invalid inputs (more nesting), we might corrupt memory. But the problem says the bracket check only checks for unbalanced brackets (unmatched `]` or unclosed `[`), not for excessive nesting. And the guarantee is that valid programs nest at most 1000 deep.
+
+For invalid/unbalanced inputs, we just need to detect and exit with status 1. The nesting guarantee means we won't overflow the stack for the test cases. I'll keep it as-is.
+
+Actually, to be safe, I could add a check: `cmp rdi, 1000; jge unbalanced` before pushing. But since the problem guarantees ≤ 1000 nesting depth, I'll skip this check to keep the code simple.
+
+Alright, I'm confident the code is correct. Here's the final version:
+
+Actually, I just realized: when I do `add rsi, r12` in the read loop, I'm adding a 64-bit register to rsi. `r12` holds total_len (a small positive number). This is fine. ✓
+
+Also, `sub edx, r12d` - subtracts the lower 32 bits of r12 from edx. Since both are small, no overflow. ✓
+
+And `jle read_done` - jumps if edx ≤ 0 (signed). Since edx is computed as `65536 - r12d`, and r12d is 0 to 65536, edx is 65536 to 0. `jle` on 0 means "0 ≤ 0" (true), jump. ✓
+
+I think everything is correct. Let me write the final clean version.
+
+Wait, there's one more thing I should double check: the `op_comma` handler. I compare `r14` with `r12`. Both are 64-bit registers. `cmp r14, r12` does a 64-bit comparison. `jge op_comma_eof` jumps if r14 ≥ r12 (signed, but both are non-negative). ✓
+
+When `r14 < r12`: read `input_buf[r14]` into tape[dp], increment r14. ✓
+When `r14 >= r12`: store 0 into tape[dp]. ✓
+
+`r14` starts at `bf_input_start` (either `prog_len + 1` or `total_len`). `r12` is `total_len`. BF input is `input_buf[bf_input_start..total_len)`. ✓
+
+I'm now going to write the final version. Let me be very careful about the syntax.
+
+One more thing: the problem says `.text` for code. Let me make sure I put all instructions in `.text`.
+
+Also: in `jt_close`, I use `rbx` as a temporary (for `lea rbx, [rcx + 1]` etc.). At this point, `rbx` is not yet assigned as the IP (that happens in phase 4). So using it as a temp here is fine. ✓
+
+Here's the final assembly:
+
+```asm
+.globl _start
+
+INPUT_MAX = 65536
+
+.text
+
+_start:
+    xor r12d, r12d
+
+read_more:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov edx, INPUT_MAX
+    sub edx, r12d
+    jle read_done
+    syscall
+    test rax, rax
+    jle read_done
+    add r12d, eax
+    jmp read_more
+
+read_done:
+    xor rcx, rcx
+
+find_bang:
+    cmp rcx, r12
+    jge no_bang
+    movzx eax, byte ptr [input_buf + rcx]
+    cmp al, 0x21
+    je found_bang
+    inc rcx
+    jmp find_bang
+
+found_bang:
+    mov r13, rcx
+    lea r14, [rcx + 1]
+    jmp phase3
+
+no_bang:
+    mov r13, r12
+    mov r14, r12
+
+phase3:
+    xor rcx, rcx
+    xor rdi, rdi
+
+jt_loop:
+    cmp rcx, r13
+    jge jt_ok
+    movzx eax, byte ptr [input_buf + rcx]
+    cmp al, 0x5b
+    je jt_open
+    cmp al, 0x5d
+    je jt_close
+    inc rcx
+    jmp jt_loop
+
+jt_open:
+    mov dword ptr [stack_buf + rdi*4], ecx
+    inc rdi
+    inc rcx
+    jmp jt_loop
+
+jt_close:
+    test rdi, rdi
+    jz unbalanced
+    dec rdi
+    mov eax, dword ptr [stack_buf + rdi*4]
+    lea rbx, [rcx + 1]
+    mov dword ptr [jump_table + rax*4], ebx
+    lea rbx, [rax + 1]
+    mov dword ptr [jump_table + rcx*4], ebx
+    inc rcx
+    jmp jt_loop
+
+jt_ok:
+    test rdi, rdi
+    jnz unbalanced
+
+    xor r15, r15
+    xor rbx, rbx
+    xor rbp, rbp
+
+exec:
+    cmp rbx, r13
+    jge write_out
+
+    movzx eax, byte ptr [input_buf + rbx]
+
+    cmp al, 0x3e
+    je do_gt
+    cmp al, 0x3c
+    je do_lt
+    cmp al, 0x2b
+    je do_plus
+    cmp al, 0x2d
+    je do_minus
+    cmp al, 0x2e
+    je do_dot
+    cmp al, 0x2c
+    je do_comma
+    cmp al, 0x5b
+    je do_lbr
+    cmp al, 0x5d
+    je do_rbr
+    inc rbx
+    jmp exec
+
+do_gt:
+    inc rbp
+    inc rbx
+    jmp exec
+
+do_lt:
+    dec rbp
+    inc rbx
+    jmp exec
+
+do_plus:
+    inc byte ptr [tape + rbp]
+    inc rbx
+    jmp exec
+
+do_minus:
+    dec byte ptr [tape + rbp]
+    inc rbx
+    jmp exec
+
+do_dot:
+    movzx eax, byte ptr [tape + rbp]
+    mov byte ptr [output_buf + r15], al
+    inc r15
+    inc rbx
+    jmp exec
+
+do_comma:
+    cmp r14, r12
+    jge do_comma_z
+    movzx eax, byte ptr [input_buf + r14]
+    mov byte ptr [tape + rbp], al
+    inc r14
+    inc rbx
+    jmp exec
+
+do_comma_z:
+    mov byte ptr [tape + rbp], 0
+    inc rbx
+    jmp exec
+
+do_lbr:
+    movzx eax, byte ptr [tape + rbp]
+    test al, al
+    jnz do_lbr_in
+    mov ebx, dword ptr [jump_table + rbx*4]
+    jmp exec
+
+do_lbr_in:
+    inc rbx
+    jmp exec
+
+do_rbr:
+    movzx eax, byte ptr [tape + rbp]
+    test al, al
+    jz do_rbr_out
+    mov ebx, dword ptr [jump_table + rbx*4]
+    jmp exec
+
+do_rbr_out:
+    inc rbx
+    jmp exec
+
+write_out:
+    test r15, r15
+    jz exit_ok
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + output_buf]
+    mov rdx, r15
+    syscall
+
+exit_ok:
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+unbalanced:
+    mov eax, 60
+    mov edi, 1
+    syscall
+
+.section .bss
+.align 16
+input_buf:  .zero 65536
+jump_table: .zero 262144
+tape:       .zero 30000
+output_buf: .zero 65536
+stack_buf:  .zero 4000
+```
+
+This looks good. Let me double-check a few more things:
+
+1. The `0x5b` = `[` and `0x5d` = `]`, `0x3e` = `>`, `0x3c` = `<`, `0x2b` = `+`, `0x2d` = `-`, `0x2e` = `.`, `0x2c` = `,`. Let me verify:
+   - `>` = ASCII 62 = 0x3e ✓
+   - `<` = ASCII 60 = 0x3c ✓  
+   - `+` = ASCII 43 = 0x2b ✓
+   - `-` = ASCII 45 = 0x2d ✓
+   - `.` = ASCII 46 = 0x2e ✓
+   - `,` = ASCII 44 = 0x2c ✓
+   - `[` = ASCII 91 = 0x5b ✓
+   - `]` = ASCII 93 = 0x5d ✓
+
+2. I could also use character literals like `'['` etc. Let me use those for readability in the final code.
+
+Actually, let me use character literals where the assembler supports them. In GNU AS with Intel syntax, can I use `'['`? Let me think... In GAS, single-quoted characters are supported as integers in expression context. With Intel syntax, I think character literals might be: `'['` (single char) would be the character value. Let me check GAS docs...
+
+In GAS (AT&T syntax), `'c` (single quote then character) gives the ASCII value. In Intel syntax mode, single-quoted characters `'c'` should also work as immediate values. I'll use them to make the code more readable.
+
+Actually, to be safe, let me just use the hex values. No reason to risk assembler confusion.
+
+OK, I'm satisfied with the code. One last thing: I should make sure that `add rsi, r12` doesn't cause issues. Here, `rsi` = address of `input_buf` (computed by `lea`), and `r12` = number of bytes already read. So `rsi = &input_buf[r12]`. This is the correct buffer start for the next read. ✓
+
+The count for the next read is `INPUT_MAX - r12d`. With `edx = INPUT_MAX; sub edx, r12d`. Since r12d starts at 0 and grows, edx starts at 65536 and decreases. ✓
+
+I think the code is correct and complete. Let me write the final version.
+
+Actually, I want to reconsider whether I should output with `write` only once or in a loop. The problem says "Only the bytes this task describes may appear on standard output" and "Every output byte must be written before the program exits." A single `write` call writes all buffered output at once, before exiting. ✓
+
+The spec also says write "returns count" (always returns the requested count), so no retry loop needed.
+
+Actually, wait. For the write in the read loop: `lea rsi, [rip + input_buf]; add rsi, r12` - this computes the address at link time (via RIP-relative) and then adds r12 at runtime. Since `rip + offset_to_input_buf` gives the absolute address of `input_buf`, then adding r12 gives `input_buf + r12`. ✓
+
+Alternatively, I could use `mov rsi, offset input_buf; add rsi, r12`. Both work.
+
+One thing: the assembler might complain about `lea rsi, [rip + input_buf]` if `input_buf` is in a different section (.bss) and the offset is too large. But for a small program, the .bss is right after .text, so the RIP-relative offset is small (< 1MB). ✓
+
+Alternatively, for the read loop, I could use:
+```asm
+mov rsi, offset input_buf
+add rsi, r12
+```
+where `offset input_buf` gives the absolute 64-bit address of `input_buf`. In GNU AS Intel syntax, `offset label` gives the address of `label`. But wait, this would be a 64-bit immediate move, requiring `mov rsi, IMM64` which is a 10-byte instruction. For low addresses (< 4GB), I could use `mov esi, offset input_buf` (zero-extends to rsi). The problem says absolute forms work. Let me use the simpler RIP-relative form.
+
+Let me finalize the code and submit it.
+
+Actually, I also want to double check a potential subtle issue: in `jt_close`, after `dec rdi`, I do `mov eax, dword ptr [stack_buf + rdi*4]`. This reads from `stack_buf + (rdi * 4)`. Since `rdi` was just decremented, this reads the top of the stack (which was the last pushed '[' position). ✓
+
+Then I store `ecx+1` to `jump_table[rax]` and `eax+1` to `jump_table[ecx]`. But wait: I need to be careful about `rax*4` vs `eax*4`. After `mov eax, dword ptr [...]`, rax = zero-extended eax. So `rax*4` correctly computes `eax * 4`. ✓
+
+And `rcx*4` where rcx holds the current ']' position. Same logic. ✓
+
+OK, the code is correct. Here is my final version. I'll write it clean and submit.
+
+Hmm, actually let me reconsider one potential issue: in `jt_close`, I do:
+```asm
+lea rbx, [rcx + 1]
+mov dword ptr [jump_table + rax*4], ebx
+lea rbx, [rax + 1]
+mov dword ptr [jump_table + rcx*4], ebx
+```
+
+After the second `lea rbx, [rax + 1]`, `rbx = rax + 1`. But `rax` is the '[' position (j). So `rbx = j + 1`.
+Then `mov dword ptr [jump_table + rcx*4], ebx` → `jump_table[']'_pos] = j + 1`. ✓
+
+But wait: at this point, have I corrupted `rcx` or `rax`? Let me trace:
+1. `mov eax, dword ptr [stack_buf + rdi*4]` → rax = j (the '[' position)
+2. `lea rbx, [rcx + 1]` → rbx = current_']'_pos + 1 (rcx unchanged)
+3. `mov dword ptr [jump_table + rax*4], ebx` → writes ebx to jump_table[j] (rax unchanged)
+4. `lea rbx, [rax + 1]` → rbx = j + 1 (rax unchanged)
+5. `mov dword ptr [jump_table + rcx*4], ebx` → writes ebx to jump_table[current_']'_pos]
+6. `inc rcx` → advance past ']'
+
+rax = j (unchanged through steps 1-5) ✓
+rcx = current_']'_pos (unchanged through steps 1-5) ✓
+
+Perfect.
+
+One more check: in the execution loop, when I do `mov ebx, dword ptr [jump_table + rbx*4]`, this reads a 32-bit value from jump_table and stores it in ebx (zero-extended to rbx). The stored value is `other_bracket_pos + 1`, which is at most `prog_len` (which is at most 65536). So ebx ≤ 65536, rbx ≤ 65536. ✓
+
+After this, `jmp exec` takes us back to `cmp rbx, r13`. If rbx = r13 (= prog_len), we exit the loop. If rbx < r13, we continue. ✓
+
+Actually, there's a subtle point: can `jump_table[ip]` be equal to `prog_len` (the loop exit value)? Yes, if the matching ']' is the last instruction in the program. Then after '[' with cell=0, we jump to prog_len, which exits the loop. ✓
+
+Similarly, `jump_table[']'_pos] = j+1` where j is the '[' position. If `j+1 = prog_len`, then... that would mean the '[' is the last instruction, which means the body is empty... wait, j is the '[' and j+1 is the first instruction after '['. If j+1 = prog_len, then the body of the loop is empty (no instructions between '[' and what comes next), but that doesn't match because j+1 must be the ']' position or beyond. Actually j+1 ≤ ']'_pos < prog_len (the ']' is at a later position than '['). So `j+1 ≤ ']'_pos < prog_len`, meaning `j+1 < prog_len` (the first instruction inside the loop is not past the end). ✓
+
+Well, unless the loop body is `[]` again, where '[' is at j and ']' is at j+1. Then:
+- jump_table[j] = j+2 (after outer ']')... wait no, I confused myself.
+
+For `[]` (empty loop, '[' at 0, ']' at 1):
+- jump_table[0] = 2 (after ']')
+- jump_table[1] = 1 (after '[')
+
+When at '[' (ip=0) with cell=0: ip = jump_table[0] = 2 = prog_len. Exits loop. ✓
+When at '[' (ip=0) with cell!=0: ip = 1 (enter loop body, which is ']')
+When at ']' (ip=1) with cell!=0: ip = jump_table[1] = 1 → infinite loop at ip=1 ✓ (correct BF behavior)
+
+OK everything checks out. Final code:
+
+Actually, now I'm going to look at a potential issue with how GNU AS handles `[symbol + reg*scale]` addressing when `symbol` is in .bss.
+
+In x86-64, `[disp32 + reg*scale + base]` is valid. `[disp32 + reg*scale]` (no base) is also valid, using SIB byte with base=5 (which means no base register when mod=00, combined with a 32-bit displacement). The 32-bit displacement is the address of the symbol.
+
+GNU AS should handle this correctly when the symbol is at an address that fits in 32 bits (unsigned). For programs loaded at typical addresses (> 0x400000, well below 2^31), this works.
+
+One concern: GNU AS might sign-extend the 32-bit displacement. If the symbol address has its bit 31 set (address > 2^31 = 2 GB), the sign extension would give a wrong 64-bit address. But for a simple static binary, the base address is typically 0x400000 and the total size is small, so all addresses are well below 2^31. ✓
+
+But actually, for correctness, using `lea rsi, [rip + symbol]` is safer since it uses a 32-bit signed offset from RIP (which is definitely in the right range for a small binary). I'll mix: use RIP-relative for syscall arguments (where I need a base register setup), and absolute+register for indexed memory access (where I need base+index addressing).
+
+I think the code is complete and correct. Let me write it out one final time:
+
+```asm
+.globl _start
+
+INPUT_MAX = 65536
+
+.text
+
+_start:
+    xor r12d, r12d
+
+read_more:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov edx, INPUT_MAX
+    sub edx, r12d
+    jle read_done
+    syscall
+    test rax, rax
+    jle read_done
+    add r12d, eax
+    jmp read_more
+
+read_done:
+    xor rcx, rcx
+
+scan_bang:
+    cmp rcx, r12
+    jge no_bang
+    movzx eax, byte ptr [input_buf + rcx]
+    cmp al, 0x21
+    je got_bang
+    inc rcx
+    jmp scan_bang
+
+got_bang:
+    mov r13, rcx
+    lea r14, [rcx + 1]
+    jmp bracket_check
+
+no_bang:
+    mov r13, r12
+    mov r14, r12
+
+bracket_check:
+    xor rcx, rcx
+    xor rdi, rdi
+
+bc_loop:
+    cmp rcx, r13
+    jge bc_done
+    movzx eax, byte ptr [input_buf + rcx]
+    cmp al, 0x5b
+    je bc_open
+    cmp al, 0x5d
+    je bc_close
+    inc rcx
+    jmp bc_loop
+
+bc_open:
+    mov dword ptr [stack_buf + rdi*4], ecx
+    inc rdi
+    inc rcx
+    jmp bc_loop
+
+bc_close:
+    test rdi, rdi
+    jz exit1
+    dec rdi
+    mov eax, dword ptr [stack_buf + rdi*4]
+    lea rbx, [rcx + 1]
+    mov dword ptr [jump_table + rax*4], ebx
+    lea rbx, [rax + 1]
+    mov dword ptr [jump_table + rcx*4], ebx
+    inc rcx
+    jmp bc_loop
+
+bc_done:
+    test rdi, rdi
+    jnz exit1
+
+    xor r15, r15
+    xor rbx, rbx
+    xor rbp, rbp
+
+run:
+    cmp rbx, r13
+    jge flush
+
+    movzx eax, byte ptr [input_buf + rbx]
+
+    cmp al, 0x3e
+    je op_right
+    cmp al, 0x3c
+    je op_left
+    cmp al, 0x2b
+    je op_inc
+    cmp al, 0x2d
+    je op_dec
+    cmp al, 0x2e
+    je op_out
+    cmp al, 0x2c
+    je op_in
+    cmp al, 0x5b
+    je op_jz
+    cmp al, 0x5d
+    je op_jnz
+    inc rbx
+    jmp run
+
+op_right:
+    inc rbp
+    inc rbx
+    jmp run
+
+op_left:
+    dec rbp
+    inc rbx
+    jmp run
+
+op_inc:
+    inc byte ptr [tape + rbp]
+    inc rbx
+    jmp run
+
+op_dec:
+    dec byte ptr [tape + rbp]
+    inc rbx
+    jmp run
+
+op_out:
+    movzx eax, byte ptr [tape + rbp]
+    mov byte ptr [output_buf + r15], al
+    inc r15
+    inc rbx
+    jmp run
+
+op_in:
+    cmp r14, r12
+    jge op_in_eof
+    movzx eax, byte ptr [input_buf + r14]
+    mov byte ptr [tape + rbp], al
+    inc r14
+    inc rbx
+    jmp run
+
+op_in_eof:
+    mov byte ptr [tape + rbp], 0
+    inc rbx
+    jmp run
+
+op_jz:
+    movzx eax, byte ptr [tape + rbp]
+    test al, al
+    jnz op_jz_skip
+    mov ebx, dword ptr [jump_table + rbx*4]
+    jmp run
+
+op_jz_skip:
+    inc rbx
+    jmp run
+
+op_jnz:
+    movzx eax, byte ptr [tape + rbp]
+    test al, al
+    jz op_jnz_skip
+    mov ebx, dword ptr [jump_table + rbx*4]
+    jmp run
+
+op_jnz_skip:
+    inc rbx
+    jmp run
+
+flush:
+    test r15, r15
+    jz exit0
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + output_buf]
+    mov rdx, r15
+    syscall
+
+exit0:
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+exit1:
+    mov eax, 60
+    mov edi, 1
+    syscall
+
+.section .bss
+.align 16
+input_buf:  .zero 65536
+jump_table: .zero 262144
+tape:       .zero 30000
+output_buf: .zero 65536
+stack_buf:  .zero 4000
+```
+
+This looks correct to me. Let me do a final review:
+
+1. **Read all stdin**: Loop reading up to `INPUT_MAX - r12d` bytes at a time, accumulate in r12. ✓
+2. **Find '!'**: Scan input_buf[0..r12) for first '!', set r13 = prog_len, r14 = bf_input_start. ✓
+3. **Build jump table**: Scan input_buf[0..r13) for '[' and ']', build jump targets in jump_table. Detect unbalanced brackets → exit with status 1. ✓
+4. **Execute**: Dispatch on each instruction, using rbx=IP, rbp=DP, r12=total_len, r13=prog_len, r14=bf_input_pos, r15=out_pos. ✓
+5. **Write output**: Single write of output_buf[0..r15) to stdout. ✓
+6. **Exit**: sys_exit with status 0. ✓
+
+The code handles:
+- No '!' in input (whole input is program, no BF input)
+- Empty BF program (exits immediately with status 0)
+- Unbalanced brackets (detected before execution, exit with status 1)
+- BF input exhausted (`,` stores 0)
+- Tape values wrapping around 0-255 (via byte arithmetic)
+- Loop jumping (precomputed jump table)
+
+I'm satisfied with this solution. Let me write it out cleanly.
+
+One more thing: the `jle read_done` after `sub edx, r12d` - this is checking if `edx ≤ 0`. Since `edx = INPUT_MAX - r12d`:
+- If `r12d = 0`: `edx = 65536 > 0`, don't jump. ✓
+- If `r12d = 65536`: `edx = 0`, `jle` jumps. ✓
+- Since `r12d` is always ≤ 65536 (we stop adding when r12d would exceed 65536... wait, do we?
+
+Hmm, there's a potential issue: if read returns exactly `INPUT_MAX - r12d` bytes, then `r12d += (INPUT_MAX - r12d) = INPUT_MAX`. Then on the next iteration, `edx = INPUT_MAX - INPUT_MAX = 0`, `jle` jumps. But what if read returned the data AND there's more data available? We'd stop reading even though there's more data. But the spec guarantees total stdin ≤ 65536 bytes, so if we've read 65536 bytes, there's nothing more. ✓
+
+Actually, we might not read all 65536 bytes in one `read` call - read might return fewer. But since we loop, we'll keep reading until either:
+- `read` returns 0 (EOF)
+- Our buffer is full (edx = 0, jle jumps)
+
+If the total stdin is exactly 65536 bytes and we've read all of them (via multiple reads), then `read` will return 0 on the next call anyway. So either condition stops the loop correctly. ✓
+
+Wait, actually there could be a bug: after reading all 65536 bytes of a 65536-byte stdin, `r12d = 65536`, `edx = 0`, `jle read_done` triggers BEFORE we do the next read. So we never get the read that returns 0. But that's fine - we have all the data we need! ✓
+
+If the total stdin is less than 65536 bytes, say N bytes, eventually read returns 0 (EOF) and `jle read_done` triggers. ✓
+
+OK everything is correct. Here is my final clean code.
+
+Wait, I just thought of something: in `add rsi, r12` - at this point, `r12` holds total_len which could be up to 65536. `rsi` holds the address of `input_buf` (computed by `lea rsi, [rip + input_buf]`). After `add rsi, r12`, `rsi = &input_buf[r12]`. The read will store bytes starting at `input_buf[r12]`. After reading N bytes, we do `add r12d, eax` where `eax = N`. So `r12 += N`, and next iteration `rsi = &input_buf[r12]` (the new r12). ✓
+
+The count passed to read is `INPUT_MAX - r12d` = `65536 - r12d`. This is the remaining space in the buffer. After reading N bytes, r12d += N, so the next read request is for `65536 - (r12d + N) = (65536 - r12d) - N` bytes. As long as N ≤ `65536 - r12d` (which is always true since read returns at most `65536 - r12d` bytes), r12d + N ≤ 65536. ✓
+
+Perfect, the code is correct.
+
+Actually, I realize there is another subtle issue. At the very start, `r12` is initialized with `xor r12d, r12d`. This is correct (zeroes r12 since writing r12d zero-extends to 64 bits). Similarly, `xor rcx, rcx` zeroes rcx. ✓
+
+I also realize that in `mov r13, rcx`, this is a 64-bit mov. `rcx` holds the position of '!' (at most 65535 since it must be < r12 ≤ 65536). So r13 = rcx < 65536. ✓
+
+Similarly `lea r14, [rcx + 1]` → r14 = rcx + 1 ≤ 65536 = r12 (or possibly r14 = rcx + 1 = 65536 = r12 if '!' is the last byte). ✓
+
+In the `no_bang` case:
+- `mov r13, r12` → prog_len = total_len
+- `mov r14, r12` → bf_input_pos = total_len
+
+Then `r14 = r12` throughout execution, so `cmp r14, r12` is always `r12 ≥ r12` (true), and `,` always stores 0. ✓
+
+Alright, I'm fully confident in the correctness. Let me write the final clean output.
+
+Hmm, actually one last thought: `[tape + rbp]` where rbp is the data pointer (0 to 29999). The tape is 30000 bytes. `tape + rbp` with rbp in [0, 29999] is in-bounds. ✓
+
+`[output_buf + r15]` where r15 is in [0, 65535]. The output_buf is 65536 bytes. ✓
+
+`[input_buf + rbx]` where rbx = ip in [0, prog_len-1] ≤ [0, 65535]. The input_buf is 65536 bytes. ✓
+
+`[input_buf + r14]` where r14 = bf_input_pos in [bf_input_start, r12-1] ⊆ [0, 65535]. ✓
+
+`[input_buf + rcx]` where rcx = bracket scan position in [0, prog_len-1] ≤ [0, 65535]. ✓
+
+All array accesses are in-bounds. ✓
+
+Final code (for real this time):
+</thinking>
+
+.globl _start
+
+INPUT_MAX = 65536
+
+.text
+
+_start:
+    xor r12d, r12d
+
+read_more:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov edx, INPUT_MAX
+    sub edx, r12d
+    jle read_done
+    syscall
+    test rax, rax
+    jle read_done
+    add r12d, eax
+    jmp read_more
+
+read_done:
+    xor rcx, rcx
+
+scan_bang:
+    cmp rcx, r12
+    jge no_bang
+    movzx eax, byte ptr [input_buf + rcx]
+    cmp al, 0x21
+    je got_bang
+    inc rcx
+    jmp scan_bang
+
+got_bang:
+    mov r13, rcx
+    lea r14, [rcx + 1]
+    jmp bracket_check
+
+no_bang:
+    mov r13, r12
+    mov r14, r12
+
+bracket_check:
+    xor rcx, rcx
+    xor rdi, rdi
+
+bc_loop:
+    cmp rcx, r13
+    jge bc_done
+    movzx eax, byte ptr [input_buf + rcx]
+    cmp al, 0x5b
+    je bc_open
+    cmp al, 0x5d
+    je bc_close
+    inc rcx
+    jmp bc_loop
+
+bc_open:
+    mov dword ptr [stack_buf + rdi*4], ecx
+    inc rdi
+    inc rcx
+    jmp bc_loop
+
+bc_close:
+    test rdi, rdi
+    jz exit1
+    dec rdi
+    mov eax, dword ptr [stack_buf + rdi*4]
+    lea rbx, [rcx + 1]
+    mov dword ptr [jump_table + rax*4], ebx
+    lea rbx, [rax + 1]
+    mov dword ptr [jump_table + rcx*4], ebx
+    inc rcx
+    jmp bc_loop
+
+bc_done:
+    test rdi, rdi
+    jnz exit1
+
+    xor r15, r15
+    xor rbx, rbx
+    xor rbp, rbp
+
+run:
+    cmp rbx, r13
+    jge flush
+
+    movzx eax, byte ptr [input_buf + rbx]
+
+    cmp al, 0x3e
+    je op_right
+    cmp al, 0x3c
+    je op_left
+    cmp al, 0x2b
+    je op_inc
+    cmp al, 0x2d
+    je op_dec
+    cmp al, 0x2e
+    je op_out
+    cmp al, 0x2c
+    je op_in
+    cmp al, 0x5b
+    je op_jz
+    cmp al, 0x5d
+    je op_jnz
+    inc rbx
+    jmp run
+
+op_right:
+    inc rbp
+    inc rbx
+    jmp run
+
+op_left:
+    dec rbp
+    inc rbx
+    jmp run
+
+op_inc:
+    inc byte ptr [tape + rbp]
+    inc rbx
+    jmp run
+
+op_dec:
+    dec byte ptr [tape + rbp]
+    inc rbx
+    jmp run
+
+op_out:
+    movzx eax, byte ptr [tape + rbp]
+    mov byte ptr [output_buf + r15], al
+    inc r15
+    inc rbx
+    jmp run
+
+op_in:
+    cmp r14, r12
+    jge op_in_eof
+    movzx eax, byte ptr [input_buf + r14]
+    mov byte ptr [tape + rbp], al
+    inc r14
+    inc rbx
+    jmp run
+
+op_in_eof:
+    mov byte ptr [tape + rbp], 0
+    inc rbx
+    jmp run
+
+op_jz:
+    movzx eax, byte ptr [tape + rbp]
+    test al, al
+    jnz op_jz_noskip
+    mov ebx, dword ptr [jump_table + rbx*4]
+    jmp run
+
+op_jz_noskip:
+    inc rbx
+    jmp run
+
+op_jnz:
+    movzx eax, byte ptr [tape + rbp]
+    test al, al
+    jz op_jnz_noskip
+    mov ebx, dword ptr [jump_table + rbx*4]
+    jmp run
+
+op_jnz_noskip:
+    inc rbx
+    jmp run
+
+flush:
+    test r15, r15
+    jz exit0
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + output_buf]
+    mov rdx, r15
+    syscall
+
+exit0:
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+exit1:
+    mov eax, 60
+    mov edi, 1
+    syscall
+
+.section .bss
+.align 16
+input_buf:  .zero 65536
+jump_table: .zero 262144
+tape:       .zero 30000
+output_buf: .zero 65536
+stack_buf:  .zero 4000

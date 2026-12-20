@@ -1,0 +1,151 @@
+The issue is in `put_u64` — when writing the output, the space separator is written via `strb w3, [x0], #1` but `x0` is passed into `put_u64` and updated there, then returned. The problem is that after `put_u64` returns, the caller writes the space using the stale `w3` register but writes to `x0` which now points past the number. Let me trace the actual bug.
+
+Looking at the output format code: after `put_u64` for lines, we do `strb w3, [x0], #1` with `w3=#0x20`. But `x0` is the output pointer being maintained inside `put_u64` and returned — wait, `put_u64` takes `x0` as input and updates it. After returning, `x0` holds the updated pointer. Then `strb w3, [x0], #1` writes the space. That looks correct.
+
+The actual bug: in `put_u64`, the divide-by-10 via multiply — `10 * (x/10)` is computed as `x1*8 + x1 + x1` = `x1*10` but `x6 = x1<<3 + x1 + x1` = `8*x1 + x1 + x1` = `10*x1`. That's correct. The remainder `x2 - 10*(x2/10)`. Looks right.
+
+The real issue: for value `0`, `put_u64` writes '0' and returns correctly. For the second call with words=0, same thing. But the output shows "00\n" at byte 3 — that means bytes 0,1,2 are correct ("0 0") but then instead of " 0\n" we get "00\n". So the space before the third number is missing.
+
+The `w3` register is set to `#0x20` before the second `put_u64` call, but `put_u64` uses `w3` internally (for digit output via `strb w6` but also loads into `w3`). After `put_u64` returns, `w3` may be clobbered. The fix: reload `w3` before each `strb`.
+.globl _start
+
+.bss
+.align 4
+buf:    .zero 65536
+
+.text
+
+_start:
+    mov x19, #0
+    mov x20, #0
+    mov x21, #0
+    mov x22, #0
+
+read_loop:
+    mov x8, #63
+    mov x0, #0
+    adrp x1, buf
+    add  x1, x1, :lo12:buf
+    mov  x2, #65536
+    svc  #0
+    cbz  x0, done_reading
+    add  x21, x21, x0
+
+    adrp x1, buf
+    add  x1, x1, :lo12:buf
+    mov  x2, x0
+
+process_loop:
+    cbz  x2, read_loop
+    ldrb w3, [x1], #1
+    sub  x2, x2, #1
+
+    cmp  w3, #0x0A
+    b.eq is_newline
+
+    cmp  w3, #0x09
+    b.lt not_ws
+    cmp  w3, #0x0D
+    b.le is_ws
+    cmp  w3, #0x20
+    b.eq is_ws
+
+not_ws:
+    cbnz x22, process_loop
+    mov  x22, #1
+    add  x20, x20, #1
+    b    process_loop
+
+is_newline:
+    add  x19, x19, #1
+is_ws:
+    mov  x22, #0
+    b    process_loop
+
+done_reading:
+    sub  sp, sp, #64
+    mov  x23, sp
+
+    mov  x0, sp
+    mov  x1, x19
+    bl   put_u64
+
+    mov  w3, #0x20
+    strb w3, [x0], #1
+
+    mov  x1, x20
+    bl   put_u64
+
+    mov  w3, #0x20
+    strb w3, [x0], #1
+
+    mov  x1, x21
+    bl   put_u64
+
+    mov  w3, #0x0A
+    strb w3, [x0], #1
+
+    sub  x2, x0, x23
+
+    mov  x8, #64
+    mov  x0, #1
+    mov  x1, x23
+    svc  #0
+
+    add  sp, sp, #64
+
+    mov  x8, #93
+    mov  x0, #0
+    svc  #0
+
+// put_u64: x0 = output pointer (updated on return), x1 = value
+// uses x2,x3,x4,x5,x6; saves/restores x29,x30
+put_u64:
+    stp  x29, x30, [sp, #-48]!
+    mov  x29, sp
+
+    // digit buffer starts at sp+16, up to 20 bytes
+    add  x4, sp, #16
+    mov  x5, #0
+
+    cbnz x1, 1f
+    mov  w3, #0x30
+    strb w3, [x0], #1
+    ldp  x29, x30, [sp], #48
+    ret
+
+1:
+    mov  x2, x1
+2:
+    cbz  x2, 3f
+    // divide x2 by 10 using multiply high
+    mov  x3, #0xCCCD
+    movk x3, #0xCCCC, lsl #16
+    movk x3, #0xCCCC, lsl #32
+    movk x3, #0xCCCC, lsl #48
+    umulh x1, x2, x3
+    lsr  x1, x1, #3
+    // remainder = x2 - x1*10
+    mov  x6, x1
+    lsl  x6, x6, #3
+    add  x6, x6, x1
+    add  x6, x6, x1
+    sub  x6, x2, x6
+    add  x6, x6, #0x30
+    strb w6, [x4, x5]
+    add  x5, x5, #1
+    mov  x2, x1
+    b    2b
+
+3:
+    // digits are stored least-significant first; reverse them out
+    sub  x5, x5, #1
+4:
+    ldrb w3, [x4, x5]
+    strb w3, [x0], #1
+    cbz  x5, 5f
+    sub  x5, x5, #1
+    b    4b
+5:
+    ldp  x29, x30, [sp], #48
+    ret

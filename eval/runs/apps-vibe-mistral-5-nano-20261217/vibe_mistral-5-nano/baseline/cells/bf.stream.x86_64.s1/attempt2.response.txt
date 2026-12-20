@@ -1,0 +1,219 @@
+.globl _start
+
+.section .text
+_start:
+    # ---- read all of stdin into input_buffer (at most 65536 bytes) ----
+    xor r12d, r12d              # r12 = total bytes read
+read_loop:
+    cmp r12, 65536
+    jae read_done
+    mov eax, 0                  # sys_read
+    xor edi, edi                # fd = 0
+    lea rsi, [rip + input_buffer]
+    add rsi, r12
+    mov edx, 65536
+    sub rdx, r12                # count = 65536 - total
+    syscall
+    test rax, rax
+    jle read_done               # 0 = EOF, negative = error
+    add r12, rax
+    jmp read_loop
+read_done:
+
+    # ---- split input at the first '!' (0x21) ----
+    lea rbx, [rip + input_buffer]   # rbx = base of input_buffer
+    mov r13, r12            # program_len = whole input (default)
+    xor r15d, r15d          # input_len = 0 (default)
+    lea rbp, [rbx + r12]    # input base = end of input (default)
+    xor ecx, ecx            # rcx = scan index
+find_bang_loop:
+    cmp rcx, r12
+    jae no_bang
+    movzx eax, byte ptr [rbx + rcx]
+    cmp al, 0x21            # '!'
+    je found_bang
+    inc rcx
+    jmp find_bang_loop
+found_bang:
+    mov r13, rcx            # program_len = index of '!'
+    lea rbp, [rbx + rcx + 1]    # input base = just after '!'
+    mov r15, r12
+    sub r15, rcx
+    dec r15                 # input_len = total - index - 1
+no_bang:
+
+    # ---- validate brackets, compact program in place, build jump table ----
+    lea r8, [rip + jump_table]      # r8 = jump_table base
+    lea r9, [rip + bracket_stack]   # r9 = bracket stack base
+    lea rsi, [rip + cmd_flag]       # rsi = command-flag table base
+    xor r10d, r10d          # r10 = bracket stack pointer
+    xor ecx, ecx            # rcx = source index
+    xor edx, edx            # rdx = filtered program length
+scan_loop:
+    cmp rcx, r13
+    jae scan_done
+    movzx eax, byte ptr [rbx + rcx]
+    movzx edi, byte ptr [rsi + rax] # 1 iff byte is a command
+    test edi, edi
+    jz scan_skip
+    mov [rbx + rdx], al     # compact in place (rdx <= rcx always)
+    cmp al, '['
+    je handle_open
+    cmp al, ']'
+    je handle_close
+    inc rdx
+    inc rcx
+    jmp scan_loop
+handle_open:
+    mov [r9 + r10*4], edx   # push filtered index of '['
+    inc r10d
+    inc rdx
+    inc rcx
+    jmp scan_loop
+handle_close:
+    test r10d, r10d
+    jz unbalanced           # ']' with no matching '['
+    dec r10d
+    mov eax, [r9 + r10*4]   # eax = filtered index of matching '['
+    lea rdi, [rdx + 1]
+    mov [r8 + rax*4], edi   # jump_table[open] = close + 1
+    lea rdi, [rax + 1]
+    mov [r8 + rdx*4], edi   # jump_table[close] = open + 1
+    inc rdx
+    inc rcx
+    jmp scan_loop
+scan_skip:
+    inc rcx                 # comment byte: drop it
+    jmp scan_loop
+scan_done:
+    test r10d, r10d
+    jnz unbalanced          # unclosed '['
+    # ---- initialise execution state ----
+    mov r10, rdx            # r10 = program_len (filtered)
+    xor r14d, r14d          # r14 = input ip = 0
+    xor r12d, r12d          # r12 = program counter = 0
+    xor r13d, r13d          # r13 = data pointer = 0
+    lea r9, [rip + tape]    # r9 = tape base
+    jmp exec_loop
+unbalanced:
+    mov eax, 60             # sys_exit
+    mov edi, 1              # status 1
+    syscall
+
+exec_loop:
+    cmp r12, r10
+    jae program_end
+    movzx eax, byte ptr [rbx + r12]
+    cmp al, '>'
+    je cmd_right
+    cmp al, '<'
+    je cmd_left
+    cmp al, '+'
+    je cmd_plus
+    cmp al, '-'
+    je cmd_minus
+    cmp al, '.'
+    je cmd_dot
+    cmp al, ','
+    je cmd_comma
+    cmp al, '['
+    je cmd_open
+    cmp al, ']'
+    je cmd_close
+    inc r12                 # comment (cannot occur after compaction)
+    jmp exec_loop
+
+cmd_right:
+    inc r13
+    inc r12
+    jmp exec_loop
+cmd_left:
+    dec r13
+    inc r12
+    jmp exec_loop
+cmd_plus:
+    movzx eax, byte ptr [r9 + r13]
+    inc eax
+    mov [r9 + r13], al
+    inc r12
+    jmp exec_loop
+cmd_minus:
+    movzx eax, byte ptr [r9 + r13]
+    dec eax
+    mov [r9 + r13], al
+    inc r12
+    jmp exec_loop
+cmd_dot:
+    mov eax, 1              # sys_write
+    mov edi, 1              # fd = 1
+    lea rsi, [r9 + r13]
+    mov edx, 1
+    syscall
+    inc r12
+    jmp exec_loop
+cmd_comma:
+    cmp r14, r15
+    jae comma_eof
+    movzx eax, byte ptr [rbp + r14]
+    mov [r9 + r13], al
+    inc r14
+    jmp comma_next
+comma_eof:
+    mov byte ptr [r9 + r13], 0
+comma_next:
+    inc r12
+    jmp exec_loop
+cmd_open:
+    movzx eax, byte ptr [r9 + r13]
+    test al, al
+    jz open_jump
+    inc r12
+    jmp exec_loop
+open_jump:
+    mov eax, [r8 + r12*4]   # jump_table[pc] = matching ']' + 1
+    mov r12d, eax
+    jmp exec_loop
+cmd_close:
+    movzx eax, byte ptr [r9 + r13]
+    test al, al
+    jz close_next
+    mov eax, [r8 + r12*4]   # jump_table[pc] = matching '[' + 1
+    mov r12d, eax
+    jmp exec_loop
+close_next:
+    inc r12
+    jmp exec_loop
+program_end:
+    mov eax, 60             # sys_exit
+    xor edi, edi            # status 0
+    syscall
+
+.section .rodata
+    # cmd_flag[i] = 1 iff byte i is one of > < + - . , [ ]
+cmd_flag:
+    .zero 43                # 0x00..0x2A
+    .byte 1, 1, 1, 1        # 0x2B '+', 0x2C ',', 0x2D '-', 0x2E '.'
+    .zero 13                # 0x2F..0x3B
+    .byte 1                 # 0x3C '<'
+    .byte 0                 # 0x3D
+    .byte 1                 # 0x3E '>'
+    .byte 0                 # 0x3F
+    .zero 27                # 0x40..0x5A
+    .byte 1                 # 0x5B '['
+    .byte 0                 # 0x5C
+    .byte 1                 # 0x5D ']'
+    .zero 162               # 0x5E..0xFF
+
+.section .bss
+    .balign 16
+input_buffer:
+    .zero 65536
+    .balign 16
+tape:
+    .zero 30000
+    .balign 16
+jump_table:
+    .zero 262144            # 65536 dword entries
+    .balign 16
+bracket_stack:
+    .zero 8192              # 2048 dword entries

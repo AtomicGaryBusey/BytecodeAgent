@@ -1,0 +1,869 @@
+I need to implement `mat_pow` in AArch64 assembly. Let me analyze the problem carefully.
+
+**Function signature:** `int64_t mat_pow(const int64_t *a, int64_t n, int64_t k, int64_t *out, int64_t *tmp)`
+
+**Parameters:**
+- x0 = `a` (input matrix, n×n)
+- x1 = `n` (matrix dimension, 1-6)
+- x2 = `k` (exponent, 0-64)
+- x3 = `out` (output matrix, n×n)
+- x4 = `tmp` (scratch space, 2*n*n elements, must be zeroed on return)
+
+**Algorithm:** Square-and-multiply (binary exponentiation):
+- `result` = identity matrix
+- for each bit of k: if bit set, result = result × base; base = base × base
+
+**Memory layout:**
+- `tmp[0..n*n-1]` = `base` (copy of `a`, then squares)
+- `tmp[n*n..2*n*n-1]` = `product` (temporary for multiplication)
+- `out` = accumulator (starts as identity)
+
+**Key insight:** I'll write a helper function `mat_mul(dst, src1, src2, n)` that computes `dst = src1 × src2` (wrapping 64-bit), then zeroes `dst` only temporarily — actually I need to think about this carefully.
+
+The constraints say: on return, all 2*n*n elements of `tmp` must be 0.
+
+So I need to zero `tmp` before returning.
+
+Let me plan the main function structure:
+1. Copy `a` into `tmp` (base matrix at tmp)
+2. Set `out` to identity
+3. Loop through bits of `k`:
+   - If bit set: multiply `out` × `tmp[base]` → `tmp[prod]`; copy `tmp[prod]` → `out`; zero `tmp[prod]`
+   - Square: `tmp[base]` × `tmp[base]` → `tmp[prod]`; copy → `tmp[base]`; zero `tmp[prod]`
+4. Zero `tmp[base]` (zero all of tmp)
+5. Return 0
+
+Wait, I need to be more careful. After step 3, when squaring, if k still has bits, I need base. At the end, I need to zero base.
+
+Let me think about the mat_mul subroutine. I'll implement it inline or as a local branch.
+
+The matrix multiply: `C[i][j] = sum_t A[i][t] * B[t][j]` with wrapping arithmetic, for i,j,t in 0..n-1.
+
+I'll implement this as a helper function. Given n ≤ 6, max n*n = 36 elements, 2*n*n = 72 elements.
+
+Let me structure the code:
+
+**Callee-saved registers I'll use:** x19-x28
+
+Register allocation for main:
+- x19 = `a`
+- x20 = `n`  
+- x21 = `k`
+- x22 = `out`
+- x23 = `tmp` (base = tmp, prod = tmp + n*n*8)
+- x24 = `n*n` (number of elements)
+- x25 = loop counter / bit index
+
+For mat_mul helper (called with arguments):
+- x0 = dst, x1 = src1, x2 = src2, x3 = n
+
+Let me write the full implementation:
+
+```
+mat_pow:
+  prologue: save x19-x28, x29, x30
+  
+  save args to callee-saved regs
+  
+  # Copy a to tmp (base)
+  copy n*n elements from a to tmp
+  
+  # Set out to identity
+  zero out first (n*n elements = 0)
+  then set diagonal = 1
+  
+  # bit loop: 64 bits (k can be 0..64)
+  for bit = 0..63:
+    if k==0: break
+    if k&1:
+      mat_mul(tmp+n*n*8, out, tmp, n)   # prod = result * base
+      copy prod to out
+      zero prod
+    k >>= 1
+    if k==0: break
+    mat_mul(tmp+n*n*8, tmp, tmp, n)    # prod = base * base  
+    copy prod to base
+    zero prod
+  
+  # zero base (tmp[0..n*n-1])
+  zero n*n elements of tmp
+  
+  mov x0, #0
+  ret
+```
+
+This is quite complex. Let me write it carefully. I'll use a subroutine for mat_mul.
+
+For the mat_mul subroutine with n up to 6, I'll do triple nested loops.
+
+Let me think about register allocation in mat_mul:
+- x0 = dst (n×n output, pre-zeroed by caller or we zero it)
+- x1 = src1
+- x2 = src2  
+- x3 = n
+- Inner loop: i, j, t counters + accumulator
+
+Actually let me zero dst inside mat_mul first, then accumulate.
+
+Wait—mat_mul writes to dst which is `tmp+n*n*8` (the prod area). I should zero it first inside mat_mul, or zero it before calling.
+
+Let me structure mat_mul to zero dst first, then do the triple loop accumulation.
+
+Here's my plan for `mat_mul(dst, src1, src2, n)`:
+```
+// zero dst (n*n elements)
+for each element: dst[i] = 0
+
+// compute product  
+for i in 0..n-1:
+  for j in 0..n-1:
+    acc = 0
+    for t in 0..n-1:
+      acc += src1[i*n+t] * src2[t*n+j]
+    dst[i*n+j] = acc
+```
+
+Actually it's easier to accumulate with madd-style: 
+```
+for i in 0..n-1:
+  for j in 0..n-1:
+    dst[i*n+j] = sum_{t=0}^{n-1} src1[i*n+t] * src2[t*n+j]
+```
+
+I need to be careful about src1 == dst or src2 == dst (self-squaring: base*base where both are same pointer). That's fine as long as I read all of src before writing dst. But I'm writing dst in the inner loop... No: I write `dst[i*n+j]` only after computing the full sum for that element, so if dst ≠ src1 and dst ≠ src2, it's fine. For squaring, `src1 == src2 == tmp[base]` and dst is `tmp[prod]`—different area. So no aliasing issue.
+
+Now let me code this up in AArch64. The function will be quite long. I'll use a helper subroutine.
+
+For the loops, with n up to 6, I need efficient loop constructs.
+
+Let me plan registers for mat_mul (it's a subroutine called with bl):
+- x9 = i counter
+- x10 = j counter  
+- x11 = t counter
+- x12 = accumulator
+- x13 = &src1[i*n] (base of row i)
+- x14 = &src2[0] (base of src2, offset by j and t)
+- x15 = temp for loads
+
+Since mat_mul is called by mat_pow which saves callee regs, inside mat_mul I only use x0-x15 (caller-saved from mat_mul's perspective). But mat_mul itself calls nothing, so no issue.
+
+Actually mat_mul doesn't call anything, so x0-x15 are all free.
+
+Let me carefully write the full instruction sequence now.
+
+**mat_mul(x0=dst, x1=src1, x2=src2, x3=n) implementation:**
+
+```
+// Step 1: zero dst (n*n * 8 bytes)
+// n*n elements
+// x9 = n*n
+mul x9, x3, x3  // n*n
+// loop: for x10=0; x10<x9; x10++: str xzr, [x0, x10*8]
+mov x10, #0
+loop_zero:
+  str xzr, [x0, x10, lsl #3... wait can't use index shift with str directly
+```
+
+Hmm, the store instruction with index scale. Let me use `str xzr, [x0, x10, scale=8]`. Yes, the mem spec supports `{"base":"x0","index":"x10","scale":8}`.
+
+Actually let me re-read the store format: `{"mem":{"base":"x1","index":"x2","scale":8}}` — yes that works.
+
+Wait but for the zero loop, I want to stride by 8. I can either use `str xzr, [x0, x10, scale=8]` with x10 as an index, or use a pointer and post-increment.
+
+Let me use a pointer approach:
+```
+x9 = dst + n*n*8  // end pointer
+x10 = dst         // current pointer
+loop:
+  str xzr, [x10], #8  // post-increment
+  cmp x10, x9
+  b.lt loop
+```
+
+But the store post-increment: `{"op":"str","src":["xzr",{"mem":{"base":"x10","disp":8,"writeback":"post"}}]}`
+
+Actually post-increment `[x10], #8` means: store to [x10], then x10 += 8. The disp in post-increment is the update amount.
+
+Let me think about this more carefully. For post-index, `str x, [base], #imm` stores to [base] then adds imm to base.
+
+OK let me just write this out. Here is my complete plan:
+
+**Main function stack frame:**
+Save x19-x28 (10 regs = 80 bytes) + x29, x30 (16 bytes) = 96 bytes total. Align to 16.
+
+Actually let me save fewer: x19-x25, x29, x30 = 7+2 = 9 regs, but must be even pairs. Let me save:
+- stp x29, x30, [sp, #-16]!
+- stp x19, x20, [sp, #-16]!
+- stp x21, x22, [sp, #-16]!
+- stp x23, x24, [sp, #-16]!
+- stp x25, x26, [sp, #-16]!
+
+That's 5 stp = 10 registers saved + x29/x30. Wait I'm counting wrong. Let me list:
+- x29, x30 (fp, lr)
+- x19, x20
+- x21, x22
+- x23, x24
+- x25, x26
+
+That's 10 registers in 5 pairs = 80 bytes. Good.
+
+Restore in reverse order before ret.
+
+**Register assignments in mat_pow:**
+- x19 = a (input matrix)
+- x20 = n
+- x21 = k (bit counter)
+- x22 = out
+- x23 = tmp (base area = tmp)
+- x24 = n*n (element count)
+- x25 = prod area = tmp + n*n*8
+- x26 = bit loop counter (0..63)
+
+**Algorithm:**
+1. Compute n*n → x24
+2. prod = x25 = x23 + x24*8
+3. Copy `a` → `tmp` (n*n elements)
+4. Set `out` to identity: zero n*n elements, then set [i*n+i]*8 = 1 for i=0..n-1
+5. Bit loop: for each bit position from LSB to MSB of k (up to 64 bits):
+   - if k == 0: done
+   - if k & 1: mat_mul(prod, out, base, n); copy prod→out; zero prod
+   - k >>= 1
+   - if k == 0: done  
+   - mat_mul(prod, base, base, n); copy prod→base; zero prod
+6. Zero base (tmp[0..n*n-1])
+7. x0 = 0, return
+
+Wait, I need to handle k=0 specially: if k=0, out = identity (already set), base = copy of a. I need to zero base before returning.
+
+Let me restructure:
+
+```
+1. n*n → x24
+2. x25 = x23 + x24*8 (prod area)
+3. Copy a[0..n*n-1] to tmp[0..n*n-1] (base)
+4. Zero out[0..n*n-1]; set diagonal to 1
+5. if k == 0: goto done_loop
+6. Loop:
+   - if k & 1: mat_mul(prod, out, base, n); copy prod→out; zero prod
+   - k >>= 1; if k == 0: goto done_loop
+   - mat_mul(prod, base, base, n); copy prod→base; zero prod
+   - goto loop
+7. done_loop:
+8. Zero base (tmp[0..n*n-1])
+9. x0 = 0; return
+```
+
+This handles k=0 (identity returned, base zeroed) and k>0.
+
+Now let me write the **mat_mul subroutine**. Since it's not exported, I'll place it after the main function and jump over it, or place it before. I'll place it after and jump to it with `bl`.
+
+mat_mul(x0=dst, x1=src1, x2=src2, x3=n):
+- x9 = i (0..n-1)
+- x10 = j (0..n-1)
+- x11 = t (0..n-1)
+- x12 = accumulator for C[i][j]
+- x13 = i*n (row offset for src1)
+- x14 = temp
+- x15 = temp
+
+No zero step needed because I'll set dst[i*n+j] = sum directly.
+
+Wait actually for simplicity let me first zero dst in the loop itself. Actually since I compute the full sum for each element, I don't need to pre-zero—I initialize acc=0 for each (i,j). Good.
+
+```
+mat_mul:
+  // x0=dst, x1=src1, x2=src2, x3=n
+  mov x9, #0          // i = 0
+loop_i:
+  cmp x9, x3
+  b.ge mat_mul_ret
+  mov x10, #0         // j = 0
+loop_j:
+  cmp x10, x3
+  b.ge end_j
+  mov x12, #0         // acc = 0
+  mov x11, #0         // t = 0
+  // i*n + t → index into src1 row i
+  // row i of src1 starts at src1 + (i*n)*8
+  mul x13, x9, x3     // i*n
+loop_t:
+  cmp x11, x3
+  b.ge end_t
+  add x14, x13, x11   // i*n + t
+  ldr x14, [x1, x14, scale=8]  // src1[i*n+t]
+  mul x15, x11, x3    // t*n
+  add x15, x15, x10   // t*n + j
+  ldr x15, [x2, x15, scale=8]  // src2[t*n+j]
+  madd x12, x14, x15, x12  // acc += src1[i*n+t] * src2[t*n+j]
+  add x11, x11, #1
+  b loop_t
+end_t:
+  mul x14, x9, x3     // i*n
+  add x14, x14, x10   // i*n + j
+  str x12, [x0, x14, scale=8]  // dst[i*n+j] = acc
+  add x10, x10, #1
+  b loop_j
+end_j:
+  add x9, x9, #1
+  b loop_i
+mat_mul_ret:
+  ret
+```
+
+Now let me handle the copy subroutine and zero subroutine. I can inline these since they're simple loops.
+
+For copying n*n elements: 
+```
+// copy from src (x?) to dst (x?) n*n elements
+// use loop with counter
+mov x9, #0
+copy_loop:
+  cmp x9, x24  // n*n
+  b.ge copy_done
+  ldr x10, [src, x9, scale=8]
+  str x10, [dst, x9, scale=8]
+  add x9, x9, #1
+  b copy_loop
+copy_done:
+```
+
+For zeroing n*n elements:
+```
+mov x9, #0
+zero_loop:
+  cmp x9, x24
+  b.ge zero_done
+  str xzr, [dst, x9, scale=8]
+  add x9, x9, #1
+  b zero_loop
+zero_done:
+```
+
+For identity matrix setup:
+```
+// zero out first
+// then set diagonal
+mov x9, #0
+diag_loop:
+  cmp x9, x20  // n
+  b.ge diag_done
+  // out[x9*n + x9] = 1
+  mul x10, x9, x20  // x9*n
+  add x10, x10, x9  // x9*n + x9
+  mov x11, #1
+  str x11, [out, x10, scale=8]
+  add x9, x9, #1
+  b diag_loop
+diag_done:
+```
+
+This is a lot of code but it's correct. Now let me write the full JSON. I'll be very careful.
+
+Let me number sections:
+
+**Section 1: Prologue**
+```
+stp x29, x30, [sp, #-16]!
+stp x19, x20, [sp, #-16]!
+stp x21, x22, [sp, #-16]!
+stp x23, x24, [sp, #-16]!
+stp x25, x26, [sp, #-16]!
+mov x29, sp
+
+// save args
+mov x19, x0   // a
+mov x20, x1   // n
+mov x21, x2   // k
+mov x22, x3   // out
+mov x23, x4   // tmp
+
+// compute n*n
+mul x24, x20, x20   // n*n
+// prod = tmp + n*n*8
+lsl x25, x24, #3    // n*n*8
+add x25, x23, x25   // tmp + n*n*8 = prod area
+```
+
+**Section 2: Copy a → tmp (base)**
+```
+// x9 = counter, x19 = src, x23 = dst
+mov x9, xzr
+copy_a_loop:
+  cmp x9, x24
+  b.ge copy_a_done
+  ldr x10, [x19, x9, scale=8]
+  str x10, [x23, x9, scale=8]
+  add x9, x9, #1
+  b copy_a_loop
+copy_a_done:
+```
+
+**Section 3: Zero out**
+```
+mov x9, xzr
+zero_out_loop:
+  cmp x9, x24
+  b.ge zero_out_done
+  str xzr, [x22, x9, scale=8]
+  add x9, x9, #1
+  b zero_out_loop
+zero_out_done:
+```
+
+**Section 4: Set identity diagonal**
+```
+mov x9, xzr
+set_diag_loop:
+  cmp x9, x20   // compare with n
+  b.ge set_diag_done
+  mul x10, x9, x20   // x9*n
+  add x10, x10, x9   // x9*n + x9
+  mov x11, #1
+  str x11, [x22, x10, scale=8]
+  add x9, x9, #1
+  b set_diag_loop
+set_diag_done:
+```
+
+**Section 5: Check k==0**
+```
+cbz x21, done_loop
+```
+
+**Section 6: Main bit loop**
+```
+bit_loop:
+  tbz x21, #0, skip_mul   // if k & 1 == 0, skip
+  
+  // mat_mul(prod, out, base, n)
+  // x0=x25, x1=x22, x2=x23, x3=x20
+  mov x0, x25
+  mov x1, x22
+  mov x2, x23
+  mov x3, x20
+  bl mat_mul
+  
+  // copy prod → out
+  mov x9, xzr
+  copy_prod_out_loop:
+    cmp x9, x24
+    b.ge copy_prod_out_done
+    ldr x10, [x25, x9, scale=8]
+    str x10, [x22, x9, scale=8]
+    add x9, x9, #1
+    b copy_prod_out_loop
+  copy_prod_out_done:
+  
+  // zero prod
+  mov x9, xzr
+  zero_prod1_loop:
+    cmp x9, x24
+    b.ge zero_prod1_done
+    str xzr, [x25, x9, scale=8]
+    add x9, x9, #1
+    b zero_prod1_loop
+  zero_prod1_done:
+
+skip_mul:
+  lsr x21, x21, #1   // k >>= 1
+  cbz x21, done_loop
+  
+  // mat_mul(prod, base, base, n)
+  mov x0, x25
+  mov x1, x23
+  mov x2, x23
+  mov x3, x20
+  bl mat_mul
+  
+  // copy prod → base
+  mov x9, xzr
+  copy_prod_base_loop:
+    cmp x9, x24
+    b.ge copy_prod_base_done
+    ldr x10, [x25, x9, scale=8]
+    str x10, [x23, x9, scale=8]
+    add x9, x9, #1
+    b copy_prod_base_loop
+  copy_prod_base_done:
+  
+  // zero prod
+  mov x9, xzr
+  zero_prod2_loop:
+    cmp x9, x24
+    b.ge zero_prod2_done
+    str xzr, [x25, x9, scale=8]
+    add x9, x9, #1
+    b zero_prod2_loop
+  zero_prod2_done:
+  
+  b bit_loop
+```
+
+**Section 7: Epilogue**
+```
+done_loop:
+  // zero base (tmp[0..n*n-1])
+  mov x9, xzr
+  zero_base_loop:
+    cmp x9, x24
+    b.ge zero_base_done
+    str xzr, [x23, x9, scale=8]
+    add x9, x9, #1
+    b zero_base_loop
+  zero_base_done:
+  
+  mov x0, #0
+  
+  ldp x25, x26, [sp], #16
+  ldp x23, x24, [sp], #16
+  ldp x21, x22, [sp], #16
+  ldp x19, x20, [sp], #16
+  ldp x29, x30, [sp], #16
+  ret
+```
+
+**Section 8: mat_mul subroutine (placed after main)**
+Using only x0-x15 (all caller-saved from mat_mul caller's perspective, and mat_mul doesn't call anything).
+
+Wait, I realized there's an issue: after `bl mat_mul`, the callee-saved registers x19-x26 are preserved (mat_mul can't touch them without saving/restoring). But mat_mul uses only x0-x15 (scratch), so x19-x26 are indeed preserved across the call. 
+
+Also, within mat_mul, I need to be careful: it reads from x0-x3 (dst, src1, src2, n) so I should not overwrite them before I'm done with them. Let me save n (x3) to another register inside mat_mul. I'll use x8=n copy.
+
+Let me rewrite mat_mul more carefully:
+
+```
+mat_mul:
+  // x0=dst, x1=src1, x2=src2, x3=n
+  // uses x4-x15 internally (but we're inside bl call, ABI-wise these are caller-saved)
+  // Actually since mat_mul itself doesn't call anything, any register is fine
+  
+  mov x8, x3    // save n (since x3 might be needed)
+  mov x9, #0    // i = 0
+mat_mul_i:
+  cmp x9, x8
+  b.ge mat_mul_ret
+  mov x10, #0   // j = 0
+mat_mul_j:
+  cmp x10, x8
+  b.ge mat_mul_end_j
+  mov x12, #0   // acc = 0
+  mov x11, #0   // t = 0
+  mul x13, x9, x8  // i*n (row offset)
+mat_mul_t:
+  cmp x11, x8
+  b.ge mat_mul_end_t
+  add x14, x13, x11      // i*n + t
+  ldr x14, [x1, x14, scale=8]  // src1[i*n+t]
+  mul x15, x11, x8       // t*n
+  add x15, x15, x10      // t*n + j
+  ldr x15, [x2, x15, scale=8]  // src2[t*n+j]
+  madd x12, x14, x15, x12  // acc += src1[i*n+t] * src2[t*n+j]
+  add x11, x11, #1
+  b mat_mul_t
+mat_mul_end_t:
+  mul x14, x9, x8        // i*n
+  add x14, x14, x10      // i*n + j
+  str x12, [x0, x14, scale=8]  // dst[i*n+j] = acc
+  add x10, x10, #1
+  b mat_mul_j
+mat_mul_end_j:
+  add x9, x9, #1
+  b mat_mul_i
+mat_mul_ret:
+  ret
+```
+
+Now, one important thing: when `bl mat_mul` is called, `x30` gets the return address. But I saved x30 at the start of mat_pow. After `bl mat_mul`, x30 is overwritten with the return address back to mat_pow. That's fine — x30 will be restored from the stack at the epilogue via `ldp x29, x30, [sp], #16`.
+
+But wait, within the bit loop in mat_pow, the bl calls will overwrite x0-x18, x30. The callee-saved x19-x26 survive. I set up x0-x3 from x19-x26 right before each bl, so that's fine.
+
+Also, `x9`, `x10`, `x11` are used in the copy/zero loops after the bl calls, and they're also used inside mat_mul — but since mat_mul returns before the copy/zero loops execute, there's no conflict.
+
+Let me also double-check the memory access in mat_mul: `ldr x14, [x1, x14, scale=8]`. This computes address = x1 + x14 * 8. With the tool's format: `{"mem":{"base":"x1","index":"x14","scale":8}}`. That should work.
+
+Similarly `str x12, [x0, x14, scale=8]`.
+
+Now let me also re-examine the `tbz` instruction. `tbz x21, #0, skip_mul` — test bit 0 of x21, branch if zero. Format: `{"op":"tbz","src":["x21",{"imm":0}],"target":"skip_mul"}`. Yes that's correct per the schema.
+
+One more thing: after the main loop does `lsr x21, x21, #1` (k >>= 1), if k becomes 0, we jump to done_loop. Otherwise we square the base. This is correct because: if remaining k is 0 after shift, there are no more bits to process.
+
+Let me trace through an example: k=5 = 0b101
+- bit 0: k&1=1 → result *= base; k=2; k!=0 → base *= base (base²); loop
+- bit 1: k&1=0 → skip; k=1; k!=0 → base *= base (base⁴); loop  
+- bit 2: k&1=1 → result *= base(=base⁴); k=0; k==0 → done
+- Result = base¹ × base⁴ = base⁵ ✓
+
+Now I need to make sure `done_loop` properly zeros base. The base area is tmp[0..n*n-1]. After the loop, the base contains the last squared value (irrelevant), and prod should already be zeroed (we zero it after every use). Then we zero base. Good.
+
+Let me now write the complete JSON. This will be large but straightforward.
+
+One concern: the `mov x11, #1` before storing to identity diagonal — the tool's `mov` instruction takes immediate directly: `{"op":"mov","dst":"x11","src":[{"imm":1}]}`. Yes.
+
+And `mov x0, #0` at the end: `{"op":"mov","dst":"x0","src":[{"imm":0}]}`.
+
+Actually `mov x0, xzr` is simpler: `{"op":"mov","dst":"x0","src":["xzr"]}`.
+
+Let me now write the full JSON carefully:
+
+```json
+{
+  "instructions": [
+    // Prologue
+    {"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},
+    {"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},
+    {"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},
+    {"op":"stp","src":["x23","x24",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},
+    {"op":"stp","src":["x25","x26",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},
+    {"op":"mov","dst":"x29","src":["sp"]},
+    
+    // Save arguments to callee-saved registers
+    {"op":"mov","dst":"x19","src":["x0"]},  // a
+    {"op":"mov","dst":"x20","src":["x1"]},  // n
+    {"op":"mov","dst":"x21","src":["x2"]},  // k
+    {"op":"mov","dst":"x22","src":["x3"]},  // out
+    {"op":"mov","dst":"x23","src":["x4"]},  // tmp
+    
+    // n*n → x24
+    {"op":"mul","dst":"x24","src":["x20","x20"]},
+    // prod = tmp + n*n*8 → x25
+    {"op":"lsl","dst":"x25","src":["x24",{"imm":3}]},
+    {"op":"add","dst":"x25","src":["x23","x25"]},
+    
+    // Copy a → tmp (base area)
+    {"op":"mov","dst":"x9","src":["xzr"]},
+    {"label":"copy_a_loop"},
+    {"op":"cmp","src":["x9","x24"]},
+    {"op":"b.ge","target":"copy_a_done"},
+    {"op":"ldr","dst":"x10","src":[{"mem":{"base":"x19","index":"x9","scale":8}}]},
+    {"op":"str","src":["x10",{"mem":{"base":"x23","index":"x9","scale":8}}]},
+    {"op":"add","dst":"x9","src":["x9",{"imm":1}]},
+    {"op":"b","target":"copy_a_loop"},
+    {"label":"copy_a_done"},
+    
+    // Zero out
+    {"op":"mov","dst":"x9","src":["xzr"]},
+    {"label":"zero_out_loop"},
+    {"op":"cmp","src":["x9","x24"]},
+    {"op":"b.ge","target":"zero_out_done"},
+    {"op":"str","src":["xzr",{"mem":{"base":"x22","index":"x9","scale":8}}]},
+    {"op":"add","dst":"x9","src":["x9",{"imm":1}]},
+    {"op":"b","target":"zero_out_loop"},
+    {"label":"zero_out_done"},
+    
+    // Set identity diagonal: out[i*n+i] = 1 for i in 0..n-1
+    {"op":"mov","dst":"x9","src":["xzr"]},
+    {"label":"set_diag_loop"},
+    {"op":"cmp","src":["x9","x20"]},
+    {"op":"b.ge","target":"set_diag_done"},
+    {"op":"mul","dst":"x10","src":["x9","x20"]},
+    {"op":"add","dst":"x10","src":["x10","x9"]},
+    {"op":"mov","dst":"x11","src":[{"imm":1}]},
+    {"op":"str","src":["x11",{"mem":{"base":"x22","index":"x10","scale":8}}]},
+    {"op":"add","dst":"x9","src":["x9",{"imm":1}]},
+    {"op":"b","target":"set_diag_loop"},
+    {"label":"set_diag_done"},
+    
+    // if k == 0, skip loop
+    {"op":"cbz","src":["x21"],"target":"done_loop"},
+    
+    // Bit loop
+    {"label":"bit_loop"},
+    
+    // if k & 1 == 0, skip multiplication
+    {"op":"tbz","src":["x21",{"imm":0}],"target":"skip_mul"},
+    
+    // mat_mul(prod, out, base, n) → x0=x25, x1=x22, x2=x23, x3=x20
+    {"op":"mov","dst":"x0","src":["x25"]},
+    {"op":"mov","dst":"x1","src":["x22"]},
+    {"op":"mov","dst":"x2","src":["x23"]},
+    {"op":"mov","dst":"x3","src":["x20"]},
+    {"op":"bl","target":"mat_mul"},
+    
+    // copy prod → out
+    {"op":"mov","dst":"x9","src":["xzr"]},
+    {"label":"copy_prod_out_loop"},
+    {"op":"cmp","src":["x9","x24"]},
+    {"op":"b.ge","target":"copy_prod_out_done"},
+    {"op":"ldr","dst":"x10","src":[{"mem":{"base":"x25","index":"x9","scale":8}}]},
+    {"op":"str","src":["x10",{"mem":{"base":"x22","index":"x9","scale":8}}]},
+    {"op":"add","dst":"x9","src":["x9",{"imm":1}]},
+    {"op":"b","target":"copy_prod_out_loop"},
+    {"label":"copy_prod_out_done"},
+    
+    // zero prod
+    {"op":"mov","dst":"x9","src":["xzr"]},
+    {"label":"zero_prod1_loop"},
+    {"op":"cmp","src":["x9","x24"]},
+    {"op":"b.ge","target":"zero_prod1_done"},
+    {"op":"str","src":["xzr",{"mem":{"base":"x25","index":"x9","scale":8}}]},
+    {"op":"add","dst":"x9","src":["x9",{"imm":1}]},
+    {"op":"b","target":"zero_prod1_loop"},
+    {"label":"zero_prod1_done"},
+    
+    // skip_mul: k >>= 1
+    {"label":"skip_mul"},
+    {"op":"lsr","dst":"x21","src":["x21",{"imm":1}]},
+    {"op":"cbz","src":["x21"],"target":"done_loop"},
+    
+    // mat_mul(prod, base, base, n)
+    {"op":"mov","dst":"x0","src":["x25"]},
+    {"op":"mov","dst":"x1","src":["x23"]},
+    {"op":"mov","dst":"x2","src":["x23"]},
+    {"op":"mov","dst":"x3","src":["x20"]},
+    {"op":"bl","target":"mat_mul"},
+    
+    // copy prod → base
+    {"op":"mov","dst":"x9","src":["xzr"]},
+    {"label":"copy_prod_base_loop"},
+    {"op":"cmp","src":["x9","x24"]},
+    {"op":"b.ge","target":"copy_prod_base_done"},
+    {"op":"ldr","dst":"x10","src":[{"mem":{"base":"x25","index":"x9","scale":8}}]},
+    {"op":"str","src":["x10",{"mem":{"base":"x23","index":"x9","scale":8}}]},
+    {"op":"add","dst":"x9","src":["x9",{"imm":1}]},
+    {"op":"b","target":"copy_prod_base_loop"},
+    {"label":"copy_prod_base_done"},
+    
+    // zero prod
+    {"op":"mov","dst":"x9","src":["xzr"]},
+    {"label":"zero_prod2_loop"},
+    {"op":"cmp","src":["x9","x24"]},
+    {"op":"b.ge","target":"zero_prod2_done"},
+    {"op":"str","src":["xzr",{"mem":{"base":"x25","index":"x9","scale":8}}]},
+    {"op":"add","dst":"x9","src":["x9",{"imm":1}]},
+    {"op":"b","target":"zero_prod2_loop"},
+    {"label":"zero_prod2_done"},
+    
+    {"op":"b","target":"bit_loop"},
+    
+    // done_loop: zero base (tmp[0..n*n-1])
+    {"label":"done_loop"},
+    {"op":"mov","dst":"x9","src":["xzr"]},
+    {"label":"zero_base_loop"},
+    {"op":"cmp","src":["x9","x24"]},
+    {"op":"b.ge","target":"zero_base_done"},
+    {"op":"str","src":["xzr",{"mem":{"base":"x23","index":"x9","scale":8}}]},
+    {"op":"add","dst":"x9","src":["x9",{"imm":1}]},
+    {"op":"b","target":"zero_base_loop"},
+    {"label":"zero_base_done"},
+    
+    // return 0
+    {"op":"mov","dst":"x0","src":["xzr"]},
+    
+    // Epilogue
+    {"op":"ldp","dst":["x25","x26"],"src":[{"mem":{"base":"sp","disp":0,"writeback":"post"}}]},
+    
+    // Hmm wait, ldp with post-index: ldp x25, x26, [sp], #16
+    // The disp in post-index is the update amount
+    // But looking at the schema: {"mem":{"base":"sp","disp":16,"writeback":"post"}}
+```
+
+Wait, I need to re-read the ldp/stp schema for post-index. The schema says `writeback: "pre"|"post"`. For post-index `ldp x25, x26, [sp], #16`, the access is at [sp] and then sp += 16. So `{"mem":{"base":"sp","disp":16,"writeback":"post"}}` should encode this.
+
+But earlier I used `stp x29, x30, [sp, #-16]!` which is pre-index. That's `{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}`.
+
+For the restore (ldp with post-index), I should load in reverse order:
+
+Actually, I pushed in this order:
+1. stp x29, x30, [sp, #-16]!  → sp-16, sp-8 contain x29, x30
+2. stp x19, x20, [sp, #-16]!  → sp-16, sp-8 contain x19, x20
+3. stp x21, x22, [sp, #-16]!
+4. stp x23, x24, [sp, #-16]!
+5. stp x25, x26, [sp, #-16]!
+
+Stack (low → high at start):
+- [sp+0, sp+8]: x25, x26  (pushed last)
+- [sp+16, sp+24]: x23, x24
+- [sp+32, sp+40]: x21, x22
+- [sp+48, sp+56]: x19, x20
+- [sp+64, sp+72]: x29, x30
+
+Restore in reverse order:
+1. ldp x25, x26, [sp], #16
+2. ldp x23, x24, [sp], #16
+3. ldp x21, x22, [sp], #16
+4. ldp x19, x20, [sp], #16
+5. ldp x29, x30, [sp], #16
+
+Each ldp with post-index loads from [sp, #0] and [sp, #8], then sp += 16.
+
+Format: `{"op":"ldp","dst":["x25","x26"],"src":[{"mem":{"base":"sp","disp":16,"writeback":"post"}}]}`
+
+Hmm, but the disp field in post-index for ldp... let me re-read the schema. The memory object has `disp` as "byte displacement". For post-index, `[base], #imm` — the imm is the writeback increment, not an access displacement (access is at [base]). I think the tool uses `disp` as that increment. So `{"mem":{"base":"sp","disp":16,"writeback":"post"}}` means load from [sp] then sp += 16.
+
+OK let me also reconsider the `str xzr` with scaled index. The tool schema shows store as `{"op":"str","src":[value, mem]}` where value is a register or similar. `xzr` is the zero register. `str xzr, [x22, x9, scale=8]` — format: `{"op":"str","src":["xzr",{"mem":{"base":"x22","index":"x9","scale":8}}]}`. This should work.
+
+Now let me think about one more issue: the `mov x29, sp` instruction. The schema has `mov` with `src` being either a register or an immediate. `sp` is a valid register in the enum. So `{"op":"mov","dst":"x29","src":["sp"]}` should work. Actually on AArch64, `mov x29, sp` encodes as `add x29, sp, #0`. The tool might handle this. Let me check if `sp` is in the register enum... yes: `"sp"` is listed. So `{"op":"mov","dst":"x29","src":["sp"]}` should work. If not, I can use `{"op":"add","dst":"x29","src":["sp",{"imm":0}]}`.
+
+Actually to avoid any potential issue, let me use `add x29, sp, #0` for `mov x29, sp`:
+`{"op":"add","dst":"x29","src":["sp",{"imm":0}]}`
+
+Now, one more thing I want to double-check: in the `str` with index, can I use `xzr` as the register in `str`? The schema says store puts "the value first" as a register. `xzr` is in the register enum. So yes.
+
+Also, `cmp x9, x24` with two registers: `{"op":"cmp","src":["x9","x24"]}`. Yes.
+
+Let me also verify the `tbz` format: `{"op":"tbz","src":["x21",{"imm":0}],"target":"skip_mul"}`. The schema says `src[1]` is `{"imm": integer}`. The bit number 0 means test bit 0 (the LSB). Yes.
+
+Now let me also verify: when `skip_mul` is a label that appears after the zero_prod1 block AND at the lsr instruction, that's correct — if k&1==0, we skip the multiplication and the copy/zero of prod, and jump directly to the `lsr x21, x21, #1` step.
+
+Let me trace k=1:
+- k=1, k==0? No
+- bit_loop: k&1=1 → mat_mul(prod, out, base, n) [prod = identity × a = a]; copy prod→out; zero prod
+- lsr: k=0
+- cbz: k==0 → done_loop
+- zero base; return
+
+Result: out = a. ✓
+
+k=2:
+- k=2, k==0? No
+- bit_loop: k&1=0 → skip_mul
+- lsr: k=1
+- cbz: k!=0 → continue
+- mat_mul(prod, base, base, n) [prod = a²]; copy→base; zero prod
+- b bit_loop
+- bit_loop: k&1=1 → mat_mul(prod, out, base, n) [prod = identity × a² = a²]; copy→out; zero prod
+- lsr: k=0 → done_loop
+- Result: out = a² ✓
+
+k=3:
+- k=3, k!=0
+- bit_loop: k&1=1 → result = identity × a = a; k>>>=1 = 1
+- k!=0 → base = a×a = a²; loop
+- bit_loop: k=1, k&1=1 → result = a × a² = a³; k>>>=1 = 0 → done_loop
+- Result: a³ ✓
+
+The logic is correct.
+
+Now let me also think about k=64. Since k is `int64_t`, k=64 is a valid 64-bit value. The loop does `lsr x21, x21, #1` and checks `cbz x21`. After 64 right shifts of a 64-bit register containing 64 (0x40), we'd need 7 shifts before k becomes 0 (64 → 32 → 16 → 8 → 4 → 2 → 1 → 0). So the loop terminates correctly.
+
+What about the `tbz x21, #0` — this tests bit 0 of x21. Since x21 is 64-bit (x register), and we're doing logical right shifts, this is correct.
+
+Alright, I'm confident in the design. Let me write out the complete JSON now.
+
+One more thing: `mov x9, xzr` — in the schema, `{"op":"mov","dst":"x9","src":["xzr"]}`. This should encode as `mov x9, xzr` → `orr x9, xzr, xzr`. Or alternatively I can use `mov x9, #0` → `{"op":"mov","dst":"x9","src":[{"imm":0}]}`. Either should work.
+
+Let me use `{"op":"mov","dst":"x9","src":[{"imm":0}]}` for clarity and simplicity with zero immediates.
+
+Now let me write the complete JSON:
+
+{"instructions":[{"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},{"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},{"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},{"op":"stp","src":["x23","x24",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},{"op":"stp","src":["x25","x26",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},{"op":"add","dst":"x29","src":["sp",{"imm":0}]},{"op":"mov","dst":"x19","src":["x0"]},{"op":"mov","dst":"x20","src":["x1"]},{"op":"mov","dst":"x21","src":["x2"]},{"op":"mov","dst":"x22","src":["x3"]},{"op":"mov","dst":"x23","src":["x4"]},{"op":"mul","dst":"x24","src":["x20","x20"]},{"op":"lsl","dst":"x25","src":["x24",{"imm":3}]},{"op":"add","dst":"x25","src":["x23","x25"]},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"copy_a_loop"},{"op":"cmp","src":["x9","x24"]},{"op":"b.ge","target":"copy_a_done"},{"op":"ldr","dst":"x10","src":[{"mem":{"base":"x19","index":"x9","scale":8}}]},{"op":"str","src":["x10",{"mem":{"base":"x23","index":"x9","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"copy_a_loop"},{"label":"copy_a_done"},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"zero_out_loop"},{"op":"cmp","src":["x9","x24"]},{"op":"b.ge","target":"zero_out_done"},{"op":"str","src":["xzr",{"mem":{"base":"x22","index":"x9","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"zero_out_loop"},{"label":"zero_out_done"},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"set_diag_loop"},{"op":"cmp","src":["x9","x20"]},{"op":"b.ge","target":"set_diag_done"},{"op":"mul","dst":"x10","src":["x9","x20"]},{"op":"add","dst":"x10","src":["x10","x9"]},{"op":"mov","dst":"x11","src":[{"imm":1}]},{"op":"str","src":["x11",{"mem":{"base":"x22","index":"x10","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"set_diag_loop"},{"label":"set_diag_done"},{"op":"cbz","src":["x21"],"target":"done_loop"},{"label":"bit_loop"},{"op":"tbz","src":["x21",{"imm":0}],"target":"skip_mul"},{"op":"mov","dst":"x0","src":["x25"]},{"op":"mov","dst":"x1","src":["x22"]},{"op":"mov","dst":"x2","src":["x23"]},{"op":"mov","dst":"x3","src":["x20"]},{"op":"bl","target":"mat_mul"},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"copy_prod_out_loop"},{"op":"cmp","src":["x9","x24"]},{"op":"b.ge","target":"copy_prod_out_done"},{"op":"ldr","dst":"x10","src":[{"mem":{"base":"x25","index":"x9","scale":8}}]},{"op":"str","src":["x10",{"mem":{"base":"x22","index":"x9","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"copy_prod_out_loop"},{"label":"copy_prod_out_done"},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"zero_prod1_loop"},{"op":"cmp","src":["x9","x24"]},{"op":"b.ge","target":"zero_prod1_done"},{"op":"str","src":["xzr",{"mem":{"base":"x25","index":"x9","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"zero_prod1_loop"},{"label":"zero_prod1_done"},{"label":"skip_mul"},{"op":"lsr","dst":"x21","src":["x21",{"imm":1}]},{"op":"cbz","src":["x21"],"target":"done_loop"},{"op":"mov","dst":"x0","src":["x25"]},{"op":"mov","dst":"x1","src":["x23"]},{"op":"mov","dst":"x2","src":["x23"]},{"op":"mov","dst":"x3","src":["x20"]},{"op":"bl","target":"mat_mul"},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"copy_prod_base_loop"},{"op":"cmp","src":["x9","x24"]},{"op":"b.ge","target":"copy_prod_base_done"},{"op":"ldr","dst":"x10","src":[{"mem":{"base":"x25","index":"x9","scale":8}}]},{"op":"str","src":["x10",{"mem":{"base":"x23","index":"x9","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"copy_prod_base_loop"},{"label":"copy_prod_base_done"},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"zero_prod2_loop"},{"op":"cmp","src":["x9","x24"]},{"op":"b.ge","target":"zero_prod2_done"},{"op":"str","src":["xzr",{"mem":{"base":"x25","index":"x9","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"zero_prod2_loop"},{"label":"zero_prod2_done"},{"op":"b","target":"bit_loop"},{"label":"done_loop"},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"zero_base_loop"},{"op":"cmp","src":["x9","x24"]},{"op":"b.ge","target":"zero_base_done"},{"op":"str","src":["xzr",{"mem":{"base":"x23","index":"x9","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"zero_base_loop"},{"label":"zero_base_done"},{"op":"mov","dst":"x0","src":["xzr"]},{"op":"ldp","dst":["x25","x26"],"src":[{"mem":{"base":"sp","disp":16,"writeback":"post"}}]},{"op":"ldp","dst":["x23","x24"],"src":[{"mem":{"base":"sp","disp":16,"writeback":"post"}}]},{"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":16,"writeback":"post"}}]},{"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16,"writeback":"post"}}]},{"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":16,"writeback":"post"}}]},{"op":"ret"},{"label":"mat_mul"},{"op":"mov","dst":"x8","src":["x3"]},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"mm_i"},{"op":"cmp","src":["x9","x8"]},{"op":"b.ge","target":"mm_ret"},{"op":"mov","dst":"x10","src":[{"imm":0}]},{"label":"mm_j"},{"op":"cmp","src":["x10","x8"]},{"op":"b.ge","target":"mm_end_j"},{"op":"mov","dst":"x12","src":[{"imm":0}]},{"op":"mov","dst":"x11","src":[{"imm":0}]},{"op":"mul","dst":"x13","src":["x9","x8"]},{"label":"mm_t"},{"op":"cmp","src":["x11","x8"]},{"op":"b.ge","target":"mm_end_t"},{"op":"add","dst":"x14","src":["x13","x11"]},{"op":"ldr","dst":"x14","src":[{"mem":{"base":"x1","index":"x14","scale":8}}]},{"op":"mul","dst":"x15","src":["x11","x8"]},{"op":"add","dst":"x15","src":["x15","x10"]},{"op":"ldr","dst":"x15","src":[{"mem":{"base":"x2","index":"x15","scale":8}}]},{"op":"madd","dst":"x12","src":["x14","x15","x12"]},{"op":"add","dst":"x11","src":["x11",{"imm":1}]},{"op":"b","target":"mm_t"},{"label":"mm_end_t"},{"op":"mul","dst":"x14","src":["x9","x8"]},{"op":"add","dst":"x14","src":["x14","x10"]},{"op":"str","src":["x12",{"mem":{"base":"x0","index":"x14","scale":8}}]},{"op":"add","dst":"x10","src":["x10",{"imm":1}]},{"op":"b","target":"mm_j"},{"label":"mm_end_j"},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"mm_i"},{"label":"mm_ret"},{"op":"ret"}]}
+
+Let me review this once more before submitting:
+
+1. **Stack alignment**: Each `stp` decrements sp by 16. 5 stps = 80 bytes. sp stays 16-byte aligned. ✓
+2. **Callee-saved**: x19-x26, x29, x30 all saved and restored. ✓
+3. **Return value**: x0 = 0 (xzr) before ret. ✓
+4. **tmp zeroed on return**: base area (tmp[0..n*n-1]) zeroed in zero_base_loop. prod area (tmp[n*n..2*n*n-1]) zeroed after every use. ✓
+5. **out unchanged between reads**: we only write to out after computing prod. ✓
+6. **k=0 case**: cbz x21, done_loop → zeroes base → returns identity. ✓
+7. **mat_mul**: uses only x0-x15 (all are caller-saved from mat_pow's perspective, and mat_mul doesn't call anything). ✓
+
+One issue: in `mat_mul`, I use x0 as `dst`. But at the start, `x0=dst, x1=src1, x2=src2, x3=n, x8=n copy`. Then inside the t-loop I overwrite x14 and x15 as temps. Let me re-check: `x14 = i*n+t` (address index), then immediately loaded into x14 as the matrix value. Then x15 = t*n+j, loaded from x2 as value. These don't conflict with x0 (dst), x1 (src1), x2 (src2), x8 (n), x9 (i), x10 (j), x11 (t), x12 (acc), x13 (i*n). ✓
+
+Actually wait: in the t-loop, I compute `x14 = x13 + x11` (i*n + t), then `ldr x14, [x1, x14, scale=8]`. This overwrites x14 with the loaded value, which is correct. Then `x15 = x11 * x8` (t*n), `x15 = x15 + x10` (t*n + j), `ldr x15, [x2, x15, scale=8]` — again overwrites x15 with loaded value. Then `madd x12, x14, x15, x12`. ✓
+
+After the t-loop: `mul x14, x9, x8` (i*n), `add x14, x14, x10` (i*n+j), `str x12, [x0, x14, scale=8]`. ✓
+
+The code looks correct. Let me now emit it.
+
+{"instructions":[{"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},{"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},{"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},{"op":"stp","src":["x23","x24",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},{"op":"stp","src":["x25","x26",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},{"op":"add","dst":"x29","src":["sp",{"imm":0}]},{"op":"mov","dst":"x19","src":["x0"]},{"op":"mov","dst":"x20","src":["x1"]},{"op":"mov","dst":"x21","src":["x2"]},{"op":"mov","dst":"x22","src":["x3"]},{"op":"mov","dst":"x23","src":["x4"]},{"op":"mul","dst":"x24","src":["x20","x20"]},{"op":"lsl","dst":"x25","src":["x24",{"imm":3}]},{"op":"add","dst":"x25","src":["x23","x25"]},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"copy_a_loop"},{"op":"cmp","src":["x9","x24"]},{"op":"b.ge","target":"copy_a_done"},{"op":"ldr","dst":"x10","src":[{"mem":{"base":"x19","index":"x9","scale":8}}]},{"op":"str","src":["x10",{"mem":{"base":"x23","index":"x9","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"copy_a_loop"},{"label":"copy_a_done"},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"zero_out_loop"},{"op":"cmp","src":["x9","x24"]},{"op":"b.ge","target":"zero_out_done"},{"op":"str","src":["xzr",{"mem":{"base":"x22","index":"x9","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"zero_out_loop"},{"label":"zero_out_done"},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"set_diag_loop"},{"op":"cmp","src":["x9","x20"]},{"op":"b.ge","target":"set_diag_done"},{"op":"mul","dst":"x10","src":["x9","x20"]},{"op":"add","dst":"x10","src":["x10","x9"]},{"op":"mov","dst":"x11","src":[{"imm":1}]},{"op":"str","src":["x11",{"mem":{"base":"x22","index":"x10","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"set_diag_loop"},{"label":"set_diag_done"},{"op":"cbz","src":["x21"],"target":"done_loop"},{"label":"bit_loop"},{"op":"tbz","src":["x21",{"imm":0}],"target":"skip_mul"},{"op":"mov","dst":"x0","src":["x25"]},{"op":"mov","dst":"x1","src":["x22"]},{"op":"mov","dst":"x2","src":["x23"]},{"op":"mov","dst":"x3","src":["x20"]},{"op":"bl","target":"mat_mul"},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"copy_prod_out_loop"},{"op":"cmp","src":["x9","x24"]},{"op":"b.ge","target":"copy_prod_out_done"},{"op":"ldr","dst":"x10","src":[{"mem":{"base":"x25","index":"x9","scale":8}}]},{"op":"str","src":["x10",{"mem":{"base":"x22","index":"x9","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"copy_prod_out_loop"},{"label":"copy_prod_out_done"},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"zero_prod1_loop"},{"op":"cmp","src":["x9","x24"]},{"op":"b.ge","target":"zero_prod1_done"},{"op":"str","src":["xzr",{"mem":{"base":"x25","index":"x9","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"zero_prod1_loop"},{"label":"zero_prod1_done"},{"label":"skip_mul"},{"op":"lsr","dst":"x21","src":["x21",{"imm":1}]},{"op":"cbz","src":["x21"],"target":"done_loop"},{"op":"mov","dst":"x0","src":["x25"]},{"op":"mov","dst":"x1","src":["x23"]},{"op":"mov","dst":"x2","src":["x23"]},{"op":"mov","dst":"x3","src":["x20"]},{"op":"bl","target":"mat_mul"},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"copy_prod_base_loop"},{"op":"cmp","src":["x9","x24"]},{"op":"b.ge","target":"copy_prod_base_done"},{"op":"ldr","dst":"x10","src":[{"mem":{"base":"x25","index":"x9","scale":8}}]},{"op":"str","src":["x10",{"mem":{"base":"x23","index":"x9","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"copy_prod_base_loop"},{"label":"copy_prod_base_done"},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"zero_prod2_loop"},{"op":"cmp","src":["x9","x24"]},{"op":"b.ge","target":"zero_prod2_done"},{"op":"str","src":["xzr",{"mem":{"base":"x25","index":"x9","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"zero_prod2_loop"},{"label":"zero_prod2_done"},{"op":"b","target":"bit_loop"},{"label":"done_loop"},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"zero_base_loop"},{"op":"cmp","src":["x9","x24"]},{"op":"b.ge","target":"zero_base_done"},{"op":"str","src":["xzr",{"mem":{"base":"x23","index":"x9","scale":8}}]},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"zero_base_loop"},{"label":"zero_base_done"},{"op":"mov","dst":"x0","src":["xzr"]},{"op":"ldp","dst":["x25","x26"],"src":[{"mem":{"base":"sp","disp":16,"writeback":"post"}}]},{"op":"ldp","dst":["x23","x24"],"src":[{"mem":{"base":"sp","disp":16,"writeback":"post"}}]},{"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":16,"writeback":"post"}}]},{"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16,"writeback":"post"}}]},{"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":16,"writeback":"post"}}]},{"op":"ret"},{"label":"mat_mul"},{"op":"mov","dst":"x8","src":["x3"]},{"op":"mov","dst":"x9","src":[{"imm":0}]},{"label":"mm_i"},{"op":"cmp","src":["x9","x8"]},{"op":"b.ge","target":"mm_ret"},{"op":"mov","dst":"x10","src":[{"imm":0}]},{"label":"mm_j"},{"op":"cmp","src":["x10","x8"]},{"op":"b.ge","target":"mm_end_j"},{"op":"mov","dst":"x12","src":[{"imm":0}]},{"op":"mov","dst":"x11","src":[{"imm":0}]},{"op":"mul","dst":"x13","src":["x9","x8"]},{"label":"mm_t"},{"op":"cmp","src":["x11","x8"]},{"op":"b.ge","target":"mm_end_t"},{"op":"add","dst":"x14","src":["x13","x11"]},{"op":"ldr","dst":"x14","src":[{"mem":{"base":"x1","index":"x14","scale":8}}]},{"op":"mul","dst":"x15","src":["x11","x8"]},{"op":"add","dst":"x15","src":["x15","x10"]},{"op":"ldr","dst":"x15","src":[{"mem":{"base":"x2","index":"x15","scale":8}}]},{"op":"madd","dst":"x12","src":["x14","x15","x12"]},{"op":"add","dst":"x11","src":["x11",{"imm":1}]},{"op":"b","target":"mm_t"},{"label":"mm_end_t"},{"op":"mul","dst":"x14","src":["x9","x8"]},{"op":"add","dst":"x14","src":["x14","x10"]},{"op":"str","src":["x12",{"mem":{"base":"x0","index":"x14","scale":8}}]},{"op":"add","dst":"x10","src":["x10",{"imm":1}]},{"op":"b","target":"mm_j"},{"label":"mm_end_j"},{"op":"add","dst":"x9","src":["x9",{"imm":1}]},{"op":"b","target":"mm_i"},{"label":"mm_ret"},{"op":"ret"}]}

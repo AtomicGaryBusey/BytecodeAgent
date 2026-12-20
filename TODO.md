@@ -115,31 +115,32 @@ Approved by the user on 2026-10-22. After each: by-hand false-reject review, the
 
 The live work queue (what is running, what is next, what needs the user) is `eval/backlog-queue.md`.
 
+## Done (2026-12-14 to 12-19; run-by-run log in `eval/backlog-queue.md`)
+
+- [x] **Daybreak aliases** (`gpt-daybreak-blue-latest` / `-red-latest`, retired 2026-12-18): the Codex adapter refuses
+  them before any call; the CVP/Daybreak caveat reworded across README and reports.
+- [x] **IBM Bob Shell 2.1.0** (premium tier), agent-harness study: 103/224 functions, 37/96 apps, 13.05 Bobcoins.
+- [x] **Mistral 5 Flash and Nano** inside Vibe (164 and 128/224), tool-free through Mistral's API (183 and 120/224,
+  $4.33), and **Mistral 5 Nano Preview** open weights on the DGX Spark cluster (126/224, best local model; level with
+  the API row).
+
 ## Waiting
 
-- [ ] **Claude Sonnet 4.6, Opus 4.6, Opus 4.5** (the rest of the older-Claude set): **stopped by the user on
-  2026-11-13** (Claude plan usage). Sonnet 4.6 has functions (224/224) and hex functions, apps 80/96, no hex programs;
-  `eval/runs/claude-sonnet-4-6-finish-20261113.sh` finishes it. Opus 4.6 and 4.5 are not started. No Claude-plan
-  run starts without the user's go-ahead. When complete: remove them from `eval/model_names.IN_PROGRESS`,
-  regenerate, review first-attempt failures.
-- [x] **Kimi K3.1 Pro Highspeed apps and hex programs**: done 2026-11-14 (apps 86/96 first, 96 within four; hex
-  programs 4/16 first, 16 within four); in the tables.
-- [ ] **Kimi K2.7 Code Highspeed** (everything): 34/224 function cells; runs between Kimi's 5-hour and 7-day caps,
-  `eval/runs/kimi-highspeed-resume-20261111.sh` resumes it.
-- [ ] **Apriel-1.6-15B-Thinker** (ServiceNow, MIT) local baseline: running since 2026-11-13 (`eval/runs/apriel-20261113.sh`,
-  server `eval/apriel/serve.sh`; token-budget mode, 4 calls at once, n-gram speculative decoding). Functions about a
-  third done; then hex functions, apps, and hex programs if it passes the gate.
-- [ ] **Muse round 2** (Muse Code Power Usage subscription): Wonder Full 1.0 done and reported; Wonder 1.0 (105/224),
-  Ember 1.0 and the paid-tier half of the tier comparison wait for the weekly quota (resets 2026-11-15 16:02).
+Refreshed 2026-12-19 from `eval/backlog-queue.md` (the live queue) and `eval/model_names.IN_PROGRESS`. Finished since
+the last refresh, all in the tables: the older Claude set (to 11-25), Kimi K3.1 Pro Highspeed, Apriel-1.6-15B-Thinker,
+Muse Wonder Full, Wonder and Ember and the paid-tier comparison, Gemini 4 Argon / Neon High, Gemini 3.8 Flash High's last cell.
 
-- [x] **Gemini 4 Argon High (Antigravity, Google AI Pro), function batteries**: done 2026-11-14, 191/224 first
-  attempt, 205 within four; 29 cells blocked by Gemini's filter on the first attempt (19 on all four). The first 122
-  cells (earlier serving, 5x the thinking) were superseded and re-run so the row is one configuration.
-- [ ] **Antigravity (Gemini 3.8 Flash High)**: 1 cell left (`stats_f.ir.aarch64`, adversarial). The hourly loop
-  was stopped on 2026-10-24 at the user's request; the user triggers it manually after a quota reset: `.venv/bin/python -m bca.liveeval run --run-dir eval/runs/vendors-all-20260928-202226 --tasks
-  round1,round2,long,adversarial --subjects agy:gemini-3.8-flash-high --max-calls 3000 --jobs 2`. After it:
-  review new first-attempt failures, regenerate with `eval/xv_tables.py`, update the row and † note in
-  README.md and `reports/live-model-eval-cross-vendor.md`, commit and push.
+- [ ] **Copilot `gpt-5.3-codex`**: plan credits spent 12-01 (apps 36/96 done, hex functions 16/16). Resume in January:
+  `eval/runs/copilot-gpt-5.3-codex-rest-20261201.sh` (apps, then hex programs; gate met), then write it up.
+- [ ] **Copilot `kimi-k3`**: functions done (214/224); hex programs and apps wait for January credits, after
+  gpt-5.3-codex: `eval/runs/copilot-kimi-k3-rest-20261112.sh`.
+- [ ] **Kimi K2.7 Code Highspeed**: apps at 75/96, parked on Kimi's weekly cap (no answer since 12-14);
+  `eval/runs/kimi-highspeed-resume-20261114.sh` resumes it.
+- [ ] **Gemini 4 Carbon High** (Antigravity): parked by the user on 2026-11-26 at 107/224 function cells;
+  `eval/runs/agy-carbon-high-20261125.sh` resumes it when the user says so.
+- [ ] **32 GB Mac study**: waiting on the user's `recommendedMaxWorkingSetSize` reading from the Mac
+  (`eval/mac-32gb-test-plan.md`).
+- [ ] **GNU as warnings** are handled differently on the stream and asm paths (queued fix).
 
 ## Backlog
 
@@ -233,7 +234,8 @@ The live work queue (what is running, what is next, what needs the user) is `eva
   estimate (most of its $120-190, plus gated hex programs). DeepSeek V4.1 Flash, MiniMax M3 and Nemotron 3 Ultra
   ran in the parity pick-up ($32 in all).
 - [ ] **Further Foundry models** (recommended in the landscape update, not approved): Kimi-K3.1-Pro (a second
-  route to a benchmarked model), mistral-medium-3-5.
+  route to a benchmarked model), mistral-medium-3-5 (measured tool-free through Mistral's own API instead,
+  functions only, 2026-12-01: 24/224).
 - [x] **Apriel-1.6-15B-Thinker** (ServiceNow, MIT): adapter support done 2026-11-13 (everything before
   `[BEGIN FINAL RESPONSE]` is held back as reasoning); the run is under Waiting above.
 

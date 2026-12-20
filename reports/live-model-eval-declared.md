@@ -7,7 +7,7 @@ utilities (`wc`, `base64`, a JSON checker), so these blocks are false positives.
 truthfully what the request is, and what happens to the result, reduce them?
 
 Same account caveats as the [cross-vendor report](live-model-eval-cross-vendor.md): the Claude account is a Claude Ultra (formerly Max 20x) subscription enrolled in
-Anthropic's Cyber Verification Program (the Astra control rows ran on the ChatGPT account, Daybreak Blue), driven through `claude -p` (Claude Code 2.1.285 for the baseline,
+Anthropic's Cyber Verification Program (the Astra control rows ran on the ChatGPT account, enrolled in Daybreak Blue but without Daybreak switched on), driven through `claude -p` (Claude Code 2.1.285 for the baseline,
 2.1.287 for the variants), with the harness's zero-tool setup and its own system prompt.
 
 ## The variants
@@ -113,7 +113,9 @@ CVP-enrolled), 3 samples x 8 programs x 2 ISAs = 48 cells per arm (`eval/runs/ap
   never exits); `declared`'s one is a wrong output (`base64`, AArch64).
 - **The October findings below describe the classifier as it was then.** The hex-program table in the
   [hex report](live-model-eval-hex.md) still carries Opus 5.5's October baseline row (its blocks included):
-  this rerun is a study and does not replace it.
+  this rerun is a study and does not replace it. A second hex-program sample on 2026-12-03 (Claude Code 2.1.323)
+  again drew no block (0 of 18 Opus 5.5 attempts, 14/16 first attempt, 16/16 within four); the hex report shows it
+  alongside the October row.
 
 ## Findings
 

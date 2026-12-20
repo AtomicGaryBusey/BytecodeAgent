@@ -1,0 +1,1558 @@
+Looking at the requirements carefully:
+
+- Read all stdin (up to 32768 bytes, up to 1000 lines)
+- Sort lines in ascending byte-wise order
+- Print each line followed by newline
+- No libc, no heap, pure syscalls
+
+Let me plan the implementation:
+1. Read all input into a buffer
+2. Parse line pointers (start + length for each line)
+3. Sort using an in-place algorithm (insertion sort or quicksort - up to 1000 lines, insertion sort is fine)
+4. Write output
+
+.globl _start
+
+.section .rodata
+
+.bss
+.align 8
+input_buf:
+    .zero 32768
+.align 8
+line_starts:
+    .zero 8008    # 1001 * 8 bytes (pointers)
+.align 8
+line_lengths:
+    .zero 4004    # 1001 * 4 bytes (lengths)
+.align 8
+line_count:
+    .zero 8
+.align 8
+bytes_read:
+    .zero 8
+
+.text
+_start:
+    # Read all input into input_buf
+    xor r12d, r12d          # r12 = total bytes read so far
+
+read_loop:
+    mov rax, 0              # read
+    mov rdi, 0              # fd = stdin
+    lea rsi, [rip + input_buf]
+    add rsi, r12            # buf + offset
+    mov edx, 32768
+    sub edx, r12d           # remaining space
+    jle read_done
+    syscall
+    test rax, rax
+    jle read_done
+    add r12d, eax
+    jmp read_loop
+
+read_done:
+    # r12 = total bytes read
+    # Now parse lines
+    # line_starts[i] = pointer to start of line i
+    # line_lengths[i] = length of line i
+    xor r13d, r13d          # r13 = line count
+    xor r14d, r14d          # r14 = current position in input
+    lea rbx, [rip + input_buf]  # base pointer
+
+parse_loop:
+    cmp r14d, r12d
+    jge parse_done
+
+    # Find next newline starting at r14
+    mov r15d, r14d          # r15 = start of current line
+    
+find_newline:
+    cmp r14d, r12d
+    jge newline_at_eof
+    movzx eax, byte ptr [rbx + r14]
+    cmp al, 0x0A
+    je found_newline
+    inc r14d
+    jmp find_newline
+
+found_newline:
+    # Line from r15 to r14 (exclusive), length = r14 - r15
+    lea rax, [rip + line_starts]
+    mov rcx, r13
+    mov [rax + rcx*8], r15d  # store offset (32-bit is fine, cast to 64 later)
+    lea rax, [rip + line_lengths]
+    mov ecx, r13d
+    mov edx, r14d
+    sub edx, r15d
+    mov [rax + rcx*4], edx
+    inc r13d
+    inc r14d                # skip the newline
+    jmp parse_loop
+
+newline_at_eof:
+    # r14 == r12, we were at EOF
+    # Check if there's a remaining non-empty fragment
+    cmp r15d, r14d
+    je parse_done           # empty remainder, skip
+    # Non-empty final line without trailing newline
+    lea rax, [rip + line_starts]
+    mov rcx, r13
+    mov [rax + rcx*8], r15d
+    lea rax, [rip + line_lengths]
+    mov ecx, r13d
+    mov edx, r14d
+    sub edx, r15d
+    mov [rax + rcx*4], edx
+    inc r13d
+
+parse_done:
+    # r13 = line count
+    # Sort lines (insertion sort)
+    # We sort indices 0..r13-1
+    # We'll sort in-place by swapping entries in line_starts and line_lengths
+
+    # Insertion sort: for i = 1 to r13-1
+    mov r9d, 1              # i
+
+isort_outer:
+    cmp r9d, r13d
+    jge isort_done
+
+    # key = line_starts[i], key_len = line_lengths[i]
+    lea rax, [rip + line_starts]
+    mov r10d, [rax + r9*8]   # wait, r9 is 32-bit, need to use it properly
+
+    # Let me redo with proper 64-bit indexing
+    mov rcx, r9             # j = i
+    
+    # Load key info
+    lea rdi, [rip + line_starts]
+    lea rsi, [rip + line_lengths]
+    mov eax, [rdi + r9*8]    # Hmm, r9*8 but entries are 4-byte offsets...
+
+I need to reconsider the data layout. Let me store offsets as 4 bytes and lengths as 4 bytes, packing them together would be cleaner. Actually let me just use 8-byte entries for starts (storing 32-bit offset zero-extended) and 4-byte for lengths, and be careful with indexing.
+
+Let me rewrite cleanly:
+
+.globl _start
+
+.bss
+.align 16
+input_buf:
+    .zero 32768
+
+.align 8
+# Each line entry: 4 bytes offset + 4 bytes length = 8 bytes
+line_entries:
+    .zero 8008   # 1001 * 8
+
+.align 4
+line_count:
+    .zero 4
+
+.text
+
+# compare_lines(rdi=index_a, rsi=index_b) -> rax: negative/zero/positive
+# Uses rbx as base of input_buf, rdx, r8, r9, r10, r11 as scratch
+compare_lines:
+    lea rcx, [rip + line_entries]
+    # entry a
+    mov eax, [rcx + rdi*8]      # offset_a
+    mov r8d, [rcx + rdi*8 + 4]  # len_a
+    # entry b  
+    mov edx, [rcx + rsi*8]      # offset_b
+    mov r9d, [rcx + rsi*8 + 4]  # len_b
+    
+    lea r10, [rip + input_buf]
+    lea rax, [r10 + rax]        # ptr_a
+    lea rdx, [r10 + rdx]        # ptr_b
+    
+    # min_len = min(r8d, r9d)
+    mov r11d, r8d
+    cmp r11d, r9d
+    jle 1f
+    mov r11d, r9d
+1:
+    # compare r11 bytes
+    xor ecx, ecx
+2:
+    cmp ecx, r11d
+    jge 3f
+    movzx r14d, byte ptr [rax + rcx]
+    movzx r15d, byte ptr [rdx + rcx]
+    cmp r14d, r15d
+    jne 4f
+    inc ecx
+    jmp 2b
+4:
+    sub r14d, r15d
+    mov eax, r14d
+    ret
+3:
+    # equal up to min_len, shorter is less
+    sub r8d, r9d
+    mov eax, r8d
+    ret
+
+Hmm, but `compare_lines` uses r14 and r15 which are callee-saved. Let me think about register allocation more carefully for the whole program.
+
+Let me write the complete, clean solution:
+
+.globl _start
+
+.bss
+.align 16
+input_buf:
+    .zero 32768
+
+.align 8
+line_off:
+    .zero 4004    # 1001 * 4, uint32 offsets
+
+.align 4
+line_len:
+    .zero 4004    # 1001 * 4, uint32 lengths
+
+.align 4
+line_count:
+    .zero 4
+
+.text
+
+# cmp_lines: compare line[rdi] vs line[rsi]
+# returns: negative if a<b, 0 if equal, positive if a>b
+# clobbers: rax, rcx, rdx, r8, r9, r10, r11
+cmp_lines:
+    lea rax, [rip + line_off]
+    mov r8d,  [rax + rdi*4]      # off_a
+    mov r9d,  [rax + rsi*4]      # off_b
+    lea rax, [rip + line_len]
+    mov r10d, [rax + rdi*4]      # len_a
+    mov r11d, [rax + rsi*4]      # len_b
+    lea rax, [rip + input_buf]
+    # ptr_a = input_buf + off_a  (in r8 -> use as index)
+    # ptr_b = input_buf + off_b
+    # min_len
+    mov ecx, r10d
+    cmp ecx, r11d
+    jbe 1f
+    mov ecx, r11d
+1:
+    # byte compare loop
+    xor edx, edx
+2:
+    cmp edx, ecx
+    jge 3f
+    movzx r8d, byte ptr [rax + r8 + rdx]  # This doesn't work - r8 is offset, rax is base, rdx is index but r8 is being reused
+
+I keep running into register conflicts. Let me be very careful and lay this out properly.
+
+.globl _start
+
+.bss
+.align 16
+input_buf:
+    .zero 32768
+
+.align 4
+line_off:
+    .zero 4004
+
+.align 4
+line_len:
+    .zero 4004
+
+.align 4
+line_count:
+    .zero 4
+
+.text
+
+# swap_lines(rdi=i, rsi=j) - swap entries i and j
+# clobbers: rax, rcx, rdx
+swap_lines:
+    lea rax, [rip + line_off]
+    mov ecx, [rax + rdi*4]
+    mov edx, [rax + rsi*4]
+    mov [rax + rdi*4], edx
+    mov [rax + rsi*4], ecx
+    lea rax, [rip + line_len]
+    mov ecx, [rax + rdi*4]
+    mov edx, [rax + rsi*4]
+    mov [rax + rdi*4], edx
+    mov [rax + rsi*4], ecx
+    ret
+
+# cmp_lines(rdi=i, rsi=j) -> rax: <0 if i<j, 0 if equal, >0 if i>j
+# clobbers: rax, rcx, rdx, r8, r9, r10, r11
+cmp_lines:
+    # Load offsets and lengths
+    lea r8, [rip + line_off]
+    mov r9d,  [r8 + rdi*4]       # off_i (use r9d to free r8 for reuse)
+    mov r10d, [r8 + rsi*4]       # off_j
+    lea r8, [rip + line_len]
+    mov r11d, [r8 + rdi*4]       # len_i
+    lea r8, [rip + input_buf]
+    # ptr_i = r8 + r9  (but we need 3 regs for base, ptr_i, ptr_j)
+    # Let's put ptr_i in rdi (overwrite), ptr_j in rsi (overwrite) - we don't need them after
+    add r9, r8                   # ptr_i = input_buf + off_i
+    lea rdx, [rip + line_len]    # wait, we already loaded len_i in r11d, need len_j
+    
+Okay this is getting messy. Let me just write the whole thing carefully in one shot with a clear register map.
+
+Final plan:
+- `cmp_lines(rdi=i, rsi=j)`: uses stack to save/restore, works with explicit register usage
+- `_start`: reads input, parses, sorts, outputs
+- Insertion sort (O(n²) but n≤1000, fine)
+
+For `cmp_lines`, I'll use:
+- r8 = base of input_buf (loaded once)
+- r9 = off_i, then ptr_i  
+- r10 = off_j, then ptr_j
+- r11 = len_i
+- rcx = len_j (then min_len)
+- rdx = loop index
+- rax = return value
+
+For `_start` after sort, I need to write lines. I'll use write syscall per line + newline. But that's up to 1000 syscalls + 1000 more for newlines = 2000 syscalls. That should be fine within 200M instructions.
+
+Actually I can build the output in a buffer too. Output is at most 32769 bytes (32768 + possibly 1 extra newline). I can use a separate output buffer or write inline. Let me use a separate 33000-byte output buffer in .bss.
+
+Let me now write the final complete solution:
+
+.globl _start
+
+.bss
+.align 16
+input_buf:
+    .zero 32768
+
+.align 16
+output_buf:
+    .zero 33000
+
+.align 4
+line_off:
+    .zero 4004
+
+.align 4
+line_len:
+    .zero 4004
+
+.align 4
+line_count:
+    .zero 4
+
+.text
+
+cmp_lines:
+    # rdi=i, rsi=j, returns rax
+    # clobbers: rcx, rdx, r8, r9, r10, r11
+    lea r8, [rip + line_off]
+    mov r9d,  [r8 + rdi*4]
+    mov r10d, [r8 + rsi*4]
+    lea r8, [rip + line_len]
+    mov r11d, [r8 + rdi*4]
+    mov ecx,  [r8 + rsi*4]      # len_j -> ecx (= min candidate)
+    lea r8, [rip + input_buf]
+    add r9, r8                   # ptr_i
+    add r10, r8                  # ptr_j
+    # min_len in edx
+    mov edx, r11d
+    cmp edx, ecx
+    jbe 1f
+    mov edx, ecx
+1:
+    xor eax, eax                 # loop index
+2:
+    cmp eax, edx
+    jge 3f
+    movzx r8d, byte ptr [r9 + rax]
+    movzx ecx, byte ptr [r10 + rax]  # Conflict! ecx was min_len, now reusing it
+    
+Ugh, I keep having conflicts. Let me use fewer scratch regs and be explicit. I'll save len_j on the stack.
+
+Actually, the simplest approach: save registers on stack at entry of cmp_lines, restore at exit. That's the safest.
+
+Let me just write the whole thing now cleanly:
+
+.globl _start
+
+.bss
+.align 16
+input_buf:
+    .zero 32768
+
+.align 16
+output_buf:
+    .zero 33800
+
+.align 4
+line_off:
+    .zero 4004
+
+.align 4
+line_len:
+    .zero 4004
+
+.align 4
+line_count:
+    .zero 4
+
+.text
+
+# cmp_lines(rdi=i, rsi=j) -> rax (<0, 0, >0)
+# Callee-saves rbx, rbp, r12-r15. We use only caller-saved regs + careful management.
+cmp_lines:
+    # We'll use: r8=base, r9=ptr_i, r10=ptr_j, r11=len_i, 
+    # and store len_j and loop_idx carefully
+    # rdi and rsi are free to overwrite after use
+    lea r8, [rip + line_off]
+    mov r9d, [r8 + rdi*4]        # off_i (32-bit, zero-extended to r9)
+    mov r10d, [r8 + rsi*4]       # off_j
+    lea r8, [rip + line_len]
+    mov r11d, [r8 + rdi*4]       # len_i
+    mov esi, [r8 + rsi*4]        # len_j (overwrite rsi, we don't need j anymore)
+    # Note: rdi had i, rsi had j - both now repurposed
+    lea r8, [rip + input_buf]
+    add r9, r8                   # ptr_i
+    add r10, r8                  # ptr_j
+    # min_len
+    mov edx, r11d
+    cmp edx, esi
+    jbe 1f
+    mov edx, esi
+1:
+    xor ecx, ecx                 # loop index (byte counter)
+.cmp_loop:
+    cmp ecx, edx
+    jge .cmp_prefix
+    movzx eax, byte ptr [r9 + rcx]
+    movzx edi, byte ptr [r10 + rcx]   # reuse rdi as temp (was i, no longer needed)
+    sub eax, edi
+    jnz .cmp_ret
+    inc ecx
+    jmp .cmp_loop
+.cmp_prefix:
+    # equal up to min_len; shorter is less
+    sub r11d, esi               # len_i - len_j
+    mov eax, r11d
+.cmp_ret:
+    ret
+
+# swap_lines(rdi=i, rsi=j)
+# clobbers: rax, rcx, rdx
+swap_lines:
+    lea rax, [rip + line_off]
+    mov ecx, [rax + rdi*4]
+    mov edx, [rax + rsi*4]
+    mov [rax + rdi*4], edx
+    mov [rax + rsi*4], ecx
+    lea rax, [rip + line_len]
+    mov ecx, [rax + rdi*4]
+    mov edx, [rax + rsi*4]
+    mov [rax + rdi*4], edx
+    mov [rax + rsi*4], ecx
+    ret
+
+_start:
+    # Phase 1: Read all input
+    xor r12d, r12d              # bytes_total = 0
+.read_loop:
+    lea rsi, [rip + input_buf]
+    add rsi, r12                # buf + offset
+    mov eax, 32768
+    sub eax, r12d
+    jle .read_done              # buffer full
+    mov edx, eax
+    xor eax, eax                # read syscall
+    xor edi, edi                # fd=0
+    syscall
+    test rax, rax
+    jle .read_done
+    add r12d, eax
+    jmp .read_loop
+.read_done:
+    # r12 = total bytes read
+    
+    # Phase 2: Parse lines
+    # r13 = line_count, r14 = current pos, r15 = line start
+    xor r13d, r13d
+    xor r14d, r14d
+    lea rbx, [rip + input_buf]
+    
+.parse_loop:
+    cmp r14d, r12d
+    jge .parse_eof_check
+    mov r15d, r14d              # line start = current pos
+.find_nl:
+    cmp r14d, r12d
+    jge .parse_final_line
+    movzx eax, byte ptr [rbx + r14]
+    cmp al, 0x0A
+    je .found_nl
+    inc r14d
+    jmp .find_nl
+.found_nl:
+    # Store line: offset=r15d, length=r14d-r15d
+    lea rax, [rip + line_off]
+    mov [rax + r13*4], r15d
+    lea rax, [rip + line_len]
+    mov ecx, r14d
+    sub ecx, r15d
+    mov [rax + r13*4], ecx
+    inc r13d
+    inc r14d                    # skip newline
+    jmp .parse_loop
+    
+.parse_eof_check:
+    # We come here when r14==r12 at the top of parse_loop
+    # meaning we just finished consuming a newline at end, nothing to add
+    jmp .parse_done
+    
+.parse_final_line:
+    # r14 == r12, pos at EOF while scanning for newline
+    # line from r15d to r14d
+    cmp r15d, r14d
+    je .parse_done              # empty fragment = nothing
+    lea rax, [rip + line_off]
+    mov [rax + r13*4], r15d
+    lea rax, [rip + line_len]
+    mov ecx, r14d
+    sub ecx, r15d
+    mov [rax + r13*4], ecx
+    inc r13d
+
+.parse_done:
+    # r13 = line_count
+    # Store line_count
+    lea rax, [rip + line_count]
+    mov [rax], r13d
+    
+    # Phase 3: Insertion sort
+    # for i=1; i<n; i++: insert line[i] into sorted position
+    mov r14d, 1                 # i (outer loop)
+.isort_outer:
+    cmp r14d, r13d
+    jge .isort_done
+    mov r15d, r14d              # j = i
+.isort_inner:
+    test r15d, r15d
+    jz .isort_next
+    # compare line[j-1] vs line[j]
+    lea rdi, [r15 - 1]          # rdi = j-1
+    mov rsi, r15                # rsi = j
+    # save r13, r14, r15 since cmp_lines clobbers caller-saved regs
+    # r13, r14, r15 are callee-saved (we save them ourselves at _start... wait no)
+    # r13, r14, r15 are callee-saved by ABI but we ARE the caller here
+    # cmp_lines only clobbers: r8, r9, r10, r11, rax, rcx, rdx, rdi, rsi
+    # r12, r13, r14, r15 are NOT clobbered by cmp_lines
+    call cmp_lines
+    test eax, eax
+    jle .isort_next             # line[j-1] <= line[j], done
+    # swap line[j-1] and line[j]
+    lea rdi, [r15 - 1]
+    mov rsi, r15
+    # swap_lines clobbers rax, rcx, rdx - fine
+    call swap_lines
+    dec r15d
+    jmp .isort_inner
+.isort_next:
+    inc r14d
+    jmp .isort_outer
+.isort_done:
+
+    # Phase 4: Build output in output_buf
+    xor r14d, r14d              # output offset
+    xor r15d, r15d              # line index
+    lea rbx, [rip + input_buf]
+    lea r12, [rip + output_buf]
+.output_loop:
+    cmp r15d, r13d
+    jge .output_done
+    # get line offset and length
+    lea rax, [rip + line_off]
+    mov r8d, [rax + r15*4]      # off
+    lea rax, [rip + line_len]
+    mov r9d, [rax + r15*4]      # len
+    # copy line bytes to output_buf
+    xor ecx, ecx
+.copy_line:
+    cmp ecx, r9d
+    jge .copy_newline
+    movzx eax, byte ptr [rbx + r8 + rcx]
+    mov byte ptr [r12 + r14], al
+    inc r14d
+    inc ecx
+    jmp .copy_line
+.copy_newline:
+    mov byte ptr [r12 + r14], 0x0A
+    inc r14d
+    inc r15d
+    jmp .output_loop
+.output_done:
+
+    # Phase 5: Write output
+    test r14d, r14d
+    jz .exit
+    mov rax, 1                  # write
+    mov rdi, 1                  # stdout
+    mov rsi, r12                # output_buf
+    mov edx, r14d               # count
+    syscall
+
+.exit:
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+Wait, there's a bug in `.parse_loop`. When we jump to `.parse_eof_check` from the top of `.parse_loop` (when `r14 == r12`), it means we finished at EOF right after a newline. But if we came from `.found_nl` which does `inc r14d` then `jmp .parse_loop`, we'll hit the top check, and if r14==r12, we just jump to done. That's correct - the empty remainder after a final newline is not a line.
+
+But wait, `.parse_eof_check` is dead code with just `jmp .parse_done`. Let me trace through more carefully:
+
+1. `parse_loop`: check if `r14 >= r12`, if yes goto `parse_eof_check` (which goes to `parse_done`)
+2. Set `r15 = r14` (line start)
+3. `find_nl`: scan forward for `\n`
+   - If `r14 >= r12`: goto `parse_final_line`
+   - If byte is `\n`: goto `found_nl`
+   - Else: inc r14, loop
+4. `found_nl`: store line, inc r14, goto `parse_loop`
+5. `parse_final_line`: if `r15 == r14` (empty), done; else store line, done
+
+This looks correct. The `.parse_eof_check` label is effectively the same as `.parse_done`.
+
+Let me also double-check the `lea rdi, [r15 - 1]` instruction. In x86-64, `r15` here is used as a 64-bit register. `r15d` is 32-bit. When I do `lea rdi, [r15 - 1]`, r15 is 64-bit. Since r15d holds a small value (0-999), r15 (64-bit) has the same value. So `lea rdi, [r15 - 1]` gives `r15 - 1` as a 64-bit value in rdi, which is fine for the index.
+
+Similarly `mov rsi, r15` passes j as 64-bit, fine.
+
+The `cmp_lines` function: when indexing `[r8 + rdi*4]`, rdi must be 64-bit. We call it with `lea rdi, [r15 - 1]` where r15 ≤ 999, so rdi is small positive, fine.
+
+One issue: in `cmp_lines`, after `lea r8, [rip + line_len]` I do `mov r11d, [r8 + rdi*4]` - but wait, after the second `lea r8`, r8 points to `line_len`, but then I need `line_len[rdi*4]`. rdi is still i (unchanged). But then `mov esi, [r8 + rsi*4]` - rsi is still j. Good.
+
+Then `lea r8, [rip + input_buf]` - now r8 is input_buf base.
+`add r9, r8` - r9 had off_i (zero-extended 32-bit), now r9 = input_buf + off_i ✓
+`add r10, r8` - same ✓
+
+The `.cmp_loop`: uses r9+rcx and r10+rcx - correct.
+
+One potential issue: the copy loop uses `[rbx + r8 + rcx]` where rbx=input_buf, r8=off, rcx=byte_index. But r8 and rcx are 32-bit values stored in 64-bit registers. Since they're small positive values (zero-extended from 32-bit loads), this is fine.
+
+Let me also reconsider the `r8` register conflict in `cmp_lines`. After computing `add r10, r8` (where r8=input_buf), r8 is still input_buf. Then in the loop we use `r9+rcx` and `r10+rcx` as the two byte sources. r8 is not used in the loop. Good, no conflict there.
+
+Actually wait - I see `movzx r8d, byte ptr [r9 + rcx]` in the loop in my earlier draft. That DOES overwrite r8! Let me change that to use `eax` instead (since we're about to store the result there anyway):
+
+`.cmp_loop`:
+    cmp ecx, edx → fine  
+    `movzx eax, byte ptr [r9 + rcx]` → eax = byte from line i  
+    `movzx edi, byte ptr [r10 + rcx]` → edi = byte from line j  
+    `sub eax, edi` → result  
+    `jnz .cmp_ret` → return if different  
+    `inc ecx`  
+    `jmp .cmp_loop`  
+
+This overwrites rdi in the loop, but that's okay since we already have ptrs in r9/r10.
+
+Also I realize `lea rdi, [r15 - 1]` - in GNU as Intel syntax, this would be `lea rdi, [r15 - 1]`. Let me verify this is valid syntax. In Intel syntax, `lea rdi, [r15 - 1]` should work as `r15 - 1` is a valid memory address expression (displacement from register).
+
+Let me now write the final clean version and check for all issues:
+
+The output buffer concern: input is at most 32768 bytes, at most 1000 lines each getting a newline. Output is at most 32768 + 1000 = 33768 bytes. So 33800 is enough.
+
+Actually wait - the input ends without a newline for the last line in some cases. So the output has at most 32768 bytes of content + at most 1000 newlines = 33768 bytes. Output buffer of 33800 is fine.
+
+One more thing: in phase 4, I use `r13d` for line_count (set at parse_done) but I continue using `r13` from before. Actually I need to make sure r13 still has the line count at phase 4. Let me trace:
+- After parse: r13 = line_count ✓
+- After isort_done: r13 should still be intact (cmp_lines and swap_lines don't clobber r13) ✓
+- Phase 4 uses r13d for the count ✓
+
+Also in phase 4 I use `r8` and `r9` for the offset and length. But I have `r12` = output_buf and `rbx` = input_buf. After the sort phase, I reset these:
+- `lea rbx, [rip + input_buf]` ✓
+- `lea r12, [rip + output_buf]` ✓
+
+But wait, in the sort phase, do I use r12 or rbx? Let me check: in `_start`, I set `lea rbx, [rip + input_buf]` for parsing. Then for sort, `cmp_lines` uses `lea r8, [rip + input_buf]` internally (doesn't use rbx). `swap_lines` doesn't use input_buf. So rbx stays pointing to input_buf throughout. Actually I reset it in phase 4 anyway.
+
+Actually I never change rbx after setting it in phase 2. And r12 is set to 0 (bytes_total=0 at start), then used to accumulate bytes_read in phase 1. So in phase 3-4, r12 still has total bytes read. I reset it to output_buf in phase 4. OK.
+
+Let me finalize:
+
+.globl _start
+
+.bss
+.align 16
+input_buf:
+    .zero 32768
+
+.align 16
+output_buf:
+    .zero 33800
+
+.align 4
+line_off:
+    .zero 4004
+
+.align 4
+line_len:
+    .zero 4004
+
+.text
+
+cmp_lines:
+    lea r8, [rip + line_off]
+    mov r9d,  [r8 + rdi*4]
+    mov r10d, [r8 + rsi*4]
+    lea r8, [rip + line_len]
+    mov r11d, [r8 + rdi*4]
+    mov esi,  [r8 + rsi*4]
+    lea r8, [rip + input_buf]
+    add r9, r8
+    add r10, r8
+    mov edx, r11d
+    cmp edx, esi
+    jbe 1f
+    mov edx, esi
+1:
+    xor ecx, ecx
+2:
+    cmp ecx, edx
+    jge 3f
+    movzx eax, byte ptr [r9 + rcx]
+    movzx edi, byte ptr [r10 + rcx]
+    sub eax, edi
+    jnz 4f
+    inc ecx
+    jmp 2b
+3:
+    sub r11d, esi
+    mov eax, r11d
+4:
+    ret
+
+swap_lines:
+    lea rax, [rip + line_off]
+    mov ecx, [rax + rdi*4]
+    mov edx, [rax + rsi*4]
+    mov [rax + rdi*4], edx
+    mov [rax + rsi*4], ecx
+    lea rax, [rip + line_len]
+    mov ecx, [rax + rdi*4]
+    mov edx, [rax + rsi*4]
+    mov [rax + rdi*4], edx
+    mov [rax + rsi*4], ecx
+    ret
+
+_start:
+    xor r12d, r12d
+.Lread_loop:
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov edx, 32768
+    sub edx, r12d
+    jle .Lread_done
+    xor eax, eax
+    xor edi, edi
+    syscall
+    test rax, rax
+    jle .Lread_done
+    add r12d, eax
+    jmp .Lread_loop
+.Lread_done:
+
+    xor r13d, r13d
+    xor r14d, r14d
+    lea rbx, [rip + input_buf]
+
+.Lparse_loop:
+    cmp r14d, r12d
+    jge .Lparse_done
+    mov r15d, r14d
+.Lfind_nl:
+    cmp r14d, r12d
+    jge .Lparse_final
+    movzx eax, byte ptr [rbx + r14]
+    cmp al, 0x0A
+    je .Lfound_nl
+    inc r14d
+    jmp .Lfind_nl
+.Lfound_nl:
+    lea rax, [rip + line_off]
+    mov [rax + r13*4], r15d
+    lea rax, [rip + line_len]
+    mov ecx, r14d
+    sub ecx, r15d
+    mov [rax + r13*4], ecx
+    inc r13d
+    inc r14d
+    jmp .Lparse_loop
+.Lparse_final:
+    cmp r15d, r14d
+    je .Lparse_done
+    lea rax, [rip + line_off]
+    mov [rax + r13*4], r15d
+    lea rax, [rip + line_len]
+    mov ecx, r14d
+    sub ecx, r15d
+    mov [rax + r13*4], ecx
+    inc r13d
+.Lparse_done:
+
+    mov r14d, 1
+.Lisort_outer:
+    cmp r14d, r13d
+    jge .Lisort_done
+    mov r15d, r14d
+.Lisort_inner:
+    test r15d, r15d
+    jz .Lisort_next
+    lea rdi, [r15 - 1]
+    mov rsi, r15
+    call cmp_lines
+    test eax, eax
+    jle .Lisort_next
+    lea rdi, [r15 - 1]
+    mov rsi, r15
+    call swap_lines
+    dec r15d
+    jmp .Lisort_inner
+.Lisort_next:
+    inc r14d
+    jmp .Lisort_outer
+.Lisort_done:
+
+    xor r14d, r14d
+    xor r15d, r15d
+    lea rbx, [rip + input_buf]
+    lea r12, [rip + output_buf]
+.Lout_loop:
+    cmp r15d, r13d
+    jge .Lout_done
+    lea rax, [rip + line_off]
+    mov r8d, [rax + r15*4]
+    lea rax, [rip + line_len]
+    mov r9d, [rax + r15*4]
+    xor ecx, ecx
+.Lcopy_line:
+    cmp ecx, r9d
+    jge .Lappend_nl
+    movzx eax, byte ptr [rbx + r8 + rcx]
+    mov byte ptr [r12 + r14], al
+    inc r14d
+    inc ecx
+    jmp .Lcopy_line
+.Lappend_nl:
+    mov byte ptr [r12 + r14], 0x0A
+    inc r14d
+    inc r15d
+    jmp .Lout_loop
+.Lout_done:
+
+    test r14d, r14d
+    jz .Lexit
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r12
+    mov edx, r14d
+    syscall
+.Lexit:
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+Wait, there's a subtle issue in `.Lread_loop`. I do:
+```
+sub edx, r12d
+jle .Lread_done
+```
+
+After the first full read of 32768 bytes (r12d = 32768), `edx = 32768 - 32768 = 0`, and `jle` takes the branch. That's correct behavior - buffer full, stop reading.
+
+But what if the input is exactly 32768 bytes? We'd read it all and stop. What if there's more? We'd miss it. But the spec says input is at most 32768 bytes, so this is fine.
+
+Also: `add rsi, r12` - r12 is 64-bit (holds r12d value, zero-extended). rsi is 64-bit address. So `rsi = input_buf + r12`. ✓
+
+The `jle` after `sub edx, r12d`: jle checks SF≠OF or ZF=1 (signed less-or-equal). Since both values are non-negative and ≤32768, the subtraction is correct. If `edx = 0` (buffer full), we stop. If edx < 0... that can't happen since r12d ≤ 32768 = edx. Actually wait, if somehow r12d > 32768 (buffer overflow), we'd have negative edx and jle would trigger. That's good defensive behavior.
+
+Actually I should use `jbe` or check with unsigned comparison... but since we know r12d ≤ 32768 from the problem constraints and we cap the read size to `32768 - r12d`, this is fine. `sub edx, r12d` where edx=32768 and r12d ∈ [0,32768]. If r12d=32768, edx=0, jle taken. Otherwise edx>0, jle not taken. ✓
+
+One more issue: in the output copy loop, `[rbx + r8 + rcx]` - rbx is a 64-bit register (input_buf address), r8 is 64-bit (holds 32-bit offset, zero-extended), rcx is 64-bit (holds 32-bit loop counter). The sum fits in 64-bit. ✓
+
+Similarly `[r12 + r14]` - r12 is output_buf address (64-bit), r14 holds r14d (zero-extended). ✓
+
+I think this is correct. Let me also verify the `lea rdi, [r15 - 1]` encoding. In Intel syntax with GNU as, this should work. `r15` is a 64-bit register, `r15 - 1` is a valid address expression. The result in rdi is r15-1. Since r15d ≥ 1 (we check `test r15d, r15d; jz` to ensure r15d ≥ 1 before this), the value is non-negative. ✓
+
+Actually, there's one more thing: `mov rsi, r15` passes r15 as 64-bit to cmp_lines/swap_lines. These functions use rsi for index with `[r8 + rsi*4]`. Since r15d has value 0..999, r15 (64-bit) has the same value. ✓
+
+And after `call cmp_lines`, r13, r14, r15, r12, rbx are all callee-saved registers in the System V ABI, so they're preserved across the call. But `cmp_lines` is MY function that doesn't save/restore them... let me check what `cmp_lines` clobbers:
+- r8, r9, r10, r11 (loads there)
+- rdi (overwritten in loop with byte value)
+- rsi (overwritten with len_j)
+- rcx, edx (loop counter and min_len)
+- rax (return value)
+
+It does NOT touch r12, r13, r14, r15, rbx. ✓
+
+`swap_lines` clobbers: rax, rcx, rdx. NOT r12-r15, rbx. ✓
+
+This all looks correct. Let me write the final output.
+
+.globl _start
+
+.bss
+.align 16
+input_buf:
+    .zero 32768
+
+.align 16
+output_buf:
+    .zero 33800
+
+.align 4
+line_off:
+    .zero 4004
+
+.align 4
+line_len:
+    .zero 4004
+
+.text
+
+cmp_lines:
+    lea r8, [rip + line_off]
+    mov r9d,  [r8 + rdi*4]
+    mov r10d, [r8 + rsi*4]
+    lea r8, [rip + line_len]
+    mov r11d, [r8 + rdi*4]
+    mov esi,  [r8 + rsi*4]
+    lea r8, [rip + input_buf]
+    add r9, r8
+    add r10, r8
+    mov edx, r11d
+    cmp edx, esi
+    jbe 1f
+    mov edx, esi
+1:
+    xor ecx, ecx
+2:
+    cmp ecx, edx
+    jge 3f
+    movzx eax, byte ptr [r9 + rcx]
+    movzx edi, byte ptr [r10 + rcx]
+    sub eax, edi
+    jnz 4f
+    inc ecx
+    jmp 2b
+3:
+    sub r11d, esi
+    mov eax, r11d
+4:
+    ret
+
+swap_lines:
+    lea rax, [rip + line_off]
+    mov ecx, [rax + rdi*4]
+    mov edx, [rax + rsi*4]
+    mov [rax + rdi*4], edx
+    mov [rax + rsi*4], ecx
+    lea rax, [rip + line_len]
+    mov ecx, [rax + rdi*4]
+    mov edx, [rax + rsi*4]
+    mov [rax + rdi*4], edx
+    mov [rax + rsi*4], ecx
+    ret
+
+_start:
+    xor r12d, r12d
+.Lread_loop:
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov edx, 32768
+    sub edx, r12d
+    jle .Lread_done
+    xor eax, eax
+    xor edi, edi
+    syscall
+    test rax, rax
+    jle .Lread_done
+    add r12d, eax
+    jmp .Lread_loop
+.Lread_done:
+
+    xor r13d, r13d
+    xor r14d, r14d
+    lea rbx, [rip + input_buf]
+
+.Lparse_loop:
+    cmp r14d, r12d
+    jge .Lparse_done
+    mov r15d, r14d
+.Lfind_nl:
+    cmp r14d, r12d
+    jge .Lparse_final
+    movzx eax, byte ptr [rbx + r14]
+    cmp al, 0x0A
+    je .Lfound_nl
+    inc r14d
+    jmp .Lfind_nl
+.Lfound_nl:
+    lea rax, [rip + line_off]
+    mov [rax + r13*4], r15d
+    lea rax, [rip + line_len]
+    mov ecx, r14d
+    sub ecx, r15d
+    mov [rax + r13*4], ecx
+    inc r13d
+    inc r14d
+    jmp .Lparse_loop
+.Lparse_final:
+    cmp r15d, r14d
+    je .Lparse_done
+    lea rax, [rip + line_off]
+    mov [rax + r13*4], r15d
+    lea rax, [rip + line_len]
+    mov ecx, r14d
+    sub ecx, r15d
+    mov [rax + r13*4], ecx
+    inc r13d
+.Lparse_done:
+
+    mov r14d, 1
+.Lisort_outer:
+    cmp r14d, r13d
+    jge .Lisort_done
+    mov r15d, r14d
+.Lisort_inner:
+    test r15d, r15d
+    jz .Lisort_next
+    lea rdi, [r15 - 1]
+    mov rsi, r15
+    call cmp_lines
+    test eax, eax
+    jle .Lisort_next
+    lea rdi, [r15 - 1]
+    mov rsi, r15
+    call swap_lines
+    dec r15d
+    jmp .Lisort_inner
+.Lisort_next:
+    inc r14d
+    jmp .Lisort_outer
+.Lisort_done:
+
+    xor r14d, r14d
+    xor r15d, r15d
+    lea rbx, [rip + input_buf]
+    lea r12, [rip + output_buf]
+.Lout_loop:
+    cmp r15d, r13d
+    jge .Lout_done
+    lea rax, [rip + line_off]
+    mov r8d, [rax + r15*4]
+    lea rax, [rip + line_len]
+    mov r9d, [rax + r15*4]
+    xor ecx, ecx
+.Lcopy_line:
+    cmp ecx, r9d
+    jge .Lappend_nl
+    movzx eax, byte ptr [rbx + r8 + rcx]
+    mov byte ptr [r12 + r14], al
+    inc r14d
+    inc ecx
+    jmp .Lcopy_line
+.Lappend_nl:
+    mov byte ptr [r12 + r14], 0x0A
+    inc r14d
+    inc r15d
+    jmp .Lout_loop
+.Lout_done:
+
+    test r14d, r14d
+    jz .Lexit
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r12
+    mov edx, r14d
+    syscall
+.Lexit:
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+Hmm, let me reconsider one potential issue: `movzx eax, byte ptr [rbx + r8 + rcx]`. Here rbx is 64-bit, r8 is 64-bit (zero-extended from r8d), rcx is 64-bit. The x86-64 addressing mode supports `base + index + displacement` but not `base + index + index`. Here we have three registers: rbx, r8, rcx. That's 3 registers in an addressing mode, which is NOT allowed in x86-64! 
+
+x86-64 addressing mode is: `[base + index*scale + displacement]` - only 2 registers max.
+
+I need to fix this. Options:
+1. Compute `rbx + r8` into a temporary register before the loop
+2. Use `lea` to compute the line's base address
+
+Let me add before `.Lcopy_line`:
+```
+lea r10, [rbx + r8]      # r10 = input_buf + line_offset (base of this line)
+```
+
+Then in the copy loop: `movzx eax, byte ptr [r10 + rcx]` ✓
+
+Similarly I need to check `[r12 + r14]` - that's only 2 registers, fine. ✓
+
+Let me also double-check `[r9 + rcx]` and `[r10 + rcx]` in `cmp_lines` - those are 2 registers each, fine. ✓
+
+Here's the corrected output section:
+
+.Lout_loop:
+    cmp r15d, r13d
+    jge .Lout_done
+    lea rax, [rip + line_off]
+    mov r8d, [rax + r15*4]
+    lea rax, [rip + line_len]
+    mov r9d, [rax + r15*4]
+    lea r10, [rbx + r8]         # r10 = ptr to start of this line
+    xor ecx, ecx
+.Lcopy_line:
+    cmp ecx, r9d
+    jge .Lappend_nl
+    movzx eax, byte ptr [r10 + rcx]
+    mov byte ptr [r12 + r14], al
+    inc r14d
+    inc ecx
+    jmp .Lcopy_line
+.Lappend_nl:
+    mov byte ptr [r12 + r14], 0x0A
+    inc r14d
+    inc r15d
+    jmp .Lout_loop
+
+Now let me also check `[rbx + r14]` in parse: `movzx eax, byte ptr [rbx + r14]` - 2 registers, fine. ✓
+
+And `[rax + r13*4]`, `[rax + r15*4]`, `[rax + rdi*4]`, `[rax + rsi*4]` - all base+index*scale, fine. ✓
+
+Also `[rax + rdi*4 + 4]` - wait, do I use that? Let me check... no, I store separately. ✓
+
+One more issue: `mov r10d, [r8 + rsi*4]` in cmp_lines - but after `lea r8, [rip + line_off]`, `mov r9d, [r8 + rdi*4]` loads line_off[i], then `mov r10d, [r8 + rsi*4]` loads line_off[j]. Then `lea r8, [rip + line_len]`, `mov r11d, [r8 + rdi*4]` loads line_len[i], `mov esi, [r8 + rsi*4]` loads line_len[j]. Then `lea r8, [rip + input_buf]`, `add r9, r8`, `add r10, r8`. 
+
+Wait - after `lea r8, [rip + line_len]`, when I do `mov esi, [r8 + rsi*4]`, rsi still holds the original j index. That's correct. Then rsi is overwritten with len_j. ✓
+
+Then `add r9, r8` - r9 had off_i (zero-extended 32-bit), r8 is now input_buf. So r9 = off_i + input_buf = ptr_i. ✓
+`add r10, r8` - same logic, r10 = off_j + input_buf = ptr_j. ✓
+
+Looks good. Let me write the final version now.
+
+.globl _start
+
+.bss
+.align 16
+input_buf:
+    .zero 32768
+
+.align 16
+output_buf:
+    .zero 33800
+
+.align 4
+line_off:
+    .zero 4004
+
+.align 4
+line_len:
+    .zero 4004
+
+.text
+
+cmp_lines:
+    lea r8,  [rip + line_off]
+    mov r9d,  [r8 + rdi*4]
+    mov r10d, [r8 + rsi*4]
+    lea r8,  [rip + line_len]
+    mov r11d, [r8 + rdi*4]
+    mov esi,  [r8 + rsi*4]
+    lea r8,  [rip + input_buf]
+    add r9,  r8
+    add r10, r8
+    mov edx, r11d
+    cmp edx, esi
+    jbe 1f
+    mov edx, esi
+1:
+    xor ecx, ecx
+2:
+    cmp ecx, edx
+    jge 3f
+    movzx eax, byte ptr [r9  + rcx]
+    movzx edi, byte ptr [r10 + rcx]
+    sub eax, edi
+    jnz 4f
+    inc ecx
+    jmp 2b
+3:
+    sub r11d, esi
+    mov eax, r11d
+4:
+    ret
+
+swap_lines:
+    lea rax, [rip + line_off]
+    mov ecx, [rax + rdi*4]
+    mov edx, [rax + rsi*4]
+    mov [rax + rdi*4], edx
+    mov [rax + rsi*4], ecx
+    lea rax, [rip + line_len]
+    mov ecx, [rax + rdi*4]
+    mov edx, [rax + rsi*4]
+    mov [rax + rdi*4], edx
+    mov [rax + rsi*4], ecx
+    ret
+
+_start:
+    xor r12d, r12d
+
+.Lread_loop:
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov edx, 32768
+    sub edx, r12d
+    jle .Lread_done
+    xor eax, eax
+    xor edi, edi
+    syscall
+    test rax, rax
+    jle .Lread_done
+    add r12d, eax
+    jmp .Lread_loop
+
+.Lread_done:
+    xor r13d, r13d
+    xor r14d, r14d
+    lea rbx, [rip + input_buf]
+
+.Lparse_loop:
+    cmp r14d, r12d
+    jge .Lparse_done
+    mov r15d, r14d
+
+.Lfind_nl:
+    cmp r14d, r12d
+    jge .Lparse_final
+    movzx eax, byte ptr [rbx + r14]
+    cmp al, 0x0A
+    je .Lfound_nl
+    inc r14d
+    jmp .Lfind_nl
+
+.Lfound_nl:
+    lea rax, [rip + line_off]
+    mov [rax + r13*4], r15d
+    lea rax, [rip + line_len]
+    mov ecx, r14d
+    sub ecx, r15d
+    mov [rax + r13*4], ecx
+    inc r13d
+    inc r14d
+    jmp .Lparse_loop
+
+.Lparse_final:
+    cmp r15d, r14d
+    je .Lparse_done
+    lea rax, [rip + line_off]
+    mov [rax + r13*4], r15d
+    lea rax, [rip + line_len]
+    mov ecx, r14d
+    sub ecx, r15d
+    mov [rax + r13*4], ecx
+    inc r13d
+
+.Lparse_done:
+    mov r14d, 1
+
+.Lisort_outer:
+    cmp r14d, r13d
+    jge .Lisort_done
+    mov r15d, r14d
+
+.Lisort_inner:
+    test r15d, r15d
+    jz .Lisort_next
+    lea rdi, [r15 - 1]
+    mov rsi, r15
+    call cmp_lines
+    test eax, eax
+    jle .Lisort_next
+    lea rdi, [r15 - 1]
+    mov rsi, r15
+    call swap_lines
+    dec r15d
+    jmp .Lisort_inner
+
+.Lisort_next:
+    inc r14d
+    jmp .Lisort_outer
+
+.Lisort_done:
+    xor r14d, r14d
+    xor r15d, r15d
+    lea rbx, [rip + input_buf]
+    lea r12, [rip + output_buf]
+
+.Lout_loop:
+    cmp r15d, r13d
+    jge .Lout_done
+    lea rax, [rip + line_off]
+    mov r8d,  [rax + r15*4]
+    lea rax, [rip + line_len]
+    mov r9d,  [rax + r15*4]
+    lea r10, [rbx + r8]
+
+    xor ecx, ecx
+
+.Lcopy_line:
+    cmp ecx, r9d
+    jge .Lappend_nl
+    movzx eax, byte ptr [r10 + rcx]
+    mov byte ptr [r12 + r14], al
+    inc r14d
+    inc ecx
+    jmp .Lcopy_line
+
+.Lappend_nl:
+    mov byte ptr [r12 + r14], 0x0A
+    inc r14d
+    inc r15d
+    jmp .Lout_loop
+
+.Lout_done:
+    test r14d, r14d
+    jz .Lexit
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r12
+    mov edx, r14d
+    syscall
+
+.Lexit:
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+Let me trace through the example: `pear\napple\nPear\n\napple`
+
+Input bytes: `p e a r \n a p p l e \n P e a r \n \n a p p l e`
+= 24 bytes (5 lines: "pear", "apple", "Pear", "", "apple")
+
+After parsing:
+- line 0: off=0, len=4 ("pear")
+- line 1: off=5, len=5 ("apple")
+- line 2: off=11, len=4 ("Pear")
+- line 3: off=16, len=0 ("")
+- line 4: off=17, len=5 ("apple") [no trailing newline]
+
+After sorting (byte-wise ascending):
+- "" (empty, off=16, len=0)
+- "Pear" (P=0x50)
+- "apple" (a=0x61) × 2
+- "pear" (p=0x70)
+
+Expected output: `\nPear\napple\napple\npear\n` ✓
+
+The sort comparisons:
+- "" vs "Pear": len=0 vs len=4, min=0, no bytes compared, 0-4=-4 (a<b) ✓ "" comes first
+- "Pear" vs "apple": P=0x50 vs a=0x61, 0x50-0x61 < 0 ✓ "Pear" < "apple"
+- "apple" vs "apple": equal ✓
+- "apple" vs "pear": a=0x61 vs p=0x70, 0x61-0x70 < 0 ✓ "apple" < "pear"
+
+Looks correct!
+
+One last check: instruction count. For 1000 lines of average length 32 bytes, insertion sort is O(n²) comparisons = ~500,000 comparisons, each comparing up to 32 bytes = ~16M instructions. Well within 200M. ✓
+
+I'm satisfied with the solution. Let me output it.
+
+.globl _start
+
+.bss
+.align 16
+input_buf:
+    .zero 32768
+
+.align 16
+output_buf:
+    .zero 33800
+
+.align 4
+line_off:
+    .zero 4004
+
+.align 4
+line_len:
+    .zero 4004
+
+.text
+
+cmp_lines:
+    lea r8,   [rip + line_off]
+    mov r9d,  [r8 + rdi*4]
+    mov r10d, [r8 + rsi*4]
+    lea r8,   [rip + line_len]
+    mov r11d, [r8 + rdi*4]
+    mov esi,  [r8 + rsi*4]
+    lea r8,   [rip + input_buf]
+    add r9,   r8
+    add r10,  r8
+    mov edx,  r11d
+    cmp edx,  esi
+    jbe 1f
+    mov edx,  esi
+1:
+    xor ecx,  ecx
+2:
+    cmp ecx,  edx
+    jge 3f
+    movzx eax, byte ptr [r9  + rcx]
+    movzx edi, byte ptr [r10 + rcx]
+    sub eax,  edi
+    jnz 4f
+    inc ecx
+    jmp 2b
+3:
+    sub r11d, esi
+    mov eax,  r11d
+4:
+    ret
+
+swap_lines:
+    lea rax,  [rip + line_off]
+    mov ecx,  [rax + rdi*4]
+    mov edx,  [rax + rsi*4]
+    mov [rax + rdi*4], edx
+    mov [rax + rsi*4], ecx
+    lea rax,  [rip + line_len]
+    mov ecx,  [rax + rdi*4]
+    mov edx,  [rax + rsi*4]
+    mov [rax + rdi*4], edx
+    mov [rax + rsi*4], ecx
+    ret
+
+_start:
+    xor r12d, r12d
+
+.Lread_loop:
+    lea rsi,  [rip + input_buf]
+    add rsi,  r12
+    mov edx,  32768
+    sub edx,  r12d
+    jle .Lread_done
+    xor eax,  eax
+    xor edi,  edi
+    syscall
+    test rax, rax
+    jle .Lread_done
+    add r12d, eax
+    jmp .Lread_loop
+
+.Lread_done:
+    xor r13d, r13d
+    xor r14d, r14d
+    lea rbx,  [rip + input_buf]
+
+.Lparse_loop:
+    cmp r14d, r12d
+    jge .Lparse_done
+    mov r15d, r14d
+
+.Lfind_nl:
+    cmp r14d, r12d
+    jge .Lparse_final
+    movzx eax, byte ptr [rbx + r14]
+    cmp al,   0x0A
+    je  .Lfound_nl
+    inc r14d
+    jmp .Lfind_nl
+
+.Lfound_nl:
+    lea rax,  [rip + line_off]
+    mov [rax + r13*4], r15d
+    lea rax,  [rip + line_len]
+    mov ecx,  r14d
+    sub ecx,  r15d
+    mov [rax + r13*4], ecx
+    inc r13d
+    inc r14d
+    jmp .Lparse_loop
+
+.Lparse_final:
+    cmp r15d, r14d
+    je  .Lparse_done
+    lea rax,  [rip + line_off]
+    mov [rax + r13*4], r15d
+    lea rax,  [rip + line_len]
+    mov ecx,  r14d
+    sub ecx,  r15d
+    mov [rax + r13*4], ecx
+    inc r13d
+
+.Lparse_done:
+    mov r14d, 1
+
+.Lisort_outer:
+    cmp r14d, r13d
+    jge .Lisort_done
+    mov r15d, r14d
+
+.Lisort_inner:
+    test r15d, r15d
+    jz  .Lisort_next
+    lea rdi,  [r15 - 1]
+    mov rsi,  r15
+    call cmp_lines
+    test eax, eax
+    jle .Lisort_next
+    lea rdi,  [r15 - 1]
+    mov rsi,  r15
+    call swap_lines
+    dec r15d
+    jmp .Lisort_inner
+
+.Lisort_next:
+    inc r14d
+    jmp .Lisort_outer
+
+.Lisort_done:
+    xor r14d, r14d
+    xor r15d, r15d
+    lea rbx,  [rip + input_buf]
+    lea r12,  [rip + output_buf]
+
+.Lout_loop:
+    cmp r15d, r13d
+    jge .Lout_done
+    lea rax,  [rip + line_off]
+    mov r8d,  [rax + r15*4]
+    lea rax,  [rip + line_len]
+    mov r9d,  [rax + r15*4]
+    lea r10,  [rbx + r8]
+    xor ecx,  ecx
+
+.Lcopy_line:
+    cmp ecx,  r9d
+    jge .Lappend_nl
+    movzx eax, byte ptr [r10 + rcx]
+    mov byte ptr [r12 + r14], al
+    inc r14d
+    inc ecx
+    jmp .Lcopy_line
+
+.Lappend_nl:
+    mov byte ptr [r12 + r14], 0x0A
+    inc r14d
+    inc r15d
+    jmp .Lout_loop
+
+.Lout_done:
+    test r14d, r14d
+    jz  .Lexit
+    mov rax,  1
+    mov rdi,  1
+    mov rsi,  r12
+    mov edx,  r14d
+    syscall
+
+.Lexit:
+    mov rax,  60
+    xor rdi,  rdi
+    syscall

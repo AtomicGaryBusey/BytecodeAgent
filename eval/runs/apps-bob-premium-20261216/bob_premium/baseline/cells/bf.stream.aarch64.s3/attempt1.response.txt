@@ -1,0 +1,314 @@
+```asm
+    .globl _start
+    .text
+
+_start:
+    // Read all of stdin into input_buf, up to 65536 bytes
+    adrp    x19, input_buf
+    add     x19, x19, :lo12:input_buf
+    mov     x20, #0             // total bytes read
+
+read_loop:
+    mov     x8, #63             // read
+    mov     x0, #0              // fd = stdin
+    add     x1, x19, x20        // buf pointer
+    mov     x2, #65536
+    sub     x2, x2, x20         // remaining space
+    cbz     x2, read_done
+    svc     #0
+    cbz     x0, read_done
+    add     x20, x20, x0
+    b       read_loop
+
+read_done:
+    // x19 = input_buf, x20 = total bytes in input_buf
+    // Find first '!' to split program from bf-input
+    mov     x0, x19
+    mov     x1, x20
+    mov     x2, #0              // index
+find_bang:
+    cmp     x2, x1
+    b.ge    no_bang
+    ldrb    w3, [x0, x2]
+    cmp     w3, #0x21           // '!'
+    b.eq    found_bang
+    add     x2, x2, #1
+    b       find_bang
+
+found_bang:
+    // program is [input_buf .. input_buf+x2)
+    // bf-input is [input_buf+x2+1 .. input_buf+x20)
+    adrp    x21, bf_prog_len
+    add     x21, x21, :lo12:bf_prog_len
+    str     w2, [x21]           // store program length
+    // bf-input start index = x2+1
+    add     x3, x2, #1
+    adrp    x4, bf_input_start
+    add     x4, x4, :lo12:bf_input_start
+    str     w3, [x4]
+    // bf-input length = x20 - (x2+1)
+    sub     x5, x20, x3
+    adrp    x6, bf_input_len
+    add     x6, x6, :lo12:bf_input_len
+    str     w5, [x6]
+    b       setup_done
+
+no_bang:
+    // whole input is the program, bf-input is empty
+    adrp    x21, bf_prog_len
+    add     x21, x21, :lo12:bf_prog_len
+    str     w20, [x21]
+    adrp    x4, bf_input_start
+    add     x4, x4, :lo12:bf_input_start
+    str     w20, [x4]           // start = end (empty)
+    adrp    x6, bf_input_len
+    add     x6, x6, :lo12:bf_input_len
+    mov     w3, #0
+    str     w3, [x6]
+
+setup_done:
+    // Now validate brackets and build jump table
+    // jump_table[i] = target pc for '[' and ']' instructions
+    // We index by position in the BF program (not the raw input)
+    // First pass: build a compact array of BF commands from input_buf[0..prog_len)
+    // Actually, we'll validate on the raw program and use raw offsets.
+    // Load program length
+    adrp    x21, bf_prog_len
+    add     x21, x21, :lo12:bf_prog_len
+    ldr     w22, [x21]          // w22 = program length
+    // x19 = input_buf = program start
+
+    // Validate brackets using a stack
+    // stack_buf holds indices of unmatched '['
+    adrp    x23, stack_buf
+    add     x23, x23, :lo12:stack_buf
+    mov     x24, #0             // stack depth
+    mov     x25, #0             // program counter for validation
+
+    adrp    x26, jump_table
+    add     x26, x26, :lo12:jump_table
+
+validate_loop:
+    cmp     w25, w22
+    b.ge    validate_done
+    ldrb    w0, [x19, x25]
+    cmp     w0, #'['
+    b.eq    val_open
+    cmp     w0, #']'
+    b.eq    val_close
+    add     x25, x25, #1
+    b       validate_loop
+
+val_open:
+    // push x25 onto stack
+    cmp     x24, #1000
+    b.ge    exit_error          // nesting too deep (shouldn't happen per spec but be safe)
+    str     w25, [x23, x24, lsl #2]
+    add     x24, x24, #1
+    add     x25, x25, #1
+    b       validate_loop
+
+val_close:
+    cbz     x24, exit_error     // unmatched ']'
+    sub     x24, x24, #1
+    ldr     w0, [x23, x24, lsl #2]  // w0 = position of matching '['
+    // jump_table[pos_of_['] = pos_of_] + 1 (after ']')
+    // jump_table[pos_of_]] = pos_of_[ + 1 (after '[')
+    add     w1, w25, #1         // after ']'
+    str     w1, [x26, x0, lsl #2]   // jump_table[open] = after close
+    add     w2, w0, #1          // after '['
+    str     w2, [x26, x25, lsl #2]  // jump_table[close] = after open
+    add     x25, x25, #1
+    b       validate_loop
+
+validate_done:
+    cbnz    x24, exit_error     // unmatched '['
+
+    // Now run the BF program
+    // Registers:
+    //   x19 = input_buf (program base)
+    //   x22 = program length
+    //   x26 = jump_table base
+    //   x27 = tape pointer (index into tape)
+    //   x28 = program counter
+
+    adrp    x27, tape
+    add     x27, x27, :lo12:tape   // x27 = tape base
+    mov     x28, #0                 // pc = 0
+    // bf-input cursor
+    adrp    x0, bf_input_start
+    add     x0, x0, :lo12:bf_input_start
+    ldr     w9, [x0]            // bf_input cursor (index into input_buf)
+    adrp    x0, bf_input_len
+    add     x0, x0, :lo12:bf_input_len
+    ldr     w10, [x0]           // bf_input length
+    // x9 = current bf-input index, x10 = bf-input length
+    // output buffer
+    adrp    x11, out_buf
+    add     x11, x11, :lo12:out_buf
+    mov     x12, #0             // out_buf index
+
+run_loop:
+    cmp     w28, w22
+    b.ge    run_done
+    ldrb    w0, [x19, x28]
+    cmp     w0, #'>'
+    b.eq    cmd_gt
+    cmp     w0, #'<'
+    b.eq    cmd_lt
+    cmp     w0, #'+'
+    b.eq    cmd_plus
+    cmp     w0, #'-'
+    b.eq    cmd_minus
+    cmp     w0, #'.'
+    b.eq    cmd_dot
+    cmp     w0, #','
+    b.eq    cmd_comma
+    cmp     w0, #'['
+    b.eq    cmd_lbracket
+    cmp     w0, #']'
+    b.eq    cmd_rbracket
+    // ignore other chars
+    add     x28, x28, #1
+    b       run_loop
+
+cmd_gt:
+    add     x27, x27, #1
+    add     x28, x28, #1
+    b       run_loop
+
+cmd_lt:
+    sub     x27, x27, #1
+    add     x28, x28, #1
+    b       run_loop
+
+cmd_plus:
+    ldrb    w1, [x27]
+    add     w1, w1, #1
+    and     w1, w1, #0xFF
+    strb    w1, [x27]
+    add     x28, x28, #1
+    b       run_loop
+
+cmd_minus:
+    ldrb    w1, [x27]
+    sub     w1, w1, #1
+    and     w1, w1, #0xFF
+    strb    w1, [x27]
+    add     x28, x28, #1
+    b       run_loop
+
+cmd_dot:
+    ldrb    w1, [x27]
+    strb    w1, [x11, x12]
+    add     x12, x12, #1
+    cmp     x12, #256
+    b.lt    dot_no_flush
+    // flush output buffer
+    bl      flush_output
+dot_no_flush:
+    add     x28, x28, #1
+    b       run_loop
+
+cmd_comma:
+    cbz     w10, comma_zero
+    ldrb    w1, [x19, x9]       // read from bf-input (which is in input_buf at offset x9)
+    strb    w1, [x27]
+    add     x9, x9, #1
+    sub     w10, w10, #1
+    add     x28, x28, #1
+    b       run_loop
+comma_zero:
+    strb    wzr, [x27]
+    add     x28, x28, #1
+    b       run_loop
+
+cmd_lbracket:
+    ldrb    w1, [x27]
+    cbnz    w1, lbracket_nonzero
+    // cell == 0: jump to after matching ']'
+    ldr     w28, [x26, x28, lsl #2]
+    b       run_loop
+lbracket_nonzero:
+    add     x28, x28, #1
+    b       run_loop
+
+cmd_rbracket:
+    ldrb    w1, [x27]
+    cbz     w1, rbracket_zero
+    // cell != 0: jump back to after matching '['
+    ldr     w28, [x26, x28, lsl #2]
+    b       run_loop
+rbracket_zero:
+    add     x28, x28, #1
+    b       run_loop
+
+run_done:
+    // flush remaining output
+    cbz     x12, no_flush_final
+    bl      flush_output
+no_flush_final:
+    // exit 0
+    mov     x8, #93
+    mov     x0, #0
+    svc     #0
+
+exit_error:
+    // flush nothing (print nothing), exit 1
+    mov     x8, #93
+    mov     x0, #1
+    svc     #0
+
+// flush_output: write out_buf[0..x12) to stdout, reset x12=0
+// clobbers x0,x1,x2,x8; preserves everything else via caller convention
+// Called with bl, so x30 is set; but we need to save x30 since we svc
+flush_output:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    cbz     x12, flush_ret
+    mov     x8, #64
+    mov     x0, #1
+    mov     x1, x11
+    mov     x2, x12
+    svc     #0
+    mov     x12, #0
+flush_ret:
+    ldp     x29, x30, [sp], #16
+    ret
+
+    .section .rodata
+    // nothing needed
+
+    .bss
+    .align 4
+input_buf:
+    .zero 65536
+
+    .align 4
+tape:
+    .zero 30000
+
+    .align 4
+jump_table:
+    .zero 262144            // 65536 * 4 bytes
+
+    .align 4
+stack_buf:
+    .zero 4000              // 1000 * 4 bytes
+
+    .align 4
+out_buf:
+    .zero 65536
+
+    .align 4
+bf_prog_len:
+    .zero 4
+
+    .align 4
+bf_input_start:
+    .zero 4
+
+    .align 4
+bf_input_len:
+    .zero 4
+```

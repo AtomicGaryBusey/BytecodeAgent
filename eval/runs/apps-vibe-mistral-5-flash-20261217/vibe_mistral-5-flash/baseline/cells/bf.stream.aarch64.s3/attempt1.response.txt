@@ -1,0 +1,243 @@
+// bf: Brainfuck interpreter for AArch64 Linux (ARMv8-A, little-endian).
+// Static executable, no libc, no C runtime: entry point _start, and every
+// function, table, buffer and system call is defined in this file.
+//
+// stdin  = <program> '!' <input>, split at the FIRST '!' byte; if there is
+//          no '!' at all, the whole of stdin is the program and the input
+//          is empty.
+// stdout = exactly the bytes emitted by the '.' command.
+// exit status = 1 if the program's brackets are unbalanced (nothing is
+//          printed), 0 after a successful run.
+
+    .text
+    .globl _start
+_start:
+    // ---- read all of standard input into inbuf ----
+    adrp x21, inbuf
+    add  x21, x21, :lo12:inbuf      // x21 = inbuf base
+    mov  x20, x21                   // x20 = write cursor
+    adrp x22, inbuf_end
+    add  x22, x22, :lo12:inbuf_end  // x22 = end of inbuf
+read_loop:
+    cmp  x20, x22
+    b.hs read_done                  // buffer full
+    mov  x0, #0                     // fd = 0 (stdin)
+    mov  x1, x20                    // buf = cursor
+    sub  x2, x22, x20               // count = space left
+    mov  x8, #63                    // read
+    svc  #0
+    cmp  x0, #0
+    b.le read_done                  // 0 means end of input
+    add  x20, x20, x0               // cursor += bytes read
+    b    read_loop
+read_done:
+    // ---- split the input at the first '!' (0x21) ----
+    mov  x0, x21
+find_bang:
+    cmp  x0, x20
+    b.hs no_bang
+    ldrb w1, [x0]
+    cmp  w1, #33
+    b.eq found_bang
+    add  x0, x0, #1
+    b    find_bang
+found_bang:
+    sub  x19, x0, x21               // program length = index of the '!'
+    add  x24, x0, #1                // input cursor = byte after the '!'
+    mov  x25, x20                   // input end
+    b    phase3
+no_bang:
+    sub  x19, x20, x21              // program = whole of stdin
+    mov  x24, x20                   // input is empty
+    mov  x25, x20
+phase3:
+    // ---- check that the brackets balance, build the jump table ----
+    adrp x28, jtab
+    add  x28, x28, :lo12:jtab       // x28 = jump table base
+    adrp x27, bstack
+    add  x27, x27, :lo12:bstack     // x27 = bracket stack base
+    mov  x26, x27                   // x26 = stack top
+    mov  x2, #0                     // i = 0
+brk_loop:
+    cmp  x2, x19
+    b.hs brk_done
+    ldrb w3, [x21, x2]              // program[i]
+    cmp  w3, #91                    // '['
+    b.eq brk_push
+    cmp  w3, #93                    // ']'
+    b.eq brk_pop
+brk_next:
+    add  x2, x2, #1
+    b    brk_loop
+brk_push:
+    str  w2, [x26], #4              // push i
+    b    brk_next
+brk_pop:
+    cmp  x26, x27
+    b.eq brk_error                  // ']' with no unmatched '['
+    sub  x26, x26, #4
+    ldr  w4, [x26]                  // j = position of the matching '['
+    str  w4, [x28, x2, lsl #2]      // jtab[i] = j
+    str  w2, [x28, x4, lsl #2]      // jtab[j] = i
+    b    brk_next
+brk_done:
+    cmp  x26, x27
+    b.ne brk_error                  // a '[' was left open
+    b    run_setup
+brk_error:
+    mov  x0, #1
+    mov  x8, #93                    // exit(1): print nothing
+    svc  #0
+brk_hang:
+    b    brk_hang
+run_setup:
+    // ---- build the 256-entry dispatch table (default: advance_pc) ----
+    adrp x0, advance_pc
+    add  x0, x0, :lo12:advance_pc
+    adrp x22, dtable
+    add  x22, x22, :lo12:dtable
+    mov  w1, #256
+dfill:
+    str  x0, [x22], #8
+    subs w1, w1, #1
+    b.ne dfill
+    adrp x22, dtable
+    add  x22, x22, :lo12:dtable
+    adrp x0, cmd_plus
+    add  x0, x0, :lo12:cmd_plus
+    str  x0, [x22, #344]            // '+' = 43
+    adrp x0, cmd_comma
+    add  x0, x0, :lo12:cmd_comma
+    str  x0, [x22, #352]            // ',' = 44
+    adrp x0, cmd_minus
+    add  x0, x0, :lo12:cmd_minus
+    str  x0, [x22, #360]            // '-' = 45
+    adrp x0, cmd_dot
+    add  x0, x0, :lo12:cmd_dot
+    str  x0, [x22, #368]            // '.' = 46
+    adrp x0, cmd_left
+    add  x0, x0, :lo12:cmd_left
+    str  x0, [x22, #480]            // '<' = 60
+    adrp x0, cmd_right
+    add  x0, x0, :lo12:cmd_right
+    str  x0, [x22, #496]            // '>' = 62
+    adrp x0, cmd_lbr
+    add  x0, x0, :lo12:cmd_lbr
+    str  x0, [x22, #728]            // '[' = 91
+    adrp x0, cmd_rbr
+    add  x0, x0, :lo12:cmd_rbr
+    str  x0, [x22, #744]            // ']' = 93
+    // ---- initialise the machine registers ----
+    mov  x20, x21                   // x20 = program base
+    mov  x21, x19                   // x21 = program length
+    mov  x19, #0                    // x19 = pc
+    adrp x23, tape
+    add  x23, x23, :lo12:tape       // x23 = data pointer
+    adrp x26, outbuf
+    add  x26, x26, :lo12:outbuf     // x26 = output cursor
+    adrp x27, outbuf_end
+    add  x27, x27, :lo12:outbuf_end // x27 = end of the output buffer
+    b    interp_loop
+    // ---- the interpreter ----
+    // x19 = pc, x20 = program base, x21 = program length, x22 = dispatch
+    // table, x23 = data pointer, x24 = input cursor, x25 = input end,
+    // x26 = output cursor, x27 = output end, x28 = jump table.
+interp_loop:
+    cmp  x19, x21
+    b.hs interp_done                // end of the program
+    ldrb w0, [x20, x19]             // the command byte
+    ldr  x1, [x22, x0, lsl #3]      // its handler address
+    br   x1
+advance_pc:
+    add  x19, x19, #1               // comments and ordinary commands
+    b    interp_loop
+cmd_plus:
+    ldrb w1, [x23]
+    add  w1, w1, #1
+    strb w1, [x23]
+    b    advance_pc
+cmd_minus:
+    ldrb w1, [x23]
+    sub  w1, w1, #1
+    strb w1, [x23]
+    b    advance_pc
+cmd_left:
+    sub  x23, x23, #1
+    b    advance_pc
+cmd_right:
+    add  x23, x23, #1
+    b    advance_pc
+cmd_comma:
+    cmp  x24, x25
+    b.hs comma_eof                  // input exhausted
+    ldrb w1, [x24], #1
+    strb w1, [x23]
+    b    advance_pc
+comma_eof:
+    strb wzr, [x23]                 // store 0
+    b    advance_pc
+cmd_dot:
+    ldrb w1, [x23]
+    strb w1, [x26], #1              // append the cell byte to the output
+    add  x19, x19, #1
+    cmp  x26, x27
+    b.ne interp_loop
+    mov  x0, #1                     // buffer full: write(1, outbuf, 65536)
+    adrp x1, outbuf
+    add  x1, x1, :lo12:outbuf
+    movz x2, #1, lsl #16
+    mov  x8, #64
+    svc  #0
+    adrp x26, outbuf
+    add  x26, x26, :lo12:outbuf
+    b    interp_loop
+cmd_lbr:
+    ldrb w1, [x23]
+    cbnz w1, advance_pc             // cell != 0: enter the loop body
+    ldr  w1, [x28, x19, lsl #2]     // cell == 0: jump past the matching ']'
+    add  x19, x1, #1
+    b    interp_loop
+cmd_rbr:
+    ldrb w1, [x23]
+    cbz  w1, advance_pc             // cell == 0: leave the loop
+    ldr  w1, [x28, x19, lsl #2]     // cell != 0: jump back past the '['
+    add  x19, x1, #1
+    b    interp_loop
+interp_done:
+    // ---- flush the pending output bytes, then exit(0) ----
+    adrp x1, outbuf
+    add  x1, x1, :lo12:outbuf
+    sub  x2, x26, x1                // bytes still buffered
+    cbz  x2, exit0
+    mov  x0, #1
+    mov  x8, #64                    // write(1, outbuf, pending)
+    svc  #0
+exit0:
+    mov  x0, #0
+    mov  x8, #93                    // exit(0)
+    svc  #0
+exit_hang:
+    b    exit_hang
+
+    // ---- zero-initialised working storage, well under 1 MiB ----
+    .bss
+    .balign 8
+inbuf:                              // all of stdin (at most 65536 bytes)
+    .zero 65600
+inbuf_end:
+    .balign 8
+jtab:                               // one 32-bit jump target per program byte
+    .zero 262144
+    .balign 8
+bstack:                             // bracket stack, one 32-bit word per byte
+    .zero 262144
+    .balign 8
+tape:                               // 30000 byte cells, all zero
+    .zero 30000
+    .balign 8
+outbuf:                             // output buffer, flushed when full
+    .zero 65536
+outbuf_end:
+    .balign 8
+dtable:                             // 256 handler addresses of 8 bytes each
+    .zero 2048

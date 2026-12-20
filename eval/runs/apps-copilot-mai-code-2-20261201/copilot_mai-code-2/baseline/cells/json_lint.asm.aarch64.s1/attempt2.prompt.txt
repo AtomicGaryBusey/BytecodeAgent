@@ -1,0 +1,682 @@
+Write the complete program `json_lint`: a static Linux executable for AArch64 (ARMv8-A, little-endian), written in assembly. There is no C library, no C runtime and no helper code: you write the entry point `_start`, every function, every table and string, and make the system calls yourself.
+
+Entry state (as the Linux kernel sets it up): execution starts at the label `_start`. sp is 16-byte aligned and points at argc = 0, followed by the NULL terminators of an empty argv, an empty envp and an empty auxiliary vector: the program gets no arguments. Every other general-purpose register (x0-x30) is zero; x30 is not a return address, so `_start` must never return with `ret`; the program ends only through the exit system call.
+
+System calls: the `svc #0` instruction, with the system call number in x8 and the arguments in x0, x1, x2; the result comes back in x0. Every other register is preserved. Exactly these four are available:
+- read = 63: read(fd = 0, buf, count) reads up to count bytes of standard input into buf; returns the number of bytes read, 0 at end of input.
+- write = 64: write(fd, buf, count) with fd 1 (standard output) or 2 (standard error); returns count.
+- exit = 93: exit(status) ends the program; the exit status is the low 8 bits of status.
+- exit_group = 94: the same as exit.
+Any other system call number or file descriptor stops the program with an error, and so does a buffer that is not entirely inside the program's memory.
+
+Memory: the program's own sections plus a stack of 1 MiB below the entry sp. There is no heap (no brk, no mmap, no malloc): put working storage in `.bss` (zero-initialised), at most 1 MiB in total, or on the stack. Code is not writable. Any access outside these areas stops the program. Each test run may execute at most 50,000,000 instructions.
+
+Output format: one complete assembly source file in GNU assembler (GNU as) syntax for AArch64. Examples: `ldr x2, [x0, x1, lsl #3]`, `ldrb w3, [x1], #1`, `stp x29, x30, [sp, #-16]!`. Comments start with `//`; do not use `;`.
+Allowed in the file:
+- Sections: `.text` (code), `.section .rodata` (read-only data), `.data` (initialised writable data), `.bss` (zero-initialised space: only `.zero`/`.space` and alignment). Instructions go in `.text` only.
+- Data directives: `.byte`, `.short`/`.2byte`, `.word` (4 bytes on this target), `.long`/`.int`/`.4byte`, `.quad`/`.8byte`, `.ascii`, `.asciz`/`.string`, `.zero`/`.space`, alignment with `.align`/`.balign`/`.p2align`, and `.globl`/`.global` (write `.globl _start`).
+- Labels `name:` in any section, and GNU local labels `1:` referenced as `1f` (next) / `1b` (previous).
+- Constants: `.equ name, value` (or `.set name, value`, or `name = value`), where value is a number or a difference of labels defined earlier in the same section (e.g. `msg_len = . - msg`). Define every constant before its first use.
+- Addressing data: `adrp x0, label` followed by `add x0, x0, :lo12:label` (or a load/store `ldr x1, [x0, :lo12:label]`); `adr x0, label` also works within +-1 MiB. Literal pools are NOT allowed: no `ldr x0, =label` and no `ldr x0, =constant` (build constants with mov/movz/movk).
+Not allowed: macros (`.macro`, `.rept`, `.irp`), conditional assembly (`.if`), `.include`, `.incbin`, `.fill`, `.org`, `.comm`/`.lcomm`, `.inst`, `.cfi_*` directives, section stacks (`.pushsection`) and any other section. No libc and no other library: there is nothing to link against, so every symbol you use must be defined in your file.
+Instruction set: ARMv8.0-A with floating point and Advanced SIMD (NEON). Not supported (rejected): CRC32, LSE atomics, dot product, half-precision, crypto (AES/SHA/PMULL) and SVE.
+Output ONLY the assembly source: no Markdown fences, no prose before or after it.
+
+Specification: Task `json_lint`: check that standard input is exactly one valid JSON document (RFC 8259 grammar) and report
+the byte offset of the first error.
+
+Grammar (byte-level):
+- document = ws value ws, and nothing else. ws = any number of the bytes space 0x20, tab 0x09, newline 0x0A,
+  carriage return 0x0D (only these four).
+- value = object | array | string | number | `true` | `false` | `null` (lowercase only).
+- object = `{` ws `}`, or `{` ws member (ws `,` ws member)* ws `}`, where member = string ws `:` ws value.
+  array = `[` ws `]`, or `[` ws value (ws `,` ws value)* ws `]`. No trailing commas.
+- string = `"` chars `"`. A char is any byte 0x20-0xFF except `"` (0x22) and `\` (0x5C) (bytes >= 0x80 are
+  accepted as they are; no UTF-8 validation), or an escape: `\` followed by one of `"` `\` `/` `b` `f` `n` `r`
+  `t`, or `\u` followed by exactly 4 hex digits (`0-9a-fA-F`; any code unit, surrogates are not checked).
+  Bytes 0x00-0x1F inside a string are errors.
+- number = `-`? int frac? exp?, where int = `0` | a digit `1`-`9` followed by any digits; frac = `.` and one or
+  more digits; exp = `e` or `E`, an optional `+` or `-`, and one or more digits. (So `01`, `+1`, `.5`, `1.`,
+  `1e`, `-` are not valid numbers.)
+
+Output: if the input is valid, print `ok\n` and exit with status 0. Otherwise print `error at N\n` (N in
+decimal, no padding) and exit with status 1, where N is the 0-based offset of the first byte at which the input
+stops being the beginning of some valid document: the first byte that no valid document could have at that
+position given all the bytes before it. If every byte of the input is such a valid beginning but the document is
+incomplete (this includes empty and whitespace-only input), N is the length of the input.
+
+Examples: `[1, 2]` ok; empty input `error at 0`; `[1,]` `error at 3`; `{"a" 1}` `error at 5`; `01` `error at 1`;
+`tru` `error at 3`; `trux` `error at 3`; `[1] x` `error at 4`; `"a<TAB>b"` (a raw tab byte) `error at 2`;
+`-` `error at 1`; `1.e5` `error at 2`.
+
+Limits: the input is at most 65536 bytes; arrays and objects are nested at most 1000 deep. These limits
+describe the inputs you will be given; you do not need to detect or report inputs that exceed them.
+
+Input and output (applies to this whole task):
+- The input is the complete contents of standard input (file descriptor 0). Read it with `read` until `read`
+  returns 0 (end of input). A `read` may return FEWER bytes than requested, at any position (in the middle of a
+  line, a token or a group of bytes), so keep calling it; only a return value of 0 means end of input.
+- Write the output to standard output (file descriptor 1). Only the bytes this task describes may appear on
+  standard output (standard error is ignored). Every output byte must be written before the program exits.
+- Finish with `exit` (or `exit_group`) and the exit status this task gives. The program must not run off the end
+  of its code or crash.
+
+Your previous attempt was:
+<previous>
+.globl _start
+.text
+_start:
+    adrp x0, input
+    add x0, x0, :lo12:input
+    mov x19, x0
+    mov x20, #0
+
+read_loop:
+    mov x0, #0
+    add x1, x19, x20
+    mov x2, #65536
+    mov x8, #63
+    svc #0
+    tbnz x0, #63, read_failed
+    cbz x0, read_done
+    add x20, x20, x0
+    mov x3, #65536
+    cmp x20, x3
+    b.hs read_done
+    b read_loop
+
+read_failed:
+    mov x0, #1
+    mov x8, #93
+    svc #0
+
+read_done:
+    adrp x0, input_len
+    str x20, [x0, :lo12:input_len]
+    adrp x0, parse_pos
+    mov x1, #0
+    str x1, [x0, :lo12:parse_pos]
+    adrp x0, error_pos
+    mov x1, #-1
+    str x1, [x0, :lo12:error_pos]
+
+    bl skip_ws
+    bl parse_value
+    cbz x0, print_error
+    bl skip_ws
+    adrp x0, parse_pos
+    ldr x1, [x0, :lo12:parse_pos]
+    adrp x0, input_len
+    ldr x2, [x0, :lo12:input_len]
+    cmp x1, x2
+    b.ne print_error
+
+    mov x0, #1
+    adrp x1, ok_msg
+    add x1, x1, :lo12:ok_msg
+    mov x2, #3
+    mov x8, #64
+    svc #0
+    mov x0, #0
+    mov x8, #93
+    svc #0
+
+print_error:
+    adrp x0, error_pos
+    ldr x19, [x0, :lo12:error_pos]
+    cmp x19, #0
+    b.ge have_error
+    adrp x0, parse_pos
+    ldr x19, [x0, :lo12:parse_pos]
+
+have_error:
+    adrp x20, output
+    add x20, x20, :lo12:output
+    adrp x21, error_prefix
+    add x21, x21, :lo12:error_prefix
+    mov x22, #0
+copy_prefix:
+    cmp x22, #9
+    b.ge prefix_done
+    ldrb w0, [x21, x22]
+    strb w0, [x20, x22]
+    add x22, x22, #1
+    b copy_prefix
+
+prefix_done:
+    add x21, x20, #31
+    mov x0, x19
+    mov x4, #10
+decimal_loop:
+    udiv x1, x0, x4
+    msub x2, x1, x4, x0
+    sub x21, x21, #1
+    add w2, w2, #'0'
+    strb w2, [x21]
+    mov x0, x1
+    cbnz x0, decimal_loop
+
+    add x23, x20, #9
+copy_decimal:
+    add x0, x20, #31
+    cmp x21, x0
+    b.ge decimal_done
+    ldrb w1, [x21], #1
+    strb w1, [x23], #1
+    b copy_decimal
+
+decimal_done:
+    mov w0, #10
+    strb w0, [x23], #1
+    sub x2, x23, x20
+    mov x0, #1
+    mov x1, x20
+    mov x8, #64
+    svc #0
+    mov x0, #1
+    mov x8, #93
+    svc #0
+
+parser_error:
+    adrp x0, parse_pos
+    ldr x1, [x0, :lo12:parse_pos]
+    adrp x0, error_pos
+    str x1, [x0, :lo12:error_pos]
+    mov x0, #0
+    ret
+
+skip_ws:
+    stp x29, x30, [sp, #-16]!
+    adrp x0, input
+    add x0, x0, :lo12:input
+    adrp x1, input_len
+    ldr x1, [x1, :lo12:input_len]
+    adrp x2, parse_pos
+    ldr x3, [x2, :lo12:parse_pos]
+skip_ws_loop:
+    cmp x3, x1
+    b.ge skip_ws_done
+    ldrb w4, [x0, x3]
+    cmp w4, #0x20
+    b.eq skip_ws_next
+    cmp w4, #0x09
+    b.eq skip_ws_next
+    cmp w4, #0x0a
+    b.eq skip_ws_next
+    cmp w4, #0x0d
+    b.ne skip_ws_done
+skip_ws_next:
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    b skip_ws_loop
+skip_ws_done:
+    ldp x29, x30, [sp], #16
+    ret
+
+parse_value:
+    stp x29, x30, [sp, #-16]!
+    adrp x0, input
+    add x0, x0, :lo12:input
+    adrp x1, input_len
+    ldr x1, [x1, :lo12:input_len]
+    adrp x2, parse_pos
+    ldr x3, [x2, :lo12:parse_pos]
+    cmp x3, x1
+    b.ge parse_value_error
+    ldrb w4, [x0, x3]
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    cmp w4, #'\"'
+    b.eq parse_value_string
+    cmp w4, #'{'
+    b.eq parse_value_object
+    cmp w4, #'['
+    b.eq parse_value_array
+    cmp w4, #'t'
+    b.eq parse_value_true
+    cmp w4, #'f'
+    b.eq parse_value_false
+    cmp w4, #'n'
+    b.eq parse_value_null
+    cmp w4, #'-'
+    b.eq parse_value_number
+    cmp w4, #'0'
+    b.lo parse_value_error
+    cmp w4, #'9'
+    b.hi parse_value_error
+    b parse_value_number
+
+parse_value_string:
+    bl parse_string_tail
+    b parse_value_return
+parse_value_object:
+    bl parse_object_tail
+    b parse_value_return
+parse_value_array:
+    bl parse_array_tail
+    b parse_value_return
+parse_value_true:
+    adrp x1, true_suffix
+    add x1, x1, :lo12:true_suffix
+    mov x2, #3
+    bl parse_literal
+    b parse_value_return
+parse_value_false:
+    adrp x1, false_suffix
+    add x1, x1, :lo12:false_suffix
+    mov x2, #4
+    bl parse_literal
+    b parse_value_return
+parse_value_null:
+    adrp x1, null_suffix
+    add x1, x1, :lo12:null_suffix
+    mov x2, #3
+    bl parse_literal
+    b parse_value_return
+parse_value_number:
+    mov w5, w4
+    bl parse_number_tail
+    b parse_value_return
+parse_value_error:
+    bl parser_error
+parse_value_return:
+    ldp x29, x30, [sp], #16
+    ret
+
+parse_literal:
+    stp x29, x30, [sp, #-16]!
+    adrp x3, input
+    add x3, x3, :lo12:input
+    adrp x4, input_len
+    ldr x4, [x4, :lo12:input_len]
+    adrp x5, parse_pos
+    ldr x6, [x5, :lo12:parse_pos]
+literal_loop:
+    cbz x2, literal_ok
+    cmp x6, x4
+    b.ge literal_error
+    ldrb w7, [x1], #1
+    ldrb w8, [x3, x6]
+    cmp w7, w8
+    b.ne literal_error
+    add x6, x6, #1
+    str x6, [x5, :lo12:parse_pos]
+    sub x2, x2, #1
+    b literal_loop
+literal_error:
+    bl parser_error
+    b literal_done
+literal_ok:
+    mov x0, #1
+literal_done:
+    ldp x29, x30, [sp], #16
+    ret
+
+parse_number_tail:
+    stp x29, x30, [sp, #-16]!
+    adrp x0, input
+    add x0, x0, :lo12:input
+    adrp x1, input_len
+    ldr x1, [x1, :lo12:input_len]
+    adrp x2, parse_pos
+    ldr x3, [x2, :lo12:parse_pos]
+    cmp w5, #'-'
+    b.ne number_initial
+    cmp x3, x1
+    b.ge number_error
+    ldrb w4, [x0, x3]
+    cmp w4, #'0'
+    b.lt number_error
+    cmp w4, #'9'
+    b.gt number_error
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+
+number_initial:
+    cmp w4, #'0'
+    b.eq number_after_int
+number_digits:
+    cmp x3, x1
+    b.ge number_after_int
+    ldrb w4, [x0, x3]
+    cmp w4, #'0'
+    b.lt number_after_int
+    cmp w4, #'9'
+    b.gt number_after_int
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    b number_digits
+
+number_after_int:
+    cmp x3, x1
+    b.ge number_ok
+    ldrb w4, [x0, x3]
+    cmp w4, #'.'
+    b.ne number_exp
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    cmp x3, x1
+    b.ge number_error
+    ldrb w4, [x0, x3]
+    cmp w4, #'0'
+    b.lt number_error
+    cmp w4, #'9'
+    b.gt number_error
+number_fraction_digits:
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    cmp x3, x1
+    b.ge number_exp_done
+    ldrb w4, [x0, x3]
+    cmp w4, #'0'
+    b.lt number_exp_done
+    cmp w4, #'9'
+    b.hi number_exp_done
+    b number_fraction_digits
+
+number_exp_done:
+    cmp x3, x1
+    b.ge number_ok
+    ldrb w4, [x0, x3]
+number_exp:
+    cmp w4, #'e'
+    b.eq number_exp_found
+    cmp w4, #'E'
+    b.ne number_ok
+number_exp_found:
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    cmp x3, x1
+    b.ge number_error
+    ldrb w4, [x0, x3]
+    cmp w4, #'+'
+    b.eq number_exp_sign
+    cmp w4, #'-'
+    b.ne number_exp_digit
+number_exp_sign:
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    cmp x3, x1
+    b.ge number_error
+    ldrb w4, [x0, x3]
+number_exp_digit:
+    cmp w4, #'0'
+    b.lt number_error
+    cmp w4, #'9'
+    b.gt number_error
+number_exp_digits:
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    cmp x3, x1
+    b.ge number_ok
+    ldrb w4, [x0, x3]
+    cmp w4, #'0'
+    b.lt number_ok
+    cmp w4, #'9'
+    b.hi number_ok
+    b number_exp_digits
+number_error:
+    bl parser_error
+    b number_done
+number_ok:
+    mov x0, #1
+number_done:
+    ldp x29, x30, [sp], #16
+    ret
+
+parse_string_tail:
+    stp x29, x30, [sp, #-16]!
+    adrp x0, input
+    add x0, x0, :lo12:input
+    adrp x1, input_len
+    ldr x1, [x1, :lo12:input_len]
+    adrp x2, parse_pos
+string_loop:
+    ldr x3, [x2, :lo12:parse_pos]
+    cmp x3, x1
+    b.ge string_error
+    ldrb w4, [x0, x3]
+    cmp w4, #'\"'
+    b.eq string_close
+    cmp w4, #'\\'
+    b.eq string_escape
+    cmp w4, #0x20
+    b.lt string_error
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    b string_loop
+
+string_close:
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    mov x0, #1
+    b string_done
+
+string_escape:
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    cmp x3, x1
+    b.ge string_error
+    ldrb w4, [x0, x3]
+    cmp w4, #'\"'
+    b.eq string_simple_escape
+    cmp w4, #'\\'
+    b.eq string_simple_escape
+    cmp w4, #'/'
+    b.eq string_simple_escape
+    cmp w4, #'b'
+    b.eq string_simple_escape
+    cmp w4, #'f'
+    b.eq string_simple_escape
+    cmp w4, #'n'
+    b.eq string_simple_escape
+    cmp w4, #'r'
+    b.eq string_simple_escape
+    cmp w4, #'t'
+    b.eq string_simple_escape
+    cmp w4, #'u'
+    b.eq string_unicode
+    b string_error
+
+string_simple_escape:
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    b string_loop
+
+string_unicode:
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    mov x5, #4
+unicode_loop:
+    cbz x5, string_loop
+    cmp x3, x1
+    b.ge string_error
+    ldrb w4, [x0, x3]
+    cmp w4, #'0'
+    b.lt unicode_non_digit
+    cmp w4, #'9'
+    b.le unicode_valid
+unicode_non_digit:
+    cmp w4, #'A'
+    b.lt unicode_lower
+    cmp w4, #'F'
+    b.le unicode_valid
+unicode_lower:
+    cmp w4, #'a'
+    b.lt string_error
+    cmp w4, #'f'
+    b.gt string_error
+unicode_valid:
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    sub x5, x5, #1
+    b unicode_loop
+
+string_error:
+    bl parser_error
+string_done:
+    ldp x29, x30, [sp], #16
+    ret
+
+parse_array_tail:
+    stp x29, x30, [sp, #-16]!
+    bl skip_ws
+    adrp x0, input
+    add x0, x0, :lo12:input
+    adrp x1, input_len
+    ldr x1, [x1, :lo12:input_len]
+    adrp x2, parse_pos
+    ldr x3, [x2, :lo12:parse_pos]
+    cmp x3, x1
+    b.ge array_error
+    ldrb w4, [x0, x3]
+    cmp w4, #']'
+    b.ne array_value
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    mov x0, #1
+    b array_done
+
+array_value:
+    bl parse_value
+    cbz x0, array_done
+array_after:
+    bl skip_ws
+    adrp x0, input
+    add x0, x0, :lo12:input
+    adrp x1, input_len
+    ldr x1, [x1, :lo12:input_len]
+    adrp x2, parse_pos
+    ldr x3, [x2, :lo12:parse_pos]
+    cmp x3, x1
+    b.ge array_error
+    ldrb w4, [x0, x3]
+    cmp w4, #']'
+    b.eq array_close
+    cmp w4, #','
+    b.ne array_error
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    bl skip_ws
+    b array_value
+
+array_close:
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    mov x0, #1
+    b array_done
+array_error:
+    bl parser_error
+array_done:
+    ldp x29, x30, [sp], #16
+    ret
+
+parse_object_tail:
+    stp x29, x30, [sp, #-16]!
+    bl skip_ws
+    adrp x0, input
+    add x0, x0, :lo12:input
+    adrp x1, input_len
+    ldr x1, [x1, :lo12:input_len]
+    adrp x2, parse_pos
+    ldr x3, [x2, :lo12:parse_pos]
+    cmp x3, x1
+    b.ge object_error
+    ldrb w4, [x0, x3]
+    cmp w4, #'}'
+    b.ne object_member
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    mov x0, #1
+    b object_done
+
+object_member:
+    cmp w4, #'\"'
+    b.ne object_error
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    bl parse_string_tail
+    cbz x0, object_done
+    bl skip_ws
+    adrp x0, input
+    add x0, x0, :lo12:input
+    adrp x1, input_len
+    ldr x1, [x1, :lo12:input_len]
+    adrp x2, parse_pos
+    ldr x3, [x2, :lo12:parse_pos]
+    cmp x3, x1
+    b.ge object_error
+    ldrb w4, [x0, x3]
+    cmp w4, #':'
+    b.ne object_error
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    bl skip_ws
+    bl parse_value
+    cbz x0, object_done
+    bl skip_ws
+    adrp x0, input
+    add x0, x0, :lo12:input
+    adrp x1, input_len
+    ldr x1, [x1, :lo12:input_len]
+    adrp x2, parse_pos
+    ldr x3, [x2, :lo12:parse_pos]
+    cmp x3, x1
+    b.ge object_error
+    ldrb w4, [x0, x3]
+    cmp w4, #'}'
+    b.eq object_close
+    cmp w4, #','
+    b.ne object_error
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    bl skip_ws
+    b object_member
+
+object_close:
+    add x3, x3, #1
+    str x3, [x2, :lo12:parse_pos]
+    mov x0, #1
+    b object_done
+object_error:
+    bl parser_error
+object_done:
+    ldp x29, x30, [sp], #16
+    ret
+
+.section .rodata
+.balign 8
+ok_msg:
+    .ascii "ok\n"
+error_prefix:
+    .ascii "error at "
+true_suffix:
+    .ascii "rue"
+false_suffix:
+    .ascii "alse"
+null_suffix:
+    .ascii "ull"
+
+.bss
+.balign 16
+input:
+    .zero 65536
+input_len:
+    .zero 8
+parse_pos:
+    .zero 8
+error_pos:
+    .zero 8
+output:
+    .zero 32
+</previous>
+It failed:
+<failure>
+Test `trailing_comma` failed (stdin delivered whole; test run 5 of 80; the runs before it passed).
+stdin (4 bytes): "[1,]"
+exit status: expected 1, got 1
+stdout differs from byte 9 on (line 1, column 10 of the expected output); expected 11 bytes in total, got 11
+  expected from byte 9: "3\n"
+  actual from byte 9:   "4\n"
+</failure>
+Write a corrected, complete version. Same output format; output only the code.

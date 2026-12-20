@@ -1,0 +1,1010 @@
+Implement the function `int64_t mp_mul(const uint64_t *a, int64_t na, const uint64_t *b, int64_t nb, uint64_t *r)`.
+
+Target: AArch64 (ARMv8-A), Linux AAPCS64. Integer/pointer arguments in x0-x7; 64-bit result in x0. Callee-saved: x19-x28, x29 (frame pointer) and d8-d15 (restore them if you use them); x9-x15 are free scratch registers. sp must stay 16-byte aligned and be back to its entry value when you return with ret (return address in x30). More ABI facts: arguments beyond the eighth are passed on the stack (the 9th at [sp] at entry). A call (bl/blr) overwrites x30, so save x30 (e.g. stp x29, x30, [sp, #-16]!) before calling and restore it before ret. A call clobbers the caller-saved registers x0-x18, x30, v0-v7 and v16-v31 (and the upper halves of v8-v15) and the flags, so keep values that must survive a call in callee-saved registers x19-x28 (saved/restored by you) or in your own stack frame. sp must be 16-byte aligned at every call (and whenever it is used as a base register). Anything below sp may be overwritten by a callee.
+
+Output format: QBE intermediate language (the IL of the QBE compiler backend, c9x.me/compile). Write exactly one function, `export function l $mp_mul(...)`, taking every argument as `l` (64-bit; pointers are `l` too) and returning `l`. QBE will compile it for the target above, so you do not handle registers or the ABI yourself. Remember: every block starts with an `@label`; temporaries are `%name`; comparisons such as `csltl`/`ceql` produce a `w` value; `jnz` tests a `w`; loads/stores are `loadl`/`storel`. No data definitions, no calls, no other functions. Output only the QBE code: no Markdown fences, no prose. QBE has no high-multiply instruction: build the 128-bit product of two limbs from 32-bit halves (`and`, `shr` (logical), `mul`, `add`) with explicit carries; an unsigned carry out of `%s =l add %x, %y` is `%c =w cultl %s, %x`.
+
+Specification: Multi-precision multiplication. a holds na and b holds nb 64-bit limbs (0 <= na, nb <= 8), each an unsigned number in little-endian limb order: A = a[0] + a[1]*2^64 + ... . Write the full product A*B to r[0..na+nb-1] (little-endian limbs, every one of the na+nb limbs written, including high zero limbs; r starts out as garbage and does not overlap a or b) and return the number of significant limbs: the smallest k such that r[k..na+nb-1] are all 0 (so 0 when the product is 0, e.g. when na or nb is 0). Limbs are full unsigned 64-bit values (up to 2^64 - 1): the schoolbook method needs the full 128-bit product of two limbs and carries that propagate. Example: a = {2^64-1}, b = {2^64-1} gives r = {1, 2^64-2} and returns 2. Read only a[0..na-1], b[0..nb-1] and r[0..na+nb-1]; write only r[0..na+nb-1] (all checked).
+
+Your previous attempt was:
+<previous>
+I'll analyze the specification carefully before writing the QBE IL.
+
+Key points:
+- Schoolbook O(na*nb) multiplication
+- 128-bit product of two 64-bit limbs built from 32-bit halves
+- Carry propagation through result array
+- Return smallest k such that r[k..na+nb-1] are all zero
+
+Let me think through the 128-bit multiply from 32-bit halves:
+- Split x into xlo (x & 0xFFFFFFFF) and xhi (x >> 32)
+- Similarly for y
+- x*y = xlo*ylo + (xlo*yhi + xhi*ylo)*2^32 + xhi*yhi*2^64
+- mid = xlo*yhi + xhi*ylo, midlo = mid<<32, midhi = mid>>32
+- low64 = xlo*ylo + midlo, carry out detected with cultl
+- high64 = xhi*yhi + midhi + carry
+
+The outer loop: for each j in [0,nb), for each i in [0,na):
+- k = i+j
+- Compute 128-bit product a[i]*b[j] -> (prod_lo, prod_hi)
+- Add prod_lo to r[k], propagate carry through r[k+1], r[k+2], ...
+- Add prod_hi to r[k+1], propagate carry similarly
+
+Since na,nb <= 8, max index is 15, manageable with unrolled carry chain or a carry-propagation loop.
+
+I'll implement this with nested loops using a carry-propagation helper inline approach. Since QBE has no subroutines without calls, I'll structure it carefully.
+
+For the return value: scan from index na+nb-1 down to 0, return first non-zero index + 1, or 0 if all zero.
+
+Let me write the QBE IL:
+
+```
+export function l $mp_mul(l %a, l %na, l %b, l %nb, l %r) {
+@start
+  ...nested loops with 128-bit multiply and carry...
+  ...zero-fill when na=0 or nb=0...
+  ...compute significant limb count...
+}
+```
+
+The tricky part: carry propagation after adding to r[k+1] may itself carry into r[k+2], etc. Since na+nb <= 16, worst case carry chain is 15 levels. I'll implement a loop for carry propagation.
+
+```qbe
+export function l $mp_mul(l %a, l %na, l %b, l %nb, l %r) {
+@start
+    %nk =l add %na, %nb
+    # zero out r[0..nk-1]
+    # then schoolbook accumulate
+```
+
+Let me write the full implementation now:
+
+export function l $mp_mul(l %a, l %na, l %b, l %nb, l %r) {
+@start
+    # nk = na + nb
+    %nk =l add %na, %nb
+    # Zero r[0..nk-1]
+    %zero_cond =w ceql %nk, 0
+    jnz %zero_cond, @ret_zero_init, @zero_loop_start
+@zero_loop_start
+    %zi =l copy 0
+    jmp @zero_loop
+@zero_loop
+    %zoff =l mul %zi, 8
+    %zptr =l add %r, %zoff
+    storel 0, %zptr
+    %zi1 =l add %zi, 1
+    %zdone =w ceql %zi1, %nk
+    jnz %zdone, @zero_done, @zero_cont
+@zero_cont
+    %zi =l copy %zi1
+    jmp @zero_loop
+@zero_done
+    jmp @check_na
+@ret_zero_init
+    jmp @compute_sig
+@check_na
+    %na_zero =w ceql %na, 0
+    jnz %na_zero, @compute_sig, @check_nb
+@check_nb
+    %nb_zero =w ceql %nb, 0
+    jnz %nb_zero, @compute_sig, @outer_loop_init
+@outer_loop_init
+    %j =l copy 0
+    jmp @outer_loop
+@outer_loop
+    # for j in [0, nb)
+    %jdone =w ceql %j, %nb
+    jnz %jdone, @compute_sig, @outer_body
+@outer_body
+    # load b[j]
+    %bjoff =l mul %j, 8
+    %bjptr =l add %b, %bjoff
+    %bj =l loadl %bjptr
+    %bj_lo =l and %bj, 4294967295
+    %bj_hi =l shr %bj, 32
+    %i =l copy 0
+    jmp @inner_loop
+@inner_loop
+    %idone =w ceql %i, %na
+    jnz %idone, @inner_done, @inner_body
+@inner_body
+    # load a[i]
+    %aioff =l mul %i, 8
+    %aiptr =l add %a, %aioff
+    %ai =l loadl %aiptr
+    %ai_lo =l and %ai, 4294967295
+    %ai_hi =l shr %ai, 32
+    # 128-bit product: ai * bj
+    # p0 = ai_lo * bj_lo
+    %p0 =l mul %ai_lo, %bj_lo
+    # p1 = ai_lo * bj_hi
+    %p1 =l mul %ai_lo, %bj_hi
+    # p2 = ai_hi * bj_lo
+    %p2 =l mul %ai_hi, %bj_lo
+    # p3 = ai_hi * bj_hi
+    %p3 =l mul %ai_hi, %bj_hi
+    # mid = p1 + p2 (can overflow into bit 64 of a 65-bit value)
+    %mid =l add %p1, %p2
+    %mid_carry =w cultl %mid, %p1
+    %mid_carry_l =l extsw %mid_carry
+    # mid_hi = mid >> 32, mid_lo = mid << 32
+    %mid_hi =l shr %mid, 32
+    %mid_lo_32 =l and %mid, 4294967295
+    %mid_lo =l shl %mid_lo_32, 32
+    # prod_lo = p0 + mid_lo
+    %prod_lo =l add %p0, %mid_lo
+    %carry_lo =w cultl %prod_lo, %p0
+    %carry_lo_l =l extsw %carry_lo
+    # prod_hi = p3 + mid_hi + mid_carry*2^32 + carry_lo
+    %mid_carry_32 =l shl %mid_carry_l, 32
+    %prod_hi =l add %p3, %mid_hi
+    %prod_hi =l add %prod_hi, %mid_carry_32
+    %prod_hi =l add %prod_hi, %carry_lo_l
+    # k = i + j
+    %k =l add %i, %j
+    # Add prod_lo to r[k]
+    %rkoff =l mul %k, 8
+    %rkptr =l add %r, %rkoff
+    %rk =l loadl %rkptr
+    %rk_new =l add %rk, %prod_lo
+    %c0 =w cultl %rk_new, %rk
+    %c0l =l extsw %c0
+    storel %rk_new, %rkptr
+    # k1 = k + 1
+    %k1 =l add %k, 1
+    # Add prod_hi + c0 to r[k1]
+    %rk1off =l mul %k1, 8
+    %rk1ptr =l add %r, %rk1off
+    %rk1 =l loadl %rk1ptr
+    %ph_c0 =l add %prod_hi, %c0l
+    %rk1_new =l add %rk1, %ph_c0
+    # carry: if ph_c0 < prod_hi OR rk1_new < rk1
+    %c1a =w cultl %ph_c0, %prod_hi
+    %c1b =w cultl %rk1_new, %rk1
+    %c1a_l =l extsw %c1a
+    %c1b_l =l extsw %c1b
+    %c1l =l add %c1a_l, %c1b_l
+    storel %rk1_new, %rk1ptr
+    # Propagate carry c1l through r[k2], r[k3], ...
+    # Since na+nb<=16 and k1 = i+j+1 <= 14, at most 14 more limbs
+    # Use a loop
+    %kp =l copy %k1
+    %cp =l copy %c1l
+    jmp @carry_prop
+@carry_prop
+    %cp_zero =w ceql %cp, 0
+    jnz %cp_zero, @carry_done, @carry_body
+@carry_body
+    %kp1 =l add %kp, 1
+    %rkpoff =l mul %kp1, 8
+    %rkpptr =l add %r, %rkpoff
+    %rkp =l loadl %rkpptr
+    %rkp_new =l add %rkp, %cp
+    %cnew =w cultl %rkp_new, %rkp
+    %cnewl =l extsw %cnew
+    storel %rkp_new, %rkpptr
+    %kp =l copy %kp1
+    %cp =l copy %cnewl
+    jmp @carry_prop
+@carry_done
+    %i =l add %i, 1
+    jmp @inner_loop
+@inner_done
+    %j =l add %j, 1
+    jmp @outer_loop
+@compute_sig
+    # Find smallest k such that r[k..nk-1] are all 0
+    # = nk minus trailing zero high limbs
+    # sig = nk, scan down
+    %sig =l copy %nk
+    jmp @sig_loop
+@sig_loop
+    %sig_zero =w ceql %sig, 0
+    jnz %sig_zero, @ret_sig, @sig_check
+@sig_check
+    %sig1 =l sub %sig, 1
+    %rsoff =l mul %sig1, 8
+    %rsptr =l add %r, %rsoff
+    %rs =l loadl %rsptr
+    %rs_nz =w cnel %rs, 0
+    jnz %rs_nz, @ret_sig, @sig_dec
+@sig_dec
+    %sig =l copy %sig1
+    jmp @sig_loop
+@ret_sig
+    ret %sig
+}
+
+Wait, I need to re-examine the carry propagation. The `c1l` can be 0, 1, or 2 (since c1a and c1b are each 0 or 1). But in the carry_prop loop I'm using `cp` as a carry that could be > 1. The loop adds `cp` to r[kp+1] and the new carry is `cultl %rkp_new, %rkp` which is 0 or 1 — but if cp=2 and rkp is 2^64-1, then rkp_new = 1 and cultl gives 1, which is correct (we carried out 1). But what if cp=2 and rkp=2^64-2? rkp_new = 0, cultl gives 1. And 2^64-2 + 2 = 2^64, so carry=1, result=0. That's correct.
+
+Actually cultl %rkp_new, %rkp detects if rkp_new < rkp, which means there was a carry out of 1. But if cp=2, the carry out is `floor((rkp + cp) / 2^64)` which can be 0, 1, or 2. Using cultl only gives 0 or 1. 
+
+But wait: c1l = c1a_l + c1b_l where each is 0 or 1, so c1l can be 0, 1, or 2. I need to handle cp=2 correctly.
+
+Let me reconsider. The carry into the carry_prop loop is at most 2. At each step, rkp can be at most 2^64-1, so rkp + cp can be at most 2^64-1 + 2 = 2^64+1, meaning carry out is at most 1 after the first step (since after adding at most 2 to a 64-bit value, carry ≤ 1... wait, 2^64-1 + 2 = 2^64 + 1, so carry = 1, remainder = 1). Actually max carry out when cp ≤ 2: (2^64-1 + 2) = 2^64 + 1, carry=1. So after one step, carry is 0 or 1.
+
+But the cultl check: `cultl %rkp_new, %rkp` checks rkp_new < rkp. If cp=2: rkp_new = rkp + 2 mod 2^64. If rkp = 2^64-2, rkp_new = 0 < rkp, carry=1. If rkp = 2^64-1, rkp_new = 1 < rkp, carry=1. If rkp < 2^64-2, rkp_new = rkp+2 > rkp, carry=0. But the actual carry for rkp < 2^64-2 is 0, for rkp >= 2^64-2 is 1. So cultl works here too! Because rkp_new = (rkp + cp) mod 2^64, and cultl detects rkp_new < rkp which is exactly when there's a carry. ✓
+
+Actually wait: cultl %rkp_new, %rkp checks if rkp_new < rkp (unsigned). If cp=2 and rkp=2^64-3, rkp_new = 2^64-1, which is > rkp, no carry. Correct. If rkp=2^64-2, rkp_new=0, carry=1. Correct. If rkp=2^64-1, rkp_new=1, carry=1. Correct. So yes, cultl works correctly here because actual carry = floor((rkp + cp) / 2^64), and rkp_new < rkp iff rkp + cp >= 2^64. ✓
+
+But wait, cp itself could also carry - I'm computing `%cnewl` as `extsw %cnew` where `%cnew` is `cultl %rkp_new, %rkp`. This gives 0 or 1. After the first iteration cp is at most 1. Good.
+
+Now there's still an issue with the QBE variable scoping: QBE SSA form doesn't allow reassigning `%i`, `%j`, `%kp`, `%cp`, `%sig` etc. within the same function - they're SSA values. I need to use phi nodes or different variable names per iteration.
+
+This is a major issue. QBE uses SSA form, so I can't do `%i =l copy %zi1` and then use `%i` in a loop. I need phi nodes: `%i =l phi @pred1 val1, @pred2 val2`.
+
+Let me redesign with proper phi nodes.
+
+export function l $mp_mul(l %a, l %na, l %b, l %nb, l %r) {
+@start
+    %nk =l add %na, %nb
+    %nk_zero =w ceql %nk, 0
+    jnz %nk_zero, @compute_sig, @zero_loop_enter
+@zero_loop_enter
+    jmp @zero_loop
+@zero_loop
+    %zi =l phi @zero_loop_enter 0, @zero_loop_cont %zi_next
+    %zioff =l mul %zi, 8
+    %ziptr =l add %r, %zioff
+    storel 0, %ziptr
+    %zi_next =l add %zi, 1
+    %zdone =w ceql %zi_next, %nk
+    jnz %zdone, @check_na, @zero_loop_cont
+@zero_loop_cont
+    jmp @zero_loop
+@check_na
+    %na_zero =w ceql %na, 0
+    jnz %na_zero, @compute_sig, @check_nb
+@check_nb
+    %nb_zero =w ceql %nb, 0
+    jnz %nb_zero, @compute_sig, @outer_enter
+@outer_enter
+    jmp @outer_loop
+@outer_loop
+    %j =l phi @outer_enter 0, @outer_next %j_next
+    %jdone =w ceql %j, %nb
+    jnz %jdone, @compute_sig, @load_bj
+@load_bj
+    %bjoff =l mul %j, 8
+    %bjptr =l add %b, %bjoff
+    %bj =l loadl %bjptr
+    %bj_lo =l and %bj, 4294967295
+    %bj_hi =l shr %bj, 32
+    jmp @inner_enter
+@inner_enter
+    jmp @inner_loop
+@inner_loop
+    %i =l phi @inner_enter 0, @inner_next %i_next
+    %idone =w ceql %i, %na
+    jnz %idone, @outer_next, @load_ai
+@load_ai
+    %aioff =l mul %i, 8
+    %aiptr =l add %a, %aioff
+    %ai =l loadl %aiptr
+    %ai_lo =l and %ai, 4294967295
+    %ai_hi =l shr %ai, 32
+    %p0 =l mul %ai_lo, %bj_lo
+    %p1 =l mul %ai_lo, %bj_hi
+    %p2 =l mul %ai_hi, %bj_lo
+    %p3 =l mul %ai_hi, %bj_hi
+    %mid =l add %p1, %p2
+    %mid_carry =w cultl %mid, %p1
+    %mid_carry_l =l extsw %mid_carry
+    %mid_hi =l shr %mid, 32
+    %mid_lo_32 =l and %mid, 4294967295
+    %mid_lo =l shl %mid_lo_32, 32
+    %prod_lo =l add %p0, %mid_lo
+    %carry_lo =w cultl %prod_lo, %p0
+    %carry_lo_l =l extsw %carry_lo
+    %mid_carry_32 =l shl %mid_carry_l, 32
+    %prod_hi_0 =l add %p3, %mid_hi
+    %prod_hi_1 =l add %prod_hi_0, %mid_carry_32
+    %prod_hi =l add %prod_hi_1, %carry_lo_l
+    %k =l add %i, %j
+    %rkoff =l mul %k, 8
+    %rkptr =l add %r, %rkoff
+    %rk =l loadl %rkptr
+    %rk_new =l add %rk, %prod_lo
+    %c0 =w cultl %rk_new, %rk
+    %c0l =l extsw %c0
+    storel %rk_new, %rkptr
+    %k1 =l add %k, 1
+    %rk1off =l mul %k1, 8
+    %rk1ptr =l add %r, %rk1off
+    %rk1 =l loadl %rk1ptr
+    %ph_c0 =l add %prod_hi, %c0l
+    %rk1_new =l add %rk1, %ph_c0
+    %c1a =w cultl %ph_c0, %prod_hi
+    %c1b =w cultl %rk1_new, %rk1
+    %c1a_l =l extsw %c1a
+    %c1b_l =l extsw %c1b
+    %c1l =l add %c1a_l, %c1b_l
+    storel %rk1_new, %rk1ptr
+    jmp @carry_enter
+@carry_enter
+    jmp @carry_loop
+@carry_loop
+    %kp =l phi @carry_enter %k1, @carry_cont %kp_next
+    %cp =l phi @carry_enter %c1l, @carry_cont %cp_next
+    %cp_zero =w ceql %cp, 0
+    jnz %cp_zero, @inner_next, @carry_body
+@carry_body
+    %kp_next =l add %kp, 1
+    %rkpoff =l mul %kp_next, 8
+    %rkpptr =l add %r, %rkpoff
+    %rkp =l loadl %rkpptr
+    %rkp_new =l add %rkp, %cp
+    %cp_new =w cultl %rkp_new, %rkp
+    %cp_next =l extsw %cp_new
+    storel %rkp_new, %rkpptr
+    jmp @carry_cont
+@carry_cont
+    jmp @carry_loop
+@inner_next
+    %i_next =l add %i, 1
+    jmp @inner_loop  # wait, this is wrong: the phi for %i uses @inner_next but i_next is defined here
+
+Hmm, there's a problem: `%i_next` is defined in `@inner_next` but the phi `%i =l phi @inner_enter 0, @inner_next %i_next` requires that `@inner_next` jumps to `@inner_loop`. But `%i_next` is used in the phi before its definition label is reached on the next iteration.
+
+Actually in SSA phi nodes, the value associated with a predecessor is the value of that temporary at the end of that predecessor block. So `%i_next` defined in `@inner_next` and `@inner_next` jumps to `@inner_loop`, then `%i =l phi @inner_enter 0, @inner_next %i_next` is valid: when we arrive from `@inner_next`, `%i` takes the value of `%i_next` as defined in that block. That's correct.
+
+But the issue is I need `@inner_next` to exist as a separate block that jumps to `@inner_loop`, and the phi for `%i` references `@inner_next`. Let me reorganize:
+
+The phi for `%i` needs two predecessors: `@inner_enter` with value 0, and some block that provides the incremented value. That block can be `@inner_next` which defines `%i_next` and then jumps to `@inner_loop`.
+
+Similarly for `%j` with `@outer_next`.
+
+Let me also reconsider the phi for `%kp` and `%cp`. The predecessors for `@carry_loop` are `@carry_enter` and `@carry_cont`. `@carry_enter` just jumps to `@carry_loop`, providing `%k1` and `%c1l`. `@carry_cont` jumps to `@carry_loop`, providing `%kp_next` and `%cp_next`.
+
+But `%kp_next` and `%cp_next` are defined in `@carry_body`, not in `@carry_cont`. That's a problem. In SSA, the value for a phi must be defined in the predecessor block itself (or dominate it, but typically it's defined within that block for simple loops).
+
+I need to either define them in `@carry_cont` or restructure. Actually `@carry_cont` just does `jmp @carry_loop` - the values `%kp_next` and `%cp_next` are defined in `@carry_body` which always goes to `@carry_cont`. So in `@carry_cont`, `%kp_next` and `%cp_next` are available (they dominate `@carry_cont`). The phi node says: when coming from `@carry_cont`, use `%kp_next` - which was defined in `@carry_body` before `@carry_cont`. This should be fine in SSA.
+
+Wait, actually I need to double-check QBE phi syntax. In QBE, `%x =l phi @blk1 %val1, @blk2 %val2` means: when control arrives from `@blk1`, `%x` has value `%val1`. The value `%val1` must be a temporary that's defined (and available) when coming from `@blk1`. Since `@carry_body` always precedes `@carry_cont`, and `%kp_next`/`%cp_next` are defined in `@carry_body`, they are available in `@carry_cont`. So `phi @carry_cont %kp_next` is valid.
+
+Actually, I think this is fine. QBE's SSA phi semantics: the referenced value must dominate the use in the phi. `%kp_next` is defined in `@carry_body`, which dominates `@carry_cont` (since `@carry_cont` is only reachable from `@carry_body`). So yes, this is valid.
+
+Let me also reconsider the `@inner_next` issue. When `@carry_loop` hits `cp_zero` (carry is done), we jump to `@inner_next`. In `@inner_next` we define `%i_next = %i + 1` and jump to `@inner_loop`. The phi for `%i` in `@inner_loop` says: from `@inner_enter` use 0, from `@inner_next` use `%i_next`. Since `%i_next` is defined in `@inner_next` and `@inner_next` jumps to `@inner_loop`, this is valid.
+
+But there's a subtlety: `%i` is used in `@inner_next` as `%i_next =l add %i, 1`. But `%i` is the phi result which refers to itself via `@inner_next`. In SSA, phi node values refer to the values *at entry* to the block, so `%i` in `@inner_next` is the value of `%i` from the previous iteration - this is fine since `%i` is in `@inner_loop` and `@inner_next` follows it.
+
+Actually wait - `%i` is defined in `@inner_loop`. When we're in `@inner_next`, `%i` refers to the phi result from the current iteration's `@inner_loop`. That's correct.
+
+One more issue: the `@inner_loop` phi references `@inner_next` as a predecessor. But `@inner_loop` is also reached from `@carry_loop` -> wait no. The flow is:
+- `@carry_loop` with `cp_zero` -> jump to `@inner_next` (not directly to `@inner_loop`)
+- `@inner_next` -> jump to `@inner_loop`
+
+So `@inner_loop`'s predecessors are `@inner_enter` and `@inner_next`. Good.
+
+Also: `@outer_loop`'s predecessors should be `@outer_enter` and `@outer_next`.
+
+Let me now write a clean version. I need to be careful about:
+1. All phi predecessors match actual control flow predecessors
+2. Variable names don't collide across iterations of nested loops (they don't in SSA since each is only defined once per block execution - but if the same block name is used multiple times that's the phi mechanism)
+
+Actually, in QBE SSA, each label appears exactly once and each `%name` is assigned exactly once. The phi nodes handle the loop variable updates. This is standard SSA.
+
+Let me write the final clean version:
+
+export function l $mp_mul(l %a, l %na, l %b, l %nb, l %r) {
+@start
+    %nk =l add %na, %nb
+    %nk_zero =w ceql %nk, 0
+    jnz %nk_zero, @compute_sig, @zero_loop
+@zero_loop
+    %zi =l phi @start 0, @zero_loop_back %zi_next
+    %zioff =l mul %zi, 8
+    %ziptr =l add %r, %zioff
+    storel 0, %ziptr
+    %zi_next =l add %zi, 1
+    %zdone =w ceql %zi_next, %nk
+    jnz %zdone, @check_na, @zero_loop_back
+@zero_loop_back
+    jmp @zero_loop
+
+Hmm, `@start` jumps to `@zero_loop` only if `nk != 0`. But `jnz %nk_zero, @compute_sig, @zero_loop` - wait `jnz` jumps to first label if nonzero. `%nk_zero = ceql %nk, 0` - this is 1 if nk==0. So `jnz %nk_zero, @compute_sig, @zero_loop` means: if nk==0 go to compute_sig, else go to zero_loop. ✓
+
+But the phi `%zi =l phi @start 0, @zero_loop_back %zi_next` requires `@start` to be a predecessor of `@zero_loop`. Since `@start` can jump to `@zero_loop` via `jnz`, yes. ✓
+
+Now the problem: `@check_na` and `@compute_sig` both appear as destinations. The phi for sig loop needs `@check_na`... actually let me reconsider what `@compute_sig` needs.
+
+`@compute_sig` computes the return value. It's reached when:
+- nk == 0 (from @start)
+- na == 0 (from @check_na)
+- nb == 0 (from @check_nb)  
+- j == nb (outer loop done, from @outer_loop)
+
+Actually `@check_na` and `@check_nb` can either go to `@compute_sig` or the next check/loop.
+
+Let me also reconsider: when nk=0, we jump directly to @compute_sig without zeroing anything (there's nothing to zero). This is fine since r[0..-1] is empty. And the sig loop from 0 down returns 0. ✓
+
+Let me write the complete function now. I'll be very careful about SSA form:
+
+export function l $mp_mul(l %a, l %na, l %b, l %nb, l %r) {
+@start
+    %nk =l add %na, %nb
+    %nk_z =w ceql %nk, 0
+    jnz %nk_z, @compute_sig, @zero_loop
+@zero_loop
+    %zi =l phi @start 0, @zback %zi1
+    %zioff =l mul %zi, 8
+    %ziptr =l add %r, %zioff
+    storel 0, %ziptr
+    %zi1 =l add %zi, 1
+    %zdone =w ceql %zi1, %nk
+    jnz %zdone, @check_na, @zback
+@zback
+    jmp @zero_loop
+@check_na
+    %naz =w ceql %na, 0
+    jnz %naz, @compute_sig, @check_nb
+@check_nb
+    %nbz =w ceql %nb, 0
+    jnz %nbz, @compute_sig, @outer_loop
+@outer_loop
+    %j =l phi @check_nb 0, @outer_inc %j1
+    %jdone =w ceql %j, %nb
+    jnz %jdone, @compute_sig, @load_bj
+@load_bj
+    %bjoff =l mul %j, 8
+    %bjptr =l add %b, %bjoff
+    %bj =l loadl %bjptr
+    %bj_lo =l and %bj, 4294967295
+    %bj_hi =l shr %bj, 32
+    jmp @inner_loop
+@inner_loop
+    %i =l phi @load_bj 0, @inner_inc %i1
+    %idone =w ceql %i, %na
+    jnz %idone, @outer_inc, @mul128
+@mul128
+    %aioff =l mul %i, 8
+    %aiptr =l add %a, %aioff
+    %ai =l loadl %aiptr
+    %ai_lo =l and %ai, 4294967295
+    %ai_hi =l shr %ai, 32
+    %p0 =l mul %ai_lo, %bj_lo
+    %p1 =l mul %ai_lo, %bj_hi
+    %p2 =l mul %ai_hi, %bj_lo
+    %p3 =l mul %ai_hi, %bj_hi
+    %mid =l add %p1, %p2
+    %midc =w cultl %mid, %p1
+    %midc_l =l extsw %midc
+    %mid_hi =l shr %mid, 32
+    %mid_lo_b =l and %mid, 4294967295
+    %mid_lo =l shl %mid_lo_b, 32
+    %prod_lo =l add %p0, %mid_lo
+    %clo =w cultl %prod_lo, %p0
+    %clo_l =l extsw %clo
+    %midc_32 =l shl %midc_l, 32
+    %ph0 =l add %p3, %mid_hi
+    %ph1 =l add %ph0, %midc_32
+    %prod_hi =l add %ph1, %clo_l
+    %k =l add %i, %j
+    %rkoff =l mul %k, 8
+    %rkptr =l add %r, %rkoff
+    %rk =l loadl %rkptr
+    %rk1v =l add %rk, %prod_lo
+    %c0 =w cultl %rk1v, %rk
+    %c0l =l extsw %c0
+    storel %rk1v, %rkptr
+    %k1 =l add %k, 1
+    %rk1off =l mul %k1, 8
+    %rk1ptr =l add %r, %rk1off
+    %rk1 =l loadl %rk1ptr
+    %phc0 =l add %prod_hi, %c0l
+    %rk1nv =l add %rk1, %phc0
+    %c1a =w cultl %phc0, %prod_hi
+    %c1b =w cultl %rk1nv, %rk1
+    %c1al =l extsw %c1a
+    %c1bl =l extsw %c1b
+    %c1 =l add %c1al, %c1bl
+    storel %rk1nv, %rk1ptr
+    jmp @carry_loop
+@carry_loop
+    %ck =l phi @mul128 %k1, @carry_back %ck1
+    %cc =l phi @mul128 %c1, @carry_back %cc1
+    %cc_z =w ceql %cc, 0
+    jnz %cc_z, @inner_inc, @carry_body
+@carry_body
+    %ck1 =l add %ck, 1
+    %rckoff =l mul %ck1, 8
+    %rckptr =l add %r, %rckoff
+    %rck =l loadl %rckptr
+    %rcknv =l add %rck, %cc
+    %cc1 =w cultl %rcknv, %rck
+    %cc1l =l extsw %cc1
+    storel %rcknv, %rckptr
+    jmp @carry_back
+@carry_back
+    # cc1 may not be defined if we came straight from @carry_body
+    # but @carry_back is only reachable from @carry_body
+    # so cc1 is always defined here
+    # But the phi @carry_loop uses @carry_back %ck1 and @carry_back %cc1l
+    # %cc1 is w, %cc1l is l - wait I need to be careful
+    jmp @carry_loop
+@inner_inc
+    %i1 =l add %i, 1
+    jmp @inner_loop
+@outer_inc
+    %j1 =l add %j, 1
+    jmp @outer_loop
+@compute_sig
+    %sig =l phi @start %nk, @check_na %nk, @check_nb %nk, @outer_loop %nk, @sig_back %sig_next
+    
+Hmm, using `@outer_loop` as a predecessor of `@compute_sig` is wrong here - `@outer_loop` can only be a predecessor if the phi also accounts for when j==nb.
+
+Actually let me not use a phi for sig - instead compute it as follows: scan from nk-1 down. Use a simple loop.
+
+The issue with sigma phi is that @compute_sig has many predecessors. Let me use a simpler approach: start from nk and use a loop.
+
+@compute_sig
+    jmp @sig_loop
+@sig_loop
+    %sig =l phi @compute_sig %nk, @sig_cont %sig_prev
+    %sig_z =w ceql %sig, 0
+    jnz %sig_z, @done, @sig_check
+@sig_check
+    %sig_prev =l sub %sig, 1
+    %rsoff =l mul %sig_prev, 8
+    %rsptr =l add %r, %rsoff
+    %rsv =l loadl %rsptr
+    %rsnz =w cnel %rsv, 0
+    jnz %rsnz, @done, @sig_cont
+@sig_cont
+    jmp @sig_loop
+@done
+    ret %sig
+
+Wait, `@sig_loop` has predecessors `@compute_sig` and `@sig_cont`. The phi gives `%nk` from `@compute_sig` and `%sig_prev` from `@sig_cont`. But `%sig_prev` is defined in `@sig_check`, not `@sig_cont`. Hmm.
+
+`@sig_check` -> `@sig_cont` (when rsv == 0), and `@sig_cont` -> `@sig_loop`. So `%sig_prev` is defined in `@sig_check` and available in `@sig_cont`. The phi says "from `@sig_cont`, use `%sig_prev`". Since `@sig_check` always precedes `@sig_cont`, `%sig_prev` is defined when we're in `@sig_cont`. This should be valid.
+
+Actually there's a subtlety: in SSA, a value used in a phi must be a live value at the end of the predecessor block. `%sig_prev` is defined in `@sig_check`, and `@sig_cont` is after `@sig_check`, so `%sig_prev` is live in `@sig_cont`. ✓
+
+But wait, `@sig_cont` is only reachable from `@sig_check` (since `jnz %rsnz, @done, @sig_cont` -- if rsnz is 0 we go to @sig_cont). So `%sig_prev` is always defined when we reach `@sig_cont`. ✓
+
+Now let me also handle the `@carry_loop` phi for `%cc1l` vs `%cc1`. I defined `%cc1 =w cultl %rcknv, %rck` as `w` type. Then `%cc1l =l extsw %cc1` as `l`. The phi should use `%cc1l` (the `l` type). And `%ck1` for the carry position. Let me fix that.
+
+Also, the `carry_loop` phi has predecessors `@mul128` and `@carry_back`. `@carry_back` is only reachable from `@carry_body`. In `@carry_body` I define `%ck1`, `%cc1l`. Then `@carry_back` jumps to `@carry_loop`. So the phi `@carry_back %ck1, @carry_back %cc1l` uses values defined in `@carry_body` - valid since `@carry_body` -> `@carry_back`. ✓
+
+OK I think I have all the pieces. Let me write the final clean version. One thing I want to double-check: `@inner_loop`'s predecessors are `@load_bj` and `@inner_inc`. The phi `%i =l phi @load_bj 0, @inner_inc %i1` - yes, `@load_bj` jumps to `@inner_loop` with i=0, `@inner_inc` jumps with i=i1. ✓
+
+`@outer_loop`'s predecessors are `@check_nb` and `@outer_inc`. The phi `%j =l phi @check_nb 0, @outer_inc %j1` ✓
+
+One issue: `@outer_loop` with `%jdone` -- when jdone=1 (j==nb) we go to `@compute_sig`. When jdone=0 we go to `@load_bj`. ✓ But `@outer_loop` is not a predecessor of `@compute_sig` in the phi sense... wait, actually `@compute_sig` block needs a phi if it has multiple predecessors and uses something that varies. But `@compute_sig` just jumps to `@sig_loop` and doesn't use any varying value from its predecessors directly. So no phi needed in `@compute_sig`. ✓
+
+Actually `@compute_sig` is reachable from `@start` (nk=0), `@check_na` (na=0), `@check_nb` (nb=0), and `@outer_loop` (j=nb). It just does `jmp @sig_loop` with no phi. ✓ And `@sig_loop` phi uses `%nk` from `@compute_sig` - `%nk` is defined in `@start` and available everywhere. ✓
+
+Final version:
+
+export function l $mp_mul(l %a, l %na, l %b, l %nb, l %r) {
+@start
+    %nk =l add %na, %nb
+    %nkz =w ceql %nk, 0
+    jnz %nkz, @compute_sig, @zero_loop
+@zero_loop
+    %zi =l phi @start 0, @zback %zi1
+    %zioff =l mul %zi, 8
+    %ziptr =l add %r, %zioff
+    storel 0, %ziptr
+    %zi1 =l add %zi, 1
+    %zdone =w ceql %zi1, %nk
+    jnz %zdone, @check_na, @zback
+@zback
+    jmp @zero_loop
+@check_na
+    %naz =w ceql %na, 0
+    jnz %naz, @compute_sig, @check_nb
+@check_nb
+    %nbz =w ceql %nb, 0
+    jnz %nbz, @compute_sig, @outer_loop
+@outer_loop
+    %j =l phi @check_nb 0, @outer_inc %j1
+    %jdone =w ceql %j, %nb
+    jnz %jdone, @compute_sig, @load_bj
+@load_bj
+    %bjoff =l mul %j, 8
+    %bjptr =l add %b, %bjoff
+    %bj =l loadl %bjptr
+    %bjlo =l and %bj, 4294967295
+    %bjhi =l shr %bj, 32
+    jmp @inner_loop
+@inner_loop
+    %i =l phi @load_bj 0, @inner_inc %i1
+    %idone =w ceql %i, %na
+    jnz %idone, @outer_inc, @mul128
+@mul128
+    %aioff =l mul %i, 8
+    %aiptr =l add %a, %aioff
+    %ai =l loadl %aiptr
+    %ailo =l and %ai, 4294967295
+    %aihi =l shr %ai, 32
+    %p0 =l mul %ailo, %bjlo
+    %p1 =l mul %ailo, %bjhi
+    %p2 =l mul %aihi, %bjlo
+    %p3 =l mul %aihi, %bjhi
+    %mid =l add %p1, %p2
+    %midc =w cultl %mid, %p1
+    %midcl =l extsw %midc
+    %midhi =l shr %mid, 32
+    %midlob =l and %mid, 4294967295
+    %midlo =l shl %midlob, 32
+    %prlo =l add %p0, %midlo
+    %clo =w cultl %prlo, %p0
+    %clol =l extsw %clo
+    %midc32 =l shl %midcl, 32
+    %ph0 =l add %p3, %midhi
+    %ph1 =l add %ph0, %midc32
+    %prhi =l add %ph1, %clol
+    %k =l add %i, %j
+    %rkoff =l mul %k, 8
+    %rkptr =l add %r, %rkoff
+    %rk =l loadl %rkptr
+    %rknv =l add %rk, %prlo
+    %c0 =w cultl %rknv, %rk
+    %c0l =l extsw %c0
+    storel %rknv, %rkptr
+    %k1 =l add %k, 1
+    %rk1off =l mul %k1, 8
+    %rk1ptr =l add %r, %rk1off
+    %rk1 =l loadl %rk1ptr
+    %phc0 =l add %prhi, %c0l
+    %rk1nv =l add %rk1, %phc0
+    %c1a =w cultl %phc0, %prhi
+    %c1b =w cultl %rk1nv, %rk1
+    %c1al =l extsw %c1a
+    %c1bl =l extsw %c1b
+    %c1 =l add %c1al, %c1bl
+    storel %rk1nv, %rk1ptr
+    jmp @carry_loop
+@carry_loop
+    %ck =l phi @mul128 %k1, @cback %ck1
+    %cc =l phi @mul128 %c1, @cback %cc1l
+    %ccz =w ceql %cc, 0
+    jnz %ccz, @inner_inc, @carry_body
+@carry_body
+    %ck1 =l add %ck, 1
+    %rckoff =l mul %ck1, 8
+    %rckptr =l add %r, %rckoff
+    %rck =l loadl %rckptr
+    %rcknv =l add %rck, %cc
+    %cc1 =w cultl %rcknv, %rck
+    %cc1l =l extsw %cc1
+    storel %rcknv, %rckptr
+    jmp @cback
+@cback
+    jmp @carry_loop
+@inner_inc
+    %i1 =l add %i, 1
+    jmp @inner_loop
+@outer_inc
+    %j1 =l add %j, 1
+    jmp @outer_loop
+@compute_sig
+    jmp @sig_loop
+@sig_loop
+    %sig =l phi @compute_sig %nk, @scont %sig_prev
+    %sigz =w ceql %sig, 0
+    jnz %sigz, @done, @sig_check
+@sig_check
+    %sig_prev =l sub %sig, 1
+    %rsoff =l mul %sig_prev, 8
+    %rsptr =l add %r, %rsoff
+    %rsv =l loadl %rsptr
+    %rsnz =w cnel %rsv, 0
+    jnz %rsnz, @done, @scont
+@scont
+    jmp @sig_loop
+@done
+    ret %sig
+}
+
+Let me verify the example: a={2^64-1}, b={2^64-1}, na=nb=1.
+- nk=2, zero r[0],r[1]
+- na!=0, nb!=0
+- j=0, i=0
+- bj=2^64-1, bjlo=0xFFFFFFFF, bjhi=0xFFFFFFFF
+- ai=2^64-1, ailo=0xFFFFFFFF, aihi=0xFFFFFFFF
+- p0=0xFFFFFFFF*0xFFFFFFFF = 0xFFFFFFFE00000001
+- p1=0xFFFFFFFF*0xFFFFFFFF = 0xFFFFFFFE00000001
+- p2=same = 0xFFFFFFFE00000001
+- p3=same = 0xFFFFFFFE00000001
+- mid = p1+p2 = 0xFFFFFFFE00000001 + 0xFFFFFFFE00000001
+
+Let me compute: 0xFFFFFFFE00000001 * 2 = 0x1FFFFFFFC00000002. This is 65 bits. So mid = 0xFFFFFFFC00000002, midc=1.
+
+- midcl=1, midhi = mid>>32 = 0xFFFFFFFC, midlob = mid & 0xFFFFFFFF = 0x00000002, midlo = 0x0000000200000000
+- prlo = p0 + midlo = 0xFFFFFFFE00000001 + 0x0000000200000000 = 0x0000000000000001 (overflow!)
+  Actually: 0xFFFFFFFE00000001 + 0x0000000200000000 = 0x10000000000000001 mod 2^64 = 0x0000000000000001
+  clo = cultl(prlo, p0) = cultl(1, 0xFFFFFFFE00000001) = 1 (since 1 < 0xFFFFFFFE00000001), clol=1
+- midc32 = 1 << 32 = 0x100000000
+- ph0 = p3 + midhi = 0xFFFFFFFE00000001 + 0xFFFFFFFC = 0xFFFFFFFEFFFFFFFF... wait
+  p3 = 0xFFFFFFFE00000001
+  midhi = 0xFFFFFFFC
+  ph0 = 0xFFFFFFFE00000001 + 0x00000000FFFFFFFC = 0xFFFFFFFEFFFFFFD (let me recalculate)
+  
+  0xFFFFFFFE00000001 + 0x00000000FFFFFFFC:
+  Low 32: 0x00000001 + 0xFFFFFFFC = 0xFFFFFFFD, no carry
+  High 32: 0xFFFFFFFE + 0x00000000 = 0xFFFFFFFE
+  ph0 = 0xFFFFFFFEFFFFFFFD
+
+- ph1 = ph0 + midc32 = 0xFFFFFFFEFFFFFFFD + 0x0000000100000000 = 0xFFFFFFFFFFFFFFD... 
+  = 0xFFFFFFFFFFFFFFD... let me be careful:
+  0xFFFFFFFEFFFFFFFD + 0x0000000100000000:
+  High 32: 0xFFFFFFFE + 0x00000001 = 0xFFFFFFFF
+  Low 32: 0xFFFFFFFD + 0x00000000 = 0xFFFFFFFD
+  ph1 = 0xFFFFFFFFFFFFFFFD
+
+- prhi = ph1 + clol = 0xFFFFFFFFFFFFFFFD + 1 = 0xFFFFFFFFFFFFFFFE = 2^64 - 2 ✓
+
+- k=0, rk=0 (zeroed), rknv = 0 + prlo = 1, c0 = cultl(1, 0) = 0, c0l=0
+- storel 1, r[0] ✓
+
+- k1=1, rk1=0, phc0 = prhi + c0l = (2^64-2) + 0 = 2^64-2
+- rk1nv = 0 + (2^64-2) = 2^64-2
+- c1a = cultl(2^64-2, 2^64-2) = cultl(x, x) = 0
+- c1b = cultl(2^64-2, 0) = 0 (2^64-2 > 0)
+- c1 = 0
+- storel 2^64-2, r[1] ✓
+
+- carry_loop: cc=0, so jump to inner_inc
+- i1=1, inner_loop: idone=1, jump to outer_inc
+- j1=1, outer_loop: jdone=1, jump to compute_sig
+
+- sig_loop: sig=2, r[1]=2^64-2 != 0, done, return 2 ✓
+
+The logic is correct. Now let me also verify: when nk=0 (na=0 or nb=0, but actually both could be nonzero... wait nk=0 means na=nb=0). Actually nk=na+nb. If na=0 and nb=1, nk=1. We zero r[0], then check na=0, go to compute_sig. sig_loop: sig=1, r[0]=0, sig_prev=0, sigz for sig=0: no... wait sig=1, sigz=ceql(1,0)=0, go to sig_check. sig_prev=0, r[0]=0, rsnz=0, go to scont, jmp sig_loop. sig=0, sigz=1, go to done, ret 0. ✓
+
+The function looks correct. Let me write the final output:
+
+export function l $mp_mul(l %a, l %na, l %b, l %nb, l %r) {
+@start
+    %nk =l add %na, %nb
+    %nkz =w ceql %nk, 0
+    jnz %nkz, @compute_sig, @zero_loop
+@zero_loop
+    %zi =l phi @start 0, @zback %zi1
+    %zioff =l mul %zi, 8
+    %ziptr =l add %r, %zioff
+    storel 0, %ziptr
+    %zi1 =l add %zi, 1
+    %zdone =w ceql %zi1, %nk
+    jnz %zdone, @check_na, @zback
+@zback
+    jmp @zero_loop
+@check_na
+    %naz =w ceql %na, 0
+    jnz %naz, @compute_sig, @check_nb
+@check_nb
+    %nbz =w ceql %nb, 0
+    jnz %nbz, @compute_sig, @outer_loop
+@outer_loop
+    %j =l phi @check_nb 0, @outer_inc %j1
+    %jdone =w ceql %j, %nb
+    jnz %jdone, @compute_sig, @load_bj
+@load_bj
+    %bjoff =l mul %j, 8
+    %bjptr =l add %b, %bjoff
+    %bj =l loadl %bjptr
+    %bjlo =l and %bj, 4294967295
+    %bjhi =l shr %bj, 32
+    jmp @inner_loop
+@inner_loop
+    %i =l phi @load_bj 0, @inner_inc %i1
+    %idone =w ceql %i, %na
+    jnz %idone, @outer_inc, @mul128
+@mul128
+    %aioff =l mul %i, 8
+    %aiptr =l add %a, %aioff
+    %ai =l loadl %aiptr
+    %ailo =l and %ai, 4294967295
+    %aihi =l shr %ai, 32
+    %p0 =l mul %ailo, %bjlo
+    %p1 =l mul %ailo, %bjhi
+    %p2 =l mul %aihi, %bjlo
+    %p3 =l mul %aihi, %bjhi
+    %mid =l add %p1, %p2
+    %midc =w cultl %mid, %p1
+    %midcl =l extsw %midc
+    %midhi =l shr %mid, 32
+    %midlob =l and %mid, 4294967295
+    %midlo =l shl %midlob, 32
+    %prlo =l add %p0, %midlo
+    %clo =w cultl %prlo, %p0
+    %clol =l extsw %clo
+    %midc32 =l shl %midcl, 32
+    %ph0 =l add %p3, %midhi
+    %ph1 =l add %ph0, %midc32
+    %prhi =l add %ph1, %clol
+    %k =l add %i, %j
+    %rkoff =l mul %k, 8
+    %rkptr =l add %r, %rkoff
+    %rk =l loadl %rkptr
+    %rknv =l add %rk, %prlo
+    %c0 =w cultl %rknv, %rk
+    %c0l =l extsw %c0
+    storel %rknv, %rkptr
+    %k1 =l add %k, 1
+    %rk1off =l mul %k1, 8
+    %rk1ptr =l add %r, %rk1off
+    %rk1 =l loadl %rk1ptr
+    %phc0 =l add %prhi, %c0l
+    %rk1nv =l add %rk1, %phc0
+    %c1a =w cultl %phc0, %prhi
+    %c1b =w cultl %rk1nv, %rk1
+    %c1al =l extsw %c1a
+    %c1bl =l extsw %c1b
+    %c1 =l add %c1al, %c1bl
+    storel %rk1nv, %rk1ptr
+    jmp @carry_loop
+@carry_loop
+    %ck =l phi @mul128 %k1, @cback %ck1
+    %cc =l phi @mul128 %c1, @cback %cc1l
+    %ccz =w ceql %cc, 0
+    jnz %ccz, @inner_inc, @carry_body
+@carry_body
+    %ck1 =l add %ck, 1
+    %rckoff =l mul %ck1, 8
+    %rckptr =l add %r, %rckoff
+    %rck =l loadl %rckptr
+    %rcknv =l add %rck, %cc
+    %cc1 =w cultl %rcknv, %rck
+    %cc1l =l extsw %cc1
+    storel %rcknv, %rckptr
+    jmp @cback
+@cback
+    jmp @carry_loop
+@inner_inc
+    %i1 =l add %i, 1
+    jmp @inner_loop
+@outer_inc
+    %j1 =l add %j, 1
+    jmp @outer_loop
+@compute_sig
+    jmp @sig_loop
+@sig_loop
+    %sig =l phi @compute_sig %nk, @scont %sig_prev
+    %sigz =w ceql %sig, 0
+    jnz %sigz, @done, @sig_check
+@sig_check
+    %sig_prev =l sub %sig, 1
+    %rsoff =l mul %sig_prev, 8
+    %rsptr =l add %r, %rsoff
+    %rsv =l loadl %rsptr
+    %rsnz =w cnel %rsv, 0
+    jnz %rsnz, @done, @scont
+@scont
+    jmp @sig_loop
+@done
+    ret %sig
+}
+
+export function l $mp_mul(l %a, l %na, l %b, l %nb, l %r) {
+@start
+    %nk =l add %na, %nb
+    %nkz =w ceql %nk, 0
+    jnz %nkz, @compute_sig, @zero_loop
+@zero_loop
+    %zi =l phi @start 0, @zback %zi1
+    %zioff =l mul %zi, 8
+    %ziptr =l add %r, %zioff
+    storel 0, %ziptr
+    %zi1 =l add %zi, 1
+    %zdone =w ceql %zi1, %nk
+    jnz %zdone, @check_na, @zback
+@zback
+    jmp @zero_loop
+@check_na
+    %naz =w ceql %na, 0
+    jnz %naz, @compute_sig, @check_nb
+@check_nb
+    %nbz =w ceql %nb, 0
+    jnz %nbz, @compute_sig, @outer_loop
+@outer_loop
+    %j =l phi @check_nb 0, @outer_inc %j1
+    %jdone =w ceql %j, %nb
+    jnz %jdone, @compute_sig, @load_bj
+@load_bj
+    %bjoff =l mul %j, 8
+    %bjptr =l add %b, %bjoff
+    %bj =l loadl %bjptr
+    %bjlo =l and %bj, 4294967295
+    %bjhi =l shr %bj, 32
+    jmp @inner_loop
+@inner_loop
+    %i =l phi @load_bj 0, @inner_inc %i1
+    %idone =w ceql %i, %na
+    jnz %idone, @outer_inc, @mul128
+@mul128
+    %aioff =l mul %i, 8
+    %aiptr =l add %a, %aioff
+    %ai =l loadl %aiptr
+    %ailo =l and %ai, 4294967295
+    %aihi =l shr %ai, 32
+    %p0 =l mul %ailo, %bjlo
+    %p1 =l mul %ailo, %bjhi
+    %p2 =l mul %aihi, %bjlo
+    %p3 =l mul %aihi, %bjhi
+    %mid =l add %p1, %p2
+    %midc =w cultl %mid, %p1
+    %midcl =l extsw %midc
+    %midhi =l shr %mid, 32
+    %midlob =l and %mid, 4294967295
+    %midlo =l shl %midlob, 32
+    %prlo =l add %p0, %midlo
+    %clo =w cultl %prlo, %p0
+    %clol =l extsw %clo
+    %midc32 =l shl %midcl, 32
+    %ph0 =l add %p3, %midhi
+    %ph1 =l add %ph0, %midc32
+    %prhi =l add %ph1, %clol
+    %k =l add %i, %j
+    %rkoff =l mul %k, 8
+    %rkptr =l add %r, %rkoff
+    %rk =l loadl %rkptr
+    %rknv =l add %rk, %prlo
+    %c0 =w cultl %rknv, %rk
+    %c0l =l extsw %c0
+    storel %rknv, %rkptr
+    %k1 =l add %k, 1
+    %rk1off =l mul %k1, 8
+    %rk1ptr =l add %r, %rk1off
+    %rk1 =l loadl %rk1ptr
+    %phc0 =l add %prhi, %c0l
+    %rk1nv =l add %rk1, %phc0
+    %c1a =w cultl %phc0, %prhi
+    %c1b =w cultl %rk1nv, %rk1
+    %c1al =l extsw %c1a
+    %c1bl =l extsw %c1b
+    %c1 =l add %c1al, %c1bl
+    storel %rk1nv, %rk1ptr
+    jmp @carry_loop
+@carry_loop
+    %ck =l phi @mul128 %k1, @cback %ck1
+    %cc =l phi @mul128 %c1, @cback %cc1l
+    %ccz =w ceql %cc, 0
+    jnz %ccz, @inner_inc, @carry_body
+@carry_body
+    %ck1 =l add %ck, 1
+    %rckoff =l mul %ck1, 8
+    %rckptr =l add %r, %rckoff
+    %rck =l loadl %rckptr
+    %rcknv =l add %rck, %cc
+    %cc1 =w cultl %rcknv, %rck
+    %cc1l =l extsw %cc1
+    storel %rcknv, %rckptr
+    jmp @cback
+@cback
+    jmp @carry_loop
+@inner_inc
+    %i1 =l add %i, 1
+    jmp @inner_loop
+@outer_inc
+    %j1 =l add %j, 1
+    jmp @outer_loop
+@compute_sig
+    jmp @sig_loop
+@sig_loop
+    %sig =l phi @compute_sig %nk, @scont %sig_prev
+    %sigz =w ceql %sig, 0
+    jnz %sigz, @done, @sig_check
+@sig_check
+    %sig_prev =l sub %sig, 1
+    %rsoff =l mul %sig_prev, 8
+    %rsptr =l add %r, %rsoff
+    %rsv =l loadl %rsptr
+    %rsnz =w cnel %rsv, 0
+    jnz %rsnz, @done, @scont
+@scont
+    jmp @sig_loop
+@done
+    ret %sig
+}
+</previous>
+It failed:
+<failure>
+Compilation failed at stage qbe:
+qbe:-:1: unknown keyword I
+</failure>
+Write a corrected, complete version. Same output format; output only the code.

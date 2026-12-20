@@ -1,0 +1,294 @@
+# sort_lines -- print the lines of stdin sorted in ascending byte-wise order.
+# x86-64 Linux, static, no libc: _start plus raw syscalls only.
+# Line descriptor (16 bytes): qword pointer to first byte, qword length.
+# Comparison is memcmp-like on unsigned bytes; a prefix sorts before the
+# longer line. Sorting is a bottom-up merge sort over the descriptors.
+
+.globl _start
+
+.text
+
+_start:
+    # ---- read all of stdin into inbuf (capacity 65536) ----
+    xor r14d, r14d               # total bytes read so far
+read_loop:
+    mov rdx, 65536
+    sub rdx, r14                 # bytes still fitting in inbuf
+    jz read_done                 # input beyond capacity (outside spec)
+    lea rsi, [rip + inbuf]
+    add rsi, r14                 # buf = inbuf + total
+    xor edi, edi                 # fd = 0 (stdin)
+    xor eax, eax                 # SYS_read = 0
+    syscall
+    test rax, rax
+    jle read_done                # 0 = end of input, negative = error
+    add r14, rax
+    jmp read_loop
+read_done:
+    # ---- split the input into lines ----
+    lea r12, [rip + inbuf]       # scan pointer
+    mov r13, r12
+    add r13, r14                 # one past the last input byte
+    mov rbx, r12                 # first byte of the current line
+    lea r14, [rip + line_desc]   # descriptor write cursor
+    xor r15d, r15d               # number of lines
+parse_loop:
+    cmp r12, r13
+    jae parse_end                # scanned everything
+    movzx eax, byte ptr [r12]
+    cmp al, 10                   # 0x0A newline
+    je parse_newline
+    inc r12
+    jmp parse_loop
+parse_newline:
+    cmp r15, 4096
+    jae parse_done               # more lines than the table holds (outside spec)
+    mov qword ptr [r14], rbx     # descriptor: pointer to line start
+    mov rax, r12
+    sub rax, rbx
+    mov qword ptr [r14 + 8], rax # descriptor: length (newline excluded)
+    add r14, 16
+    inc r15
+    inc r12
+    mov rbx, r12                 # next line starts after the newline
+    jmp parse_loop
+parse_end:
+    cmp rbx, r13
+    jae parse_done               # ended on a newline (or empty input): no extra line
+    cmp r15, 4096
+    jae parse_done
+    mov qword ptr [r14], rbx     # final line without trailing newline
+    mov rax, r13
+    sub rax, rbx                 # length = end - start
+    mov qword ptr [r14 + 8], rax
+    add r14, 16
+    inc r15
+parse_done:
+    # ---- sort the descriptors with a bottom-up merge sort ----
+    lea r12, [rip + line_desc]   # source array
+    cmp r15, 2
+    jb sort_done                 # 0 or 1 line: already sorted
+    lea r13, [rip + line_tmp]    # destination array
+    mov r14, r15                 # n
+    mov ebx, 1                   # run width
+sort_width_loop:
+    cmp rbx, r14
+    jae sort_done
+    xor ebp, ebp                 # i = 0
+sort_pass_loop:
+    cmp rbp, r14
+    jae sort_pass_done
+    mov rcx, rbp
+    add rcx, rbx                 # i + width
+    cmp rcx, r14
+    cmova rcx, r14               # mid = min(i + width, n)
+    mov r8, rbp
+    add r8, rbx
+    add r8, rbx                  # i + 2 * width
+    cmp r8, r14
+    cmova r8, r14                # end = min(i + 2 * width, n)
+    mov rdi, r12                 # src
+    mov rsi, r13                 # dst
+    mov rdx, rbp                 # i
+    call merge
+    add rbp, rbx
+    add rbp, rbx                 # i += 2 * width
+    jmp sort_pass_loop
+sort_pass_done:
+    xchg r12, r13                # swap source and destination
+    shl rbx, 1                   # width *= 2
+    jmp sort_width_loop
+sort_done:
+    # r12 = sorted descriptor array, r15 = number of lines
+    # ---- build the output in outbuf ----
+    lea r13, [rip + outbuf]      # output write cursor
+    xor r14d, r14d               # line index
+output_loop:
+    cmp r14, r15
+    jae output_done
+    mov rax, r14
+    shl rax, 4
+    add rax, r12                 # &desc[i]
+    mov rsi, qword ptr [rax]     # line pointer
+    mov rcx, qword ptr [rax + 8] # line length
+    mov rdi, r13
+    rep movsb                    # copy the line bytes
+    mov byte ptr [rdi], 10       # every line is printed with a newline
+    inc rdi
+    mov r13, rdi
+    inc r14
+    jmp output_loop
+output_done:
+    # ---- write outbuf to stdout ----
+    lea rsi, [rip + outbuf]
+    mov rdx, r13
+    sub rdx, rsi                 # total output size
+write_loop:
+    test rdx, rdx
+    jz write_done
+    mov eax, 1                   # SYS_write = 1
+    mov edi, 1                   # fd = 1 (stdout)
+    syscall
+    test rax, rax
+    jle write_done               # 0 or error: stop writing
+    add rsi, rax
+    sub rdx, rax
+    jmp write_loop
+write_done:
+    xor edi, edi                 # exit status 0
+    mov eax, 60                  # SYS_exit = 60
+    syscall
+
+# ---- cmp_desc: compare two line descriptors ----
+# in:  rsi = &descA, rdi = &descB
+# out: eax = -1 if A < B, 0 if A == B, +1 if A > B
+# clobbers: rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11
+cmp_desc:
+    mov rdx, qword ptr [rsi + 8] # lenA
+    mov rcx, qword ptr [rdi + 8] # lenB
+    mov rsi, qword ptr [rsi]     # ptrA
+    mov rdi, qword ptr [rdi]     # ptrB
+    mov r8, rdx
+    cmp r8, rcx
+    cmova r8, rcx                # r8 = min(lenA, lenB)
+    xor eax, eax                 # byte index i = 0
+cmp_chunk:
+    mov r9, r8
+    sub r9, rax                  # common bytes still to compare
+    cmp r9, 8
+    jb cmp_tail
+    mov r10, qword ptr [rsi + rax]
+    mov r11, qword ptr [rdi + rax]
+    xor r10, r11
+    jnz cmp_diffq                # this 8-byte block differs
+    add rax, 8
+    jmp cmp_chunk
+cmp_tail:
+    test r9, r9
+    jz cmp_prefix                # whole common part equal
+cmp_tail_loop:
+    movzx r10d, byte ptr [rsi + rax]
+    movzx r11d, byte ptr [rdi + rax]
+    cmp r10d, r11d
+    jne cmp_diffb
+    inc rax
+    dec r9
+    jnz cmp_tail_loop
+cmp_prefix:
+    cmp rdx, rcx                 # equal common part: shorter line first
+    jb cmp_less
+    ja cmp_greater
+    xor eax, eax
+    ret
+cmp_diffb:
+    cmp r10d, r11d
+    jb cmp_less
+    jmp cmp_greater
+cmp_diffq:
+    bsf r10, r10                 # lowest differing bit of the qword xor
+    shr r10, 3                   # byte index inside the 8-byte block
+    add rax, r10                 # absolute index of the first differing byte
+    movzx r10d, byte ptr [rsi + rax]
+    movzx r11d, byte ptr [rdi + rax]
+    cmp r10d, r11d
+    jb cmp_less
+cmp_greater:
+    mov eax, 1
+    ret
+cmp_less:
+    mov eax, -1
+    ret
+
+# ---- merge: merge src[i..mid) and src[mid..end) into dst[i..end) ----
+# in: rdi = src base, rsi = dst base, rdx = i, rcx = mid, r8 = end
+# (descriptor indices; descriptors are 16 bytes each)
+# preserves rbx, rbp, r12, r13, r14, r15
+merge:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi                 # src base
+    mov r13, rsi                 # dst base
+    mov rax, rdx
+    shl rax, 4
+    add r12, rax                 # r12 = p1 = &src[i]
+    add r13, rax                 # r13 = out = &dst[i]
+    mov rax, rcx
+    sub rax, rdx
+    shl rax, 4
+    lea r14, [r12 + rax]         # r14 = p1end = &src[mid]
+    mov rax, r8
+    sub rax, rdx
+    shl rax, 4
+    lea r15, [r12 + rax]         # r15 = p2end = &src[end]
+    mov rbp, r14                 # rbp = p2 = &src[mid]
+merge_loop:
+    cmp r12, r14
+    je merge_rest2               # left run exhausted: copy rest of right run
+    cmp rbp, r15
+    je merge_rest1               # right run exhausted: copy rest of left run
+    mov rsi, r12
+    mov rdi, rbp
+    call cmp_desc
+    test eax, eax
+    jg merge_take2               # left > right: take from the right run
+    mov rax, qword ptr [r12]     # take from the left run (stable on ties)
+    mov qword ptr [r13], rax
+    mov rax, qword ptr [r12 + 8]
+    mov qword ptr [r13 + 8], rax
+    add r12, 16
+    add r13, 16
+    jmp merge_loop
+merge_take2:
+    mov rax, qword ptr [rbp]
+    mov qword ptr [r13], rax
+    mov rax, qword ptr [rbp + 8]
+    mov qword ptr [r13 + 8], rax
+    add rbp, 16
+    add r13, 16
+    jmp merge_loop
+merge_rest1:
+    cmp r12, r14
+    je merge_done
+    mov rax, qword ptr [r12]
+    mov qword ptr [r13], rax
+    mov rax, qword ptr [r12 + 8]
+    mov qword ptr [r13 + 8], rax
+    add r12, 16
+    add r13, 16
+    jmp merge_rest1
+merge_rest2:
+    cmp rbp, r15
+    je merge_done
+    mov rax, qword ptr [rbp]
+    mov qword ptr [r13], rax
+    mov rax, qword ptr [rbp + 8]
+    mov qword ptr [r13 + 8], rax
+    add rbp, 16
+    add r13, 16
+    jmp merge_rest2
+merge_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+.bss
+.balign 8
+inbuf:
+    .zero 65600                  # 65536 bytes of input capacity + slack
+.balign 8
+outbuf:
+    .zero 69696                  # output: input bytes + one newline per line + slack
+.balign 8
+line_desc:
+    .zero 65536                  # 4096 descriptors of 16 bytes
+.balign 8
+line_tmp:
+    .zero 65536                  # merge sort scratch, same size

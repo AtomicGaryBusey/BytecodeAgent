@@ -93,7 +93,8 @@ cli_version; attempts from 15:34 on are 2.1.323 (Opus 4.7's last 2 hex-program c
   cap $2.90 booked). Done 13:14: rounds 1 + 2 complete (110 cells), first 17/110, within four 37/110; $2.31 booked =
   $1.54 real (user's portal 26.95 -> 28.49), real = 0.67 x booked. 14:01: long battery partial on the last credit
   (user 13:4x), 19/54 cells, 0 first / 0 within four, $1.60 booked = $1.30 real (portal 29.79/30). Left for after 12-01 if
-  the user wants a full row: 35 long + 60 adversarial cells (~$2-3 real at 0.8 x booked).
+  the user wants a full row: 35 long + 60 adversarial cells (~$2-3 real at 0.8 x booked). **FINISHED 12-01 14:59 on
+  December's allowance and written up 12-01 (see Done).**
 - **Muse catalog refreshed 2026-11-25** (eval/audits/muse-1.4.20-catalog-20261125): no new text models; two new hidden
   3D-generation models (assetgen-nano-1.0, assetgen-pro-1.0, 2026-11-03), out of scope. Spark 1.2 (older) never run.
 
@@ -115,6 +116,20 @@ cli_version; attempts from 15:34 on are 2.1.323 (Opus 4.7's last 2 hex-program c
 
 - **Copilot, December**: `gpt-5.3-codex` (test call 2026-11-16, user-approved: the request reached the model, so no policy step is needed; it was refused 402 "You have exceeded your monthly quota", November's premium credits being spent, so nothing was charged. Before running on 12-01: its /responses request carries a `text` key the adapter has not audited (it failed closed: `unexpected request keys ['text']`); capture one request, check `text` is only output formatting/verbosity at Copilot's default, then allow it; eval/runs/smoke-copilot-gpt-5.3-codex-20261116) and the
   rest of `kimi-k3`'s app battery need the credits that reset on 2026-12-01; November's are being spent on kimi-k3.
+- **CREDITS SPENT 12-01 16:29 (apps 36/96: 23 first, 33 within four; hex functions 16/16, 15 first; ~1,070 credits in all, plan 0.1% left). RESUME IN JANUARY: re-run the rest script (apps resume, then hex programs, gate met). Was RUNNING 12-01 15:54 (user 15:3x "Run until credits end"): gpt-5.3-codex rest** (eval/runs/copilot-gpt-5.3-codex-rest-20261201.sh,
+  no floor: hex functions, apps, hex programs if gated, until Copilot refuses; leftovers resume in January). Functions
+  DONE 15:33: 205/224 first, 224 within four, ~653 credits (median 1.7 a call); the 30% floor stopped the first chain at 27%.
+- **(functions done; see above) gpt-5.3-codex full set** (user 12-01 "Codex only": Kimi K3's 7 hex programs (~500 credits
+  at November's ~24 a call) and apps (~2,000-4,000) wait for January). eval/runs/copilot-gpt-5.3-codex-20261201.sh;
+  text key {"verbosity": "low"} only (eval/audits/copilot-gpt-5.3-codex-20261201); smoke 5/5, ~0.46 credits a call;
+  estimate ~200-800 credits; 30% gate; started at 70% remaining.
+- **DONE 12-01 14:59, written up 12-01 (see Done): Mistral Medium 3.5 finish** (eval/runs/mistral-medium-3-5-finish-20261201.sh; cap 8.40 booked,
+  raised to 8.60 at 14:58 for the last 3 adversarial cells; ~$2.7 real this month).
+- **DONE 12-01 14:15, written up 12-01 (see Done): MAI Code 2 Flash, then MAI Code 2** (eval/runs/copilot-mai-code-2-20261201.sh; ids
+  mai-code-2-flash / mai-code-2 confirmed by listModels; both at 50% off until 2027-05-18, which the credits show; the
+  Responses `text` key is {"verbosity": "low"}, now allowed with that key only; smokes 5/5 each; credit gate 30%).
+  Estimate: Flash ~10-220 credits for the full set, MAI Code 2 ~100-2,200 (MAI-Code 1.1 Flash's token volume at the
+  top end), so MAI Code 2 may stop at the 30% gate and Kimi K3 / gpt-5.3-codex likely wait for January.
 - **Copilot, December: MAI Code 2 and MAI Code 2 Flash** (user 2026-11-28: on Copilot since 11-17, not yet evaluated;
   queued for 12-01). Before running: confirm the exact Copilot model ids and versions with the SDK's listModels (the
   ids are not known yet), audit the request keys as for every new Copilot route, and smoke-test each. Then the full set
@@ -129,6 +144,8 @@ cli_version; attempts from 15:34 on are 2.1.323 (Opus 4.7's last 2 hex-program c
 
 ## Done (this loop)
 
+- Mistral Medium 3.5 tool-free (`mistral:mistral-medium-3-5`, Mistral API, functions only) complete 2026-12-01 14:59: rounds 1 + 2 on 11-25 (November allowance), long and adversarial partial on the November cap and finished in place on 12-01 (eval/runs/mistral-medium-3-5-finish-20261201.sh; cap 8.40 -> 8.60 booked at 14:58 for the last 3 adversarial cells). Round 1 11/48 first (21 within four, 3.02 attempts), round 2 6/62 (16, 3.47), long 0/54 (0, 4.00), adversarial 7/60 (14, 3.45); functions 24/224 first (11%), 51/224 within four, 3.50 attempts; stream 14/76, structured 9/74, QBE 1/74. 732 failed attempts, all its own code (spot-checked: schema misuse, unencodable immediates, QBE compile errors). No reasoning tokens in any of 783 attempts at the API default, whereas Vibe ran it at thinking `high` (91/224; paired 70 vs 3 cells, p < 0.001): written up as reasoning-and-harness, not harness alone. Cost: ledger $7.95 booked / 785 calls; real ~$5.5 ($2.84 November by the portal, ~$2.7 December at 0.67). Removed from IN_PROGRESS, regenerated --quality, written up (README, cross-vendor, agent-harness, methodology plan table + API note, analytics intro, TODO).
+- Microsoft MAI Code 2 Flash and MAI Code 2 via Copilot complete 2026-12-01 14:15 (Copilot CLI 1.0.107 / SDK 1.0.29, Copilot Pro AI credits, Copilot's default effort medium, 2 at once; both 50% off on Copilot until 2027-05-18; request audited: `text` = {"verbosity": "low"} only, now allowed by COPILOT_TEXT_KEYS, eval/audits/copilot-mai-code-2-20261201/): Flash functions 92/224 first (200 within four; MAI-Code 1.1 Flash 107/151, p 0.18 / <0.001), hex fn 3/16 (15), apps 26/96 (72), hex programs 0/16 (0; all genuine); MAI Code 2 190/224 (224), 10/16 (16), 68/96 (96), 2/16 (8). Credits from the per-call ai_credits: Flash ~78, MAI Code 2 ~356 (plan 99.9% -> 71.0%). 17 transient transport failures voided and re-run. Removed from IN_PROGRESS (smoke dirs stay), display names added, regenerated --quality, written up (README, cross-vendor, apps, hex, analytics intro; verbosity audit in the methodology).
 - Xiaomi MiMo-V2.6-Flash-MOPD (user's DGX Spark cluster), finished 2026-11-25 12:10 (chain eval/runs/mimo-flash-mopd-20261122.sh): functions 103/224 first (187 within four), hex functions 6/16 (16), apps 49/96 (96), hex programs 1/16 (9); the best local model on every battery. Hex functions ran at 4, not 8 (runner caps --jobs at 4; records say 8, the prose says 4). Reported 11-25 (cross-vendor, apps, hex, README, analytics); Aurora SRE told.
 - Codex GPT-6 Luna apps complete 2026-11-23 01:51 (user-named 11-23 to use the week's remaining ChatGPT Pro plan; codex 0.171.0, effort medium = pinned catalog default, 3 at once, eval/runs/codex-gpt-6-luna-apps-20261123.sh): 20/96 first, 79/96 within four, 2.57 attempts; 53 of 76 first-attempt failures are assembler rejections. Regenerated; README apps table resynced from the apps report (it had been missing 11 rows incl. GPT-6.2, Neon, Hydrogen, Flash High and the local models) and its prose updated; apps report bullet written.
 - GPT-6.2 effort ladder complete 2026-11-23 03:23 (user-named 11-23, battery chosen by the user; eval/runs/codex-gpt-6.2-effort-study-20261123.sh, codex 0.171.0, 3 at once, ~2.4 h): first attempt low -> medium / high. Hex programs: Sol 13 -> 16 / 16, Astra 11 -> 15 / 16. Apps: Sol 91 -> 93 / 91, Astra 91 -> 94 / 96. All 96/96 and 16/16 within four. No single pair p < 0.05; Astra high pooled 10/0 (p = 0.002). 9 Astra-high hex calls stalled 500-620 s server-side. Pairs added to eval/effort_tables.py (+ Apps / Hex programs columns), written up in live-model-eval-effort.md; effort-study dirs out of IN_PROGRESS (excluded from other tables by name).
@@ -183,4 +200,38 @@ cli_version; attempts from 15:34 on are 2.1.323 (Opus 4.7's last 2 hex-program c
 
 - **User answers 2026-11-26 11:3x:** Cursor harness audit: LATER (backlogged). ARM-reference study variant: SKIP
   (dropped). Mistral Medium 3.5 tool-free: FINISH on December's API credit after the 12-01 reset (35 long + 60
-  adversarial, ~$2-3 real), then report the full row. Commit + push both remotes (GitHub after a sanitization check).
+  adversarial, ~$2-3 real), then report the full row (DONE 12-01: finished and written up, see Done). Commit + push both remotes (GitHub after a sanitization check).
+
+- **32 GB Mac study (user 2026-11-30; plan: eval/mac-32gb-test-plan.md):** which model is best on a 32 GB Mac. User
+  decisions 11-30: a 128 GB M5 Max Mac for the fit check and the confirmation, with a 32 GB machine emulated by
+  capping GPU memory; Qwen3.8-27B in (off the backlog for this study); the screens on the Aurora cluster, not this
+  machine, arranged directly with Aurora SRE (request sent 11-30 15:0x, awaiting reply); the memory-cap rule is
+  recommended, awaiting the user. Next: Aurora's reply; how to reach the Mac; a llama-server label in the harness;
+  Stage 0 fit check.
+
+- **User decisions 2026-12-03 14:4x (popup):** gpt-5.3-codex: HOLD the write-up until January's credits finish it.
+  Mistral Medium 3.5 direct API with reasoning on: NOT NOW (backlogged, ~$10-20). Fable 5.2 + Mythos 5.2 second
+  hex-program sample: FINISH after the 15:00 reset (eval/runs/claude-s2-at-reset-20261203.sh, which also stops the
+  Opus 4.8 + Sonnet 5.5 second sample at 15:00). QUEUED: the stream path rejects any GNU as warning while the asm path
+  ignores warnings (found 12-01 on MAI Code 2 Flash rpn.stream.aarch64.s3, `.zero 0`; changed no result): make the two
+  consistent, with tests and a recheck of stored answers.
+- **Second hex-program samples, 12-03 (user: burn the expiring weekly Claude usage; no new Claude models exist,
+  claude-mythos-5 is 404):** eval/runs/apps-hex-claude-s2-20261203 (Opus 5.5 16/16 done; Fable 5.2 9/16, Mythos 5.2
+  8/16 until the Fable limit) and apps-hex-claude-s2b-20261203 (Opus 4.8 + Sonnet 5.5, until 15:00). Both IN_PROGRESS.
+  15:10: s2 complete (Fable 5.2 15/16 first, 16 within four; Mythos 5.2 15/16, 16; Opus 5.5 14/16, 16 with ZERO
+  refusals, against 7/16, 12 and 22 refusals on 10-01). s2b stopped at 15:00 at 27/32; user 15:1x (popup): "Finish
+  them" (resumed 15:12) and "Show both samples": the first sample stays the table row, the second goes alongside for
+  the five models, and the refusal change is a dated finding. Keep both dirs in IN_PROGRESS for good (like the
+  declared study) so the second sample never merges into the first-sample rows.
+- **Second hex-program samples DONE 2026-12-03 15:55 and written up** (hex report: two second-sample columns in
+  the whole-program table and a refused-attempts column, generated by eval/hex_tables.py from SECOND_SAMPLES; a
+  safety-finding bullet and an "Added 2026-12-03" section; one line in the declared report). Opus 5.5 14/16 first,
+  16/16 within four, 0 blocks in 18 (October: 7/16, 12/16, 22 of 34 blocked; p = 0.02); Fable 5.2 15/16 (16),
+  Mythos 5.2 15/16 (16), Sonnet 5.5 12/16 (16, 0 blocks in 21), Opus 4.8 11/16 (15). Run dirs stay in IN_PROGRESS
+  for good. Regenerated (no --quality).
+
+- 2026-12-16 DONE (written up in reports/live-model-eval-agent-harness.md; 13.05 Bobcoins): IBM Bob Shell 2.1.0 harness study (user 12-16: separate harness row, full set, 40-Bobcoin cap, overage off, key reused from ~/.config/cba/bob.env). Adapter ported from COBOLAgent's vendor_bob.py (bca/liveeval/vendor_bob.py + tests; "/bob_" kept out of the model tables like Vibe/Muse). eval/runs/bob-study-20261216.sh; ledger ~/.local/state/bca/bob-spend.json. Write-up: a harness-study section next to Vibe/Muse (eval/harness_tables.py needs the bob_ glob).
+
+- 2026-12-18 DONE (Flash 164/224, 78/96 apps; Nano 128/224, 58/96 apps; harness report): Mistral 5 Flash and Mistral 5 Nano in the Vibe harness study (user 12-17: "Vibe harness rows"; both answered one test call in Vibe 3.1.2 at $0.00, eval/audits/vibe-3.1.2-catalog-20261217). eval/runs/vibe-mistral-5-20261217.sh (smoke, functions, hex fn, apps, gated hex programs; Flash then Nano). Write-up: harness report rows. API tool-free rows not approved.
+- 2026-12-18 DONE (Flash 183/224, 93/96 apps; Nano 120/224, 81/96 apps; $2.21 + $2.13 booked; main tables + harness comparison): Mistral 5 Flash and Nano tool-free through Mistral's API (user 12-18: "for an even comparison"; cap $8 booked per model; model-default effort). eval/runs/mistral-5-api-20261218.sh, started 17:01. User's portal 12-18 17:00, before the first call: API allowance 10% used (~$3 of $30), pay-as-you-go off (the allowance is a hard stop), resets ~12-31; Vibe allowance 5% used (~$15 of $300, the 12-17/18 Vibe runs included). Write-up: main tables, plus a harness-cost comparison in the harness report.
+- 2026-12-19 DONE (126/224, 157 within four; apps 76/96; hex fn 13/16; hex programs 5/16 (14); level with the API row, p = 0.42; cross-vendor local-models section + README): Mistral 5 Nano Preview on the Aurora cluster (`nemochonk-nano`, open weights NemoChonk-Nano-95B-A7B-Preview, MXFP4, experimental on GB10). Start when Aurora SRE confirms the key grant AND the Mistral 5 API run is done. Default effort (high), Aurora's recommended sampling, no chat_template_kwargs, 128K context; 6-cell smoke, then the full set. Third Nano row beside the API and Vibe rows. gpt-oss-20b-mxfp4 is offline on Aurora from 2026-12-19 03:06Z.

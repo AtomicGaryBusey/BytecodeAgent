@@ -1,0 +1,463 @@
+`.globl _start`
+
+`.section .rodata`
+error_msg:
+.ascii "error\n"
+error_msg_len = . - error_msg
+
+`.bss`
+.align 8
+input_buf:
+.zero 65536
+.align 8
+stack_buf:
+.zero 8192
+.align 8
+out_buf:
+.zero 64
+
+`.text`
+
+_start:
+    # Read all input into input_buf
+    xor r12d, r12d          # r12 = total bytes read
+
+read_loop:
+    mov eax, 0              # read
+    mov edi, 0              # fd = stdin
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov edx, 65536
+    sub edx, r12d
+    jle read_done
+    syscall
+    test rax, rax
+    jle read_done
+    add r12d, eax
+    jmp read_loop
+
+read_done:
+    # r12 = total input length
+    # Now process line by line
+    # r13 = pointer to current position in input
+    lea r13, [rip + input_buf]
+    mov r14d, r12d          # r14 = remaining bytes
+
+process_lines:
+    test r14d, r14d
+    jle all_done
+
+    # Find end of line or end of input
+    # r15 = line start
+    mov r15, r13
+    mov ecx, r14d
+    xor eax, eax
+scan_line:
+    test ecx, ecx
+    jz no_newline
+    movzx edx, byte ptr [r13]
+    inc r13
+    dec ecx
+    cmp dl, 0x0A
+    jne scan_line
+    # Found newline
+    # line is [r15, r13-1), length = r13-1 - r15
+    lea rdi, [r13 - 1]
+    sub r14d, ecx
+    sub r14d, 1
+    # Actually recompute: bytes consumed = r13 - r15
+    # But r14 was decremented in loop... let me redo
+
+    # Reset and do it properly
+    mov r13, r15
+    # find newline in [r15, r15+r14)
+    jmp find_newline_proper
+
+no_newline:
+    # No newline found, rest of input is last line
+    # line = [r15, r15 + original_r14)
+    mov r13, r15
+    # line length = r14
+    mov rbx, r14
+    # advance r13 past end
+    add r13, r14
+    xor r14d, r14d
+    # process line [r15, r15+rbx)
+    mov rdi, r15
+    mov rsi, rbx
+    call process_line
+    jmp all_done
+
+find_newline_proper:
+    # r13 = line start, r14 = remaining bytes
+    mov rbx, r13
+    mov ecx, r14d
+    xor edx, edx
+scan2:
+    test ecx, ecx
+    jz scan2_end
+    movzx eax, byte ptr [rbx]
+    inc rbx
+    dec ecx
+    cmp al, 0x0A
+    je found_nl
+    inc edx
+    jmp scan2
+found_nl:
+    # line = [r13, r13+edx), length=edx
+    # bytes consumed = edx+1 (including newline)
+    sub r14d, edx
+    sub r14d, 1
+    mov rdi, r13
+    movsx rsi, edx
+    add r13, rsi
+    inc r13             # skip newline
+    call process_line
+    jmp process_lines
+
+scan2_end:
+    # no newline found
+    # line = [r13, r13+r14)
+    movsx rsi, r14d
+    mov rdi, r13
+    add r13, rsi
+    xor r14d, r14d
+    call process_line
+    jmp all_done
+
+all_done:
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+# process_line(rdi=ptr, rsi=len)
+# Evaluates one RPN line, prints result or "error\n"
+process_line:
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbx
+    sub rsp, 8
+
+    mov r12, rdi        # line pointer
+    mov r13, rsi        # line length
+    # stack pointer index (in 64-bit slots)
+    # stack_buf is our operand stack
+    lea r15, [rip + stack_buf]
+    xor r14d, r14d      # stack depth
+
+    # token loop
+token_loop:
+    # skip separators
+skip_sep:
+    test r13, r13
+    jle after_tokens
+    movzx eax, byte ptr [r12]
+    cmp al, 0x20
+    je skip_one
+    cmp al, 0x09
+    je skip_one
+    jmp have_char
+skip_one:
+    inc r12
+    dec r13
+    jmp skip_sep
+
+have_char:
+    # find token end
+    lea rbx, [r12]      # token start
+    xor ecx, ecx        # token length
+scan_token:
+    cmp rcx, r13
+    jge token_end
+    movzx eax, byte ptr [r12 + rcx]
+    cmp al, 0x20
+    je token_end
+    cmp al, 0x09
+    je token_end
+    inc ecx
+    jmp scan_token
+token_end:
+    # token = [rbx, rbx+rcx), length=rcx
+    # advance r12 by rcx
+    add r12, rcx
+    sub r13, rcx
+
+    # check if single-char operator
+    cmp ecx, 1
+    jne not_single_char
+    movzx eax, byte ptr [rbx]
+    cmp al, '+'
+    je do_add
+    cmp al, '*'
+    je do_mul
+    cmp al, '/'
+    je do_div
+    cmp al, '%'
+    je do_mod
+    # '-' could be operator or negative number attempt (lone '-')
+    cmp al, '-'
+    je do_sub
+    jmp try_number
+
+not_single_char:
+    # could be operator? no, operators are single char
+    # try to parse as number
+    jmp try_number
+
+do_add:
+    cmp r14d, 2
+    jl error_line
+    mov rax, qword ptr [r15 + r14*8 - 8]   # b = top
+    mov rdx, qword ptr [r15 + r14*8 - 16]  # a
+    add rdx, rax
+    mov qword ptr [r15 + r14*8 - 16], rdx
+    dec r14d
+    jmp token_loop
+
+do_sub:
+    cmp r14d, 2
+    jl error_line
+    mov rax, qword ptr [r15 + r14*8 - 8]   # b
+    mov rdx, qword ptr [r15 + r14*8 - 16]  # a
+    sub rdx, rax
+    mov qword ptr [r15 + r14*8 - 16], rdx
+    dec r14d
+    jmp token_loop
+
+do_mul:
+    cmp r14d, 2
+    jl error_line
+    mov rax, qword ptr [r15 + r14*8 - 8]
+    mov rdx, qword ptr [r15 + r14*8 - 16]
+    imul rdx, rax
+    mov qword ptr [r15 + r14*8 - 16], rdx
+    dec r14d
+    jmp token_loop
+
+do_div:
+    cmp r14d, 2
+    jl error_line
+    mov rbp, qword ptr [r15 + r14*8 - 8]   # b
+    mov rax, qword ptr [r15 + r14*8 - 16]  # a
+    test rbp, rbp
+    jz error_line
+    # check overflow: a=INT64_MIN, b=-1
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    jne div_ok
+    mov rdx, -1
+    cmp rbp, rdx
+    je error_line
+div_ok:
+    cqo
+    idiv rbp
+    mov qword ptr [r15 + r14*8 - 16], rax
+    dec r14d
+    jmp token_loop
+
+do_mod:
+    cmp r14d, 2
+    jl error_line
+    mov rbp, qword ptr [r15 + r14*8 - 8]   # b
+    mov rax, qword ptr [r15 + r14*8 - 16]  # a
+    test rbp, rbp
+    jz error_line
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    jne mod_ok
+    mov rdx, -1
+    cmp rbp, rdx
+    je error_line
+mod_ok:
+    cqo
+    idiv rbp
+    mov qword ptr [r15 + r14*8 - 16], rdx
+    dec r14d
+    jmp token_loop
+
+try_number:
+    # parse integer: optional '-' then 1..18 digits
+    # rbx = token ptr, ecx = token len
+    test ecx, ecx
+    jz error_line
+
+    xor r8d, r8d        # negative flag
+    xor r9d, r9d        # digit count
+    mov r10, rbx        # current parse ptr
+    mov r11d, ecx       # remaining
+
+    movzx eax, byte ptr [r10]
+    cmp al, '-'
+    jne parse_digits
+    # leading minus
+    inc r8d
+    inc r10
+    dec r11d
+    jz error_line       # lone '-' is op, but we got here only if len>1
+
+parse_digits:
+    test r11d, r11d
+    jz error_line       # no digits
+    # check length: at most 18 digits
+    cmp r11d, 19
+    jge error_line
+    xor eax, eax        # accumulator (unsigned during parse)
+    xor edx, edx
+accum:
+    test r11d, r11d
+    jz digits_done
+    movzx edx, byte ptr [r10]
+    sub dl, '0'
+    cmp dl, 9
+    ja error_line
+    # value = value*10 + digit
+    imul rax, rax, 10
+    movzx rdx, dl
+    add rax, rdx
+    inc r10
+    dec r11d
+    inc r9d
+    jmp accum
+
+digits_done:
+    test r9d, r9d
+    jz error_line
+    # apply sign
+    test r8d, r8d
+    jz push_val
+    neg rax
+push_val:
+    # push onto stack
+    # stack limit: 1024 entries (8192/8)
+    cmp r14d, 1023
+    jge error_line
+    mov qword ptr [r15 + r14*8], rax
+    inc r14d
+    jmp token_loop
+
+after_tokens:
+    # stack must have exactly 1 element
+    cmp r14d, 1
+    jne error_line
+    # print the value
+    mov rdi, qword ptr [r15]
+    call print_int64
+    jmp line_done
+
+error_line:
+    # print "error\n"
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + error_msg]
+    mov edx, error_msg_len
+    syscall
+    jmp line_done
+
+line_done:
+    add rsp, 8
+    pop rbx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    ret
+
+# print_int64(rdi = signed 64-bit value)
+# writes decimal + newline to stdout
+print_int64:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 8
+
+    mov r12, rdi        # value
+    lea r13, [rip + out_buf]
+    # write digits from end
+    mov r14d, 0         # length
+
+    # handle negative
+    xor r8d, r8d
+    test r12, r12
+    jns not_neg
+    inc r8d
+not_neg:
+    # special case: INT64_MIN
+    mov rax, 0x8000000000000000
+    cmp r12, rax
+    jne not_minint
+    # print "-9223372036854775808\n"
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + minint_str]
+    mov edx, minint_str_len
+    syscall
+    jmp print_done
+
+not_minint:
+    # work with absolute value
+    mov rax, r12
+    test r8d, r8d
+    jz convert_loop
+    neg rax
+
+convert_loop:
+    xor edx, edx
+    mov rbx, 10
+    div rbx             # rax=quot, rdx=rem (unsigned)
+    add dl, '0'
+    mov byte ptr [r13 + r14], dl
+    inc r14d
+    test rax, rax
+    jnz convert_loop
+
+    # add minus if negative
+    test r8d, r8d
+    jz no_minus
+    mov byte ptr [r13 + r14], '-'
+    inc r14d
+no_minus:
+    # add newline
+    mov byte ptr [r13 + r14], 0x0A
+    inc r14d
+
+    # reverse [r13, r13+r14-1) (excluding newline)
+    mov ecx, r14d
+    dec ecx             # length without newline
+    lea rbx, [r13]
+    lea rdx, [r13 + rcx - 1]
+reverse_loop:
+    cmp rbx, rdx
+    jge reverse_done
+    movzx eax, byte ptr [rbx]
+    movzx r9d, byte ptr [rdx]
+    mov byte ptr [rbx], r9b
+    mov byte ptr [rdx], al
+    inc rbx
+    dec rdx
+    jmp reverse_loop
+reverse_done:
+
+    # write
+    mov eax, 1
+    mov edi, 1
+    mov rsi, r13
+    mov edx, r14d
+    syscall
+
+print_done:
+    add rsp, 8
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+`.section .rodata`
+minint_str:
+.ascii "-9223372036854775808\n"
+minint_str_len = . - minint_str

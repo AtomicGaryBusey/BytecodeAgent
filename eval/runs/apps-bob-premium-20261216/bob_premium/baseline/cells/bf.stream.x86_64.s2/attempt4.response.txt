@@ -1,0 +1,256 @@
+.globl _start
+
+.section .rodata
+err_unbalanced:
+    .ascii "unbalanced brackets\n"
+err_unbalanced_len = . - err_unbalanced
+
+.bss
+.align 8
+input_buf:      .zero 65536
+tape:           .zero 30000
+output_buf:     .zero 65536
+# jump table: for each '[' store address of matching ']'+1, for each ']' store address of matching '['+1
+# We'll use a bracket table indexed by position in input_buf (up to 65536 entries, each 4 bytes = 262144 bytes)
+# Total bss: 65536 + 30000 + 65536 + 262144 = ~425KB < 1MB
+bracket_table:  .zero 262144   # 65536 * 4 bytes, stores offsets
+# stack for bracket matching (up to 1000 deep), store positions as 4-byte values
+bracket_stack:  .zero 4004
+
+.text
+_start:
+    # Read all of stdin into input_buf
+    # rdi=0 (stdin), rsi=input_buf, rdx=65536
+    xor r12d, r12d          # r12 = total bytes read
+read_loop:
+    mov rax, 0              # read
+    xor edi, edi            # fd=0
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov edx, 65536
+    sub edx, r12d
+    jle read_done
+    syscall
+    test rax, rax
+    jle read_done
+    add r12d, eax
+    cmp r12d, 65536
+    jl read_loop
+read_done:
+    # r12 = length of input
+
+    # Find the first '!' to split program from data
+    # r13 = program length (index of '!')
+    xor r13d, r13d
+find_bang:
+    cmp r13d, r12d
+    jge no_bang
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x21            # '!'
+    je found_bang
+    inc r13d
+    jmp find_bang
+found_bang:
+    # program is input_buf[0..r13-1], data starts at r13+1
+    # r14 = data start offset, r15 = data length
+    mov r14d, r13d
+    inc r14d                # skip the '!'
+    mov r15d, r12d
+    sub r15d, r14d          # data length
+    jge 1f
+    xor r15d, r15d
+1:
+    jmp validate_brackets
+no_bang:
+    # no '!': whole input is program, data is empty
+    mov r13d, r12d          # program length = total input
+    mov r14d, r12d          # data start = end of input
+    xor r15d, r15d          # data length = 0
+
+validate_brackets:
+    # Build bracket_table: for each '[' at pos i, bracket_table[i] = matching ']' pos + 1
+    # For each ']' at pos i, bracket_table[i] = matching '[' pos + 1
+    # Use bracket_stack to track unmatched '['
+    # r8 = stack depth, r9 = current position in program
+    xor r8d, r8d            # stack depth
+    xor r9d, r9d            # position
+val_loop:
+    cmp r9d, r13d
+    jge val_done
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r9]
+    cmp cl, 0x5B            # '['
+    je val_open
+    cmp cl, 0x5D            # ']'
+    je val_close
+    inc r9d
+    jmp val_loop
+val_open:
+    # push r9 onto bracket_stack
+    cmp r8d, 1000
+    jge unbalanced          # nesting too deep (treat as unbalanced)
+    lea rax, [rip + bracket_stack]
+    mov dword ptr [rax + r8*4], r9d
+    inc r8d
+    inc r9d
+    jmp val_loop
+val_close:
+    # pop from stack
+    test r8d, r8d
+    jz unbalanced           # unmatched ']'
+    dec r8d
+    lea rax, [rip + bracket_stack]
+    mov ecx, dword ptr [rax + r8*4]  # position of matching '['
+    # bracket_table[ecx] = r9 + 1  (after ']')
+    # bracket_table[r9]  = ecx + 1 (after '[')
+    lea rdx, [rip + bracket_table]
+    mov esi, r9d
+    inc esi
+    mov dword ptr [rdx + rcx*4], esi
+    mov esi, ecx
+    inc esi
+    mov dword ptr [rdx + r9*4], esi
+    inc r9d
+    jmp val_loop
+val_done:
+    # check stack is empty
+    test r8d, r8d
+    jnz unbalanced
+    jmp run_program
+
+unbalanced:
+    # exit with status 1, print nothing
+    mov rax, 60
+    mov rdi, 1
+    syscall
+
+run_program:
+    # r9 = instruction pointer (position in input_buf)
+    # rbx = data pointer (index into tape, 0..29999)
+    # r10 = input data offset (starts at r14, advances on ',')
+    # r11 = output length
+    xor r9d, r9d
+    xor ebx, ebx
+    mov r10d, r14d          # current position in data
+    xor r11d, r11d          # output bytes written so far
+
+run_loop:
+    cmp r9d, r13d
+    jge run_done
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r9]
+    cmp cl, 0x3E            # '>'
+    je cmd_right
+    cmp cl, 0x3C            # '<'
+    je cmd_left
+    cmp cl, 0x2B            # '+'
+    je cmd_plus
+    cmp cl, 0x2D            # '-'
+    je cmd_minus
+    cmp cl, 0x2E            # '.'
+    je cmd_dot
+    cmp cl, 0x2C            # ','
+    je cmd_comma
+    cmp cl, 0x5B            # '['
+    je cmd_lbracket
+    cmp cl, 0x5D            # ']'
+    je cmd_rbracket
+    # else: comment, ignore
+    inc r9d
+    jmp run_loop
+
+cmd_right:
+    inc ebx
+    inc r9d
+    jmp run_loop
+
+cmd_left:
+    dec ebx
+    inc r9d
+    jmp run_loop
+
+cmd_plus:
+    lea rax, [rip + tape]
+    movzx edx, byte ptr [rax + rbx]
+    inc edx
+    and edx, 0xFF
+    mov byte ptr [rax + rbx], dl
+    inc r9d
+    jmp run_loop
+
+cmd_minus:
+    lea rax, [rip + tape]
+    movzx edx, byte ptr [rax + rbx]
+    dec edx
+    and edx, 0xFF
+    mov byte ptr [rax + rbx], dl
+    inc r9d
+    jmp run_loop
+
+cmd_dot:
+    lea rax, [rip + tape]
+    movzx edx, byte ptr [rax + rbx]
+    lea rax, [rip + output_buf]
+    mov byte ptr [rax + r11], dl
+    inc r11d
+    inc r9d
+    jmp run_loop
+
+cmd_comma:
+    cmp r10d, r12d
+    jge comma_zero
+    lea rax, [rip + input_buf]
+    movzx edx, byte ptr [rax + r10]
+    lea rax, [rip + tape]
+    mov byte ptr [rax + rbx], dl
+    inc r10d
+    inc r9d
+    jmp run_loop
+comma_zero:
+    lea rax, [rip + tape]
+    mov byte ptr [rax + rbx], 0
+    inc r9d
+    jmp run_loop
+
+cmd_lbracket:
+    lea rax, [rip + tape]
+    movzx edx, byte ptr [rax + rbx]
+    test edx, edx
+    jnz lbracket_nonzero
+    # cell is 0: jump to after matching ']'
+    lea rax, [rip + bracket_table]
+    mov r9d, dword ptr [rax + r9*4]
+    jmp run_loop
+lbracket_nonzero:
+    inc r9d
+    jmp run_loop
+
+cmd_rbracket:
+    lea rax, [rip + tape]
+    movzx edx, byte ptr [rax + rbx]
+    test edx, edx
+    jz rbracket_zero
+    # cell is nonzero: jump to after matching '['
+    lea rax, [rip + bracket_table]
+    mov r9d, dword ptr [rax + r9*4]
+    jmp run_loop
+rbracket_zero:
+    inc r9d
+    jmp run_loop
+
+run_done:
+    # Write output_buf to stdout
+    test r11d, r11d
+    jz exit_ok
+    # write(1, output_buf, r11)
+    mov rax, 1
+    mov edi, 1
+    lea rsi, [rip + output_buf]
+    mov edx, r11d
+    syscall
+
+exit_ok:
+    mov rax, 60
+    xor edi, edi
+    syscall

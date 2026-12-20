@@ -1,0 +1,258 @@
+# bf -- a Brainfuck interpreter for x86-64 Linux (AMD64), freestanding, no libc.
+# Standard input: program bytes, then the first '!' (0x21), then the input bytes.
+# If there is no '!', the whole input is the program and the input is empty.
+
+.text
+.globl _start
+
+_start:
+# read all of stdin into inbuf
+# r14 = write cursor, r15 = end of inbuf
+    lea r14, [rip + inbuf]
+    lea r15, [rip + inbuf_end]
+read_loop:
+    cmp r14, r15
+    jae read_done
+# read(0, r14, r15 - r14)
+    xor eax, eax
+    xor edi, edi
+    mov rsi, r14
+    mov rdx, r15
+    sub rdx, r14
+    syscall
+    test rax, rax
+    jle read_done
+    add r14, rax
+    jmp read_loop
+read_done:
+# split at the first '!'
+# rsi = inbuf base, rbx = total length
+# result: rdi = program length, r14 = input cursor, r15 = input end
+    lea rsi, [rip + inbuf]
+    mov rbx, r14
+    sub rbx, rsi
+    lea r15, [rsi + rbx]
+    mov rdi, rsi
+    mov al, 0x21
+    test rbx, rbx
+    jz no_bang
+    mov rcx, rbx
+    repne scasb
+    jne no_bang
+    mov r14, rdi
+    dec rdi
+    sub rdi, rsi
+    jmp have_split
+no_bang:
+    mov r14, r15
+    mov rdi, rbx
+have_split:
+# compile the program into cmd[] and check the brackets
+# cmd entry (8 bytes): byte 0 = opcode code, dword at +4 = jump target
+# codes: 1='>' 2='<' 3='+' 4='-' 5='.' 6=',' 7='[' 8=']', 0 = end marker
+# rsi = program cursor, rcx = bytes left, rdi = cmd write pointer
+# r8 = cmd base, r9 = bracket stack pointer, r10 = bracket stack base
+    mov rcx, rdi
+    lea rdi, [rip + cmd]
+    mov r8, rdi
+    lea r9, [rip + bstack]
+    mov r10, r9
+compile_loop:
+    test rcx, rcx
+    jz compile_done
+    movzx eax, byte ptr [rsi]
+    inc rsi
+    dec rcx
+    cmp al, 62
+    je c_right
+    cmp al, 60
+    je c_left
+    cmp al, 43
+    je c_plus
+    cmp al, 45
+    je c_minus
+    cmp al, 46
+    je c_dot
+    cmp al, 44
+    je c_comma
+    cmp al, 91
+    je c_open
+    cmp al, 93
+    je c_close
+    jmp compile_loop
+c_right:
+    mov al, 1
+    jmp c_emit
+c_left:
+    mov al, 2
+    jmp c_emit
+c_plus:
+    mov al, 3
+    jmp c_emit
+c_minus:
+    mov al, 4
+    jmp c_emit
+c_dot:
+    mov al, 5
+    jmp c_emit
+c_comma:
+    mov al, 6
+    jmp c_emit
+c_emit:
+    mov byte ptr [rdi], al
+    mov dword ptr [rdi + 4], 0
+    add rdi, 8
+    jmp compile_loop
+c_open:
+    mov byte ptr [rdi], 7
+    mov dword ptr [rdi + 4], 0
+    lea rax, [rip + bstack_end]
+    cmp r9, rax
+    jae unbalanced
+    mov rax, rdi
+    sub rax, r8
+    shr rax, 3
+    mov dword ptr [r9], eax
+    add r9, 4
+    add rdi, 8
+    jmp compile_loop
+c_close:
+    cmp r9, r10
+    je unbalanced
+    sub r9, 4
+    mov edx, dword ptr [r9]
+    mov byte ptr [rdi], 8
+    lea rax, [rdx + 1]
+    mov dword ptr [rdi + 4], eax
+    mov rax, rdi
+    sub rax, r8
+    shr rax, 3
+    inc rax
+    mov dword ptr [r8 + rdx*8 + 4], eax
+    add rdi, 8
+    jmp compile_loop
+compile_done:
+    cmp r9, r10
+    jne unbalanced
+# run the program
+# rbx = current tape cell, r12 = program counter, r13 = cmd base
+# r10 = dispatch table, r14 = input cursor, r15 = input end
+# rbp = output cursor, r8 = output base, r9 = output end
+    lea rbx, [rip + tape]
+    lea r12, [rip + cmd]
+    mov r13, r12
+    lea r10, [rip + dtable]
+    lea rbp, [rip + outbuf]
+    mov r8, rbp
+    lea r9, [rip + outbuf_end]
+exec_loop:
+    movzx eax, byte ptr [r12]
+    add r12, 8
+    jmp qword ptr [r10 + rax*8]
+op_right:
+    inc rbx
+    jmp exec_loop
+op_left:
+    dec rbx
+    jmp exec_loop
+op_plus:
+    inc byte ptr [rbx]
+    jmp exec_loop
+op_minus:
+    dec byte ptr [rbx]
+    jmp exec_loop
+op_dot:
+    mov al, byte ptr [rbx]
+    mov byte ptr [rbp], al
+    inc rbp
+    cmp rbp, r9
+    jb exec_loop
+    mov rsi, r8
+    mov rdx, rbp
+    sub rdx, r8
+    call write_all
+    mov rbp, r8
+    jmp exec_loop
+op_comma:
+    cmp r14, r15
+    jae comma_zero
+    mov al, byte ptr [r14]
+    inc r14
+    mov byte ptr [rbx], al
+    jmp exec_loop
+comma_zero:
+    mov byte ptr [rbx], 0
+    jmp exec_loop
+op_lbracket:
+    cmp byte ptr [rbx], 0
+    jne exec_loop
+    mov eax, dword ptr [r12 - 4]
+    lea r12, [r13 + rax*8]
+    jmp exec_loop
+op_rbracket:
+    cmp byte ptr [rbx], 0
+    je exec_loop
+    mov eax, dword ptr [r12 - 4]
+    lea r12, [r13 + rax*8]
+    jmp exec_loop
+exec_done:
+    mov rsi, r8
+    mov rdx, rbp
+    sub rdx, r8
+    call write_all
+    xor edi, edi
+    mov eax, 60
+    syscall
+# write_all: write rdx bytes at rsi to fd 1
+write_all:
+    test rdx, rdx
+    jz wa_done
+wa_loop:
+    mov eax, 1
+    mov edi, 1
+    syscall
+    test rax, rax
+    jle wa_done
+    add rsi, rax
+    sub rdx, rax
+    jnz wa_loop
+wa_done:
+    ret
+# unbalanced brackets: print nothing, exit with status 1
+unbalanced:
+    mov edi, 1
+    mov eax, 60
+    syscall
+
+.section .rodata
+.balign 8
+dtable:
+    .quad exec_done
+    .quad op_right
+    .quad op_left
+    .quad op_plus
+    .quad op_minus
+    .quad op_dot
+    .quad op_comma
+    .quad op_lbracket
+    .quad op_rbracket
+
+.bss
+.balign 8
+inbuf:
+    .zero 131072
+inbuf_end:
+.balign 8
+tape:
+    .zero 30000
+.balign 8
+outbuf:
+    .zero 131072
+outbuf_end:
+.balign 8
+cmd:
+    .zero 524296
+.balign 8
+bstack:
+    .zero 8192
+bstack_end:

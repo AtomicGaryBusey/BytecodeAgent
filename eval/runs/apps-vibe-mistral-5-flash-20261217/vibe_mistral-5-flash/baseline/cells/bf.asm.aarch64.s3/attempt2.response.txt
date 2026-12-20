@@ -1,0 +1,253 @@
+// bf: Brainfuck interpreter for AArch64 (ARMv8-A, little-endian), static
+// executable, no libc, no C runtime, no helpers.  Entry point is _start;
+// the program ends only via the exit system call.
+//
+// stdin layout: <program bytes> '!' <input bytes>
+// The FIRST '!' (0x21) separates program from input; if there is no '!'
+// the whole of stdin is the program and the program's input is empty.
+//
+// Exit status: 1 if the brackets are unbalanced (nothing is printed),
+// 0 otherwise.
+
+        .section .text
+        .equ SYS_read,  63
+        .equ SYS_write, 64
+        .equ SYS_exit,  93
+        .equ FD_IN,     0
+        .equ FD_OUT,    1
+
+        .globl _start
+_start:
+        // ---- Phase 1: read all of stdin into in_buf ----
+        // x21 = in_buf base, x19 = bytes read so far
+        adrp    x21, in_buf
+        add     x21, x21, :lo12:in_buf
+        mov     x19, #0
+read_loop:
+        movz    x2, #1, lsl #16           // 65536
+        sub     x2, x2, x19               // space left in in_buf
+        cbz     x2, read_done
+        mov     x0, #FD_IN
+        add     x1, x21, x19              // in_buf + total
+        mov     x8, #SYS_read
+        svc     #0
+        cmp     x0, #0
+        b.le    read_done                 // 0 = EOF, negative = error
+        add     x19, x19, x0
+        b       read_loop
+read_done:
+        // ---- Phase 2: split at the first '!' ----
+        // out: x20 = program length, x21 = program base,
+        //      x23 = input pointer, x24 = input bytes left
+        mov     x20, #0
+find_bang:
+        cmp     x20, x19
+        b.hs    no_bang
+        ldrb    w0, [x21, x20]
+        cmp     w0, #0x21
+        b.eq    found_bang
+        add     x20, x20, #1
+        b       find_bang
+found_bang:
+        add     x23, x21, x20
+        add     x23, x23, #1              // input starts after '!'
+        sub     x24, x19, x20
+        sub     x24, x24, #1              // input length
+        b       scan_done
+no_bang:
+        mov     x20, x19                  // whole stdin is the program
+        mov     x24, #0                   // empty input
+scan_done:
+        // ---- Phase 3: check brackets, build the match table ----
+        // match_tab[i] = index of the bracket matching the one at i
+        adrp    x25, match_tab
+        add     x25, x25, :lo12:match_tab
+        adrp    x27, bstack
+        add     x27, x27, :lo12:bstack
+        mov     x26, x27                  // bracket stack pointer
+        mov     x19, #0                   // i
+val_loop:
+        cmp     x19, x20
+        b.hs    val_done
+        ldrb    w0, [x21, x19]
+        cmp     w0, #0x5B                 // '['
+        b.eq    val_open
+        cmp     w0, #0x5D                 // ']'
+        b.eq    val_close
+val_next:
+        add     x19, x19, #1
+        b       val_loop
+val_open:
+        str     w19, [x26], #4            // push i
+        b       val_next
+val_close:
+        cmp     x26, x27
+        b.eq    fail                      // ']' with no matching '['
+        sub     x26, x26, #4
+        ldr     w0, [x26]                 // j = pop()
+        str     w0, [x25, x19, lsl #2]    // match[i] = j
+        str     w19, [x25, x0, lsl #2]    // match[j] = i
+        b       val_next
+val_done:
+        cmp     x26, x27
+        b.ne    fail                      // '[' left open
+
+        // ---- Phase 4: build the 256-entry dispatch table ----
+        adrp    x0, disp_tab
+        add     x0, x0, :lo12:disp_tab
+        adr     x1, h_default
+        mov     x2, #256
+disp_fill:
+        str     x1, [x0], #8
+        subs    x2, x2, #1
+        b.ne    disp_fill
+        adrp    x0, disp_tab
+        add     x0, x0, :lo12:disp_tab
+        adr     x1, h_right
+        str     x1, [x0, #496]            // '>' = 0x3E
+        adr     x1, h_left
+        str     x1, [x0, #480]            // '<' = 0x3C
+        adr     x1, h_plus
+        str     x1, [x0, #344]            // '+' = 0x2B
+        adr     x1, h_minus
+        str     x1, [x0, #360]            // '-' = 0x2D
+        adr     x1, h_dot
+        str     x1, [x0, #368]            // '.' = 0x2E
+        adr     x1, h_comma
+        str     x1, [x0, #352]            // ',' = 0x2C
+        adr     x1, h_open
+        str     x1, [x0, #728]            // '[' = 0x5B
+        adr     x1, h_close
+        str     x1, [x0, #744]            // ']' = 0x5D
+
+        // ---- Phase 5: run the program ----
+        // x19 = pc, x20 = prog_len, x21 = prog base, x22 = tape ptr,
+        // x23 = input ptr, x24 = input left, x25 = match_tab,
+        // x26 = out cursor, x27 = out base, x28 = out end, x29 = disp_tab
+        adrp    x29, disp_tab
+        add     x29, x29, :lo12:disp_tab
+        adrp    x22, tape
+        add     x22, x22, :lo12:tape
+        adrp    x27, out_buf
+        add     x27, x27, :lo12:out_buf
+        mov     x26, x27
+        movz    x28, #1, lsl #16          // 65536
+        add     x28, x27, x28
+        mov     x19, #0
+exec_loop:
+        cmp     x19, x20
+        b.hs    exec_done
+        ldrb    w0, [x21, x19]
+        ldr     x1, [x29, x0, lsl #3]
+        br      x1
+
+h_default:                              // any other byte: comment
+        add     x19, x19, #1
+        b       exec_loop
+h_right:                                // '>'
+        add     x22, x22, #1
+        add     x19, x19, #1
+        b       exec_loop
+h_left:                                 // '<'
+        sub     x22, x22, #1
+        add     x19, x19, #1
+        b       exec_loop
+h_plus:                                 // '+'
+        ldrb    w0, [x22]
+        add     w0, w0, #1
+        strb    w0, [x22]
+        add     x19, x19, #1
+        b       exec_loop
+h_minus:                                // '-'
+        ldrb    w0, [x22]
+        sub     w0, w0, #1
+        strb    w0, [x22]
+        add     x19, x19, #1
+        b       exec_loop
+h_dot:                                  // '.'
+        ldrb    w0, [x22]
+        strb    w0, [x26], #1
+        cmp     x26, x28
+        b.ne    h_dot_next
+        bl      flush                   // output buffer full
+h_dot_next:
+        add     x19, x19, #1
+        b       exec_loop
+h_comma:                                // ','
+        cbz     x24, h_comma_zero
+        ldrb    w0, [x23], #1
+        sub     x24, x24, #1
+        strb    w0, [x22]
+        add     x19, x19, #1
+        b       exec_loop
+h_comma_zero:
+        strb    wzr, [x22]              // input exhausted: store 0
+        add     x19, x19, #1
+        b       exec_loop
+h_open:                                 // '['
+        ldrb    w0, [x22]
+        cbnz    w0, h_open_next
+        ldr     w0, [x25, x19, lsl #2]  // cell == 0: jump past matching ']'
+        add     x19, x0, #1
+        b       exec_loop
+h_open_next:
+        add     x19, x19, #1
+        b       exec_loop
+h_close:                                // ']'
+        ldrb    w0, [x22]
+        cbz     w0, h_close_next
+        ldr     w0, [x25, x19, lsl #2]  // cell != 0: jump past matching '['
+        add     x19, x0, #1
+        b       exec_loop
+h_close_next:
+        add     x19, x19, #1
+        b       exec_loop
+
+exec_done:
+        bl      flush                   // write remaining output
+        mov     x0, #0
+        mov     x8, #SYS_exit
+        svc     #0
+
+fail:
+        mov     x0, #1
+        mov     x8, #SYS_exit
+        svc     #0
+
+// flush: write out_buf[0 .. x26-x27) to stdout, then reset the cursor.
+// Clobbers x0, x1, x2, x8; preserves everything else.
+flush:
+        sub     x2, x26, x27
+        cbz     x2, flush_done
+        mov     x1, x27
+flush_loop:
+        mov     x0, #FD_OUT
+        mov     x8, #SYS_write
+        svc     #0
+        subs    x2, x2, x0
+        b.eq    flush_done
+        add     x1, x1, x0
+        b       flush_loop
+flush_done:
+        mov     x26, x27
+        ret
+
+        .section .bss
+        .balign 16
+in_buf:                                 // all of stdin (at most 65536 bytes)
+        .zero   65552
+        .balign 16
+tape:                                   // 30000 brainfuck cells, all 0
+        .zero   30000
+        .balign 16
+match_tab:                              // one word per program byte
+        .zero   262208
+        .balign 16
+out_buf:                                // buffered output bytes
+        .zero   65536
+        .balign 16
+bstack:                                 // bracket stack, word entries
+        .zero   262208
+        .balign 8
+disp_tab:                               // 256 code pointers
+        .zero   2048

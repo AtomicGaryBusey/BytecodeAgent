@@ -1,0 +1,279 @@
+// sort_lines: print the lines of standard input sorted in ascending
+// byte-wise (unsigned memcmp) order, each line followed by a newline.
+// Linux AArch64 (ARMv8-A, little-endian), static executable, no libc.
+// Syscalls used: read = 63, write = 64, exit = 93.
+
+.text
+.globl _start
+
+// -------------------------------------------------------------------
+// cmp_lines - compare two lines byte by byte as unsigned bytes.
+//   in : x0 = ptr A, x1 = len A, x2 = ptr B, x3 = len B
+//   out: w0 < 0 if A < B, w0 == 0 if A == B, w0 > 0 if A > B
+//   clobbers x0-x7, preserves x8-x30
+// -------------------------------------------------------------------
+cmp_lines:
+    mov     x4, #0                  // i = 0
+cl_loop:
+    cmp     x4, x1
+    b.eq    cl_a_end                // i == len A
+    cmp     x4, x3
+    b.eq    cl_b_end                // i == len B (and i < len A)
+    ldrb    w5, [x0, x4]            // byte of A
+    ldrb    w6, [x2, x4]            // byte of B
+    cmp     w5, w6
+    b.ne    cl_diff
+    add     x4, x4, #1
+    b       cl_loop
+cl_a_end:
+    cmp     x4, x3
+    b.eq    cl_equal                // both ended: equal
+    mov     w0, #-1                 // A is a proper prefix of B: A < B
+    ret
+cl_b_end:
+    mov     w0, #1                  // B is a proper prefix of A: A > B
+    ret
+cl_equal:
+    mov     w0, #0
+    ret
+cl_diff:
+    sub     w0, w5, w6              // sign of (byteA - byteB) decides
+    ret
+
+// -------------------------------------------------------------------
+// write_all - write x2 bytes from x1 to file descriptor x0,
+//             looping until everything has been written.
+//   clobbers x0-x8, preserves x9-x30
+// -------------------------------------------------------------------
+write_all:
+    mov     x5, x0                  // fd
+    mov     x6, x1                  // current pointer
+    mov     x7, x2                  // bytes remaining
+wa_loop:
+    cmp     x7, #0
+    b.eq    wa_done
+    mov     x0, x5
+    mov     x1, x6
+    mov     x2, x7
+    mov     x8, #64                 // write
+    svc     #0
+    cmp     x0, #0
+    b.le    wa_done                 // 0 or error: stop
+    add     x6, x6, x0
+    sub     x7, x7, x0
+    b       wa_loop
+wa_done:
+    ret
+
+// -------------------------------------------------------------------
+// _start
+// -------------------------------------------------------------------
+_start:
+    // ---- read all of standard input into inbuf ----
+    adrp    x19, inbuf
+    add     x19, x19, :lo12:inbuf   // x19 = inbuf base
+    mov     x20, #0                 // x20 = total bytes read
+read_loop:
+    mov     x0, #0                  // fd = 0 (stdin)
+    add     x1, x19, x20            // buf = inbuf + total
+    mov     x2, #65536              // buffer capacity
+    sub     x2, x2, x20             // count = capacity - total
+    mov     x8, #63                 // read
+    svc     #0
+    cmp     x0, #0
+    b.le    read_done               // 0 means end of input
+    add     x20, x20, x0
+    b       read_loop
+read_done:
+    // x20 = total input length, x19 = inbuf
+
+    // ---- split input into lines ----
+    // descriptor = 16 bytes: { u64 pointer, u64 length }
+    mov     x21, #0                 // start offset of current line
+    mov     x22, #0                 // scan index i
+    adrp    x23, desc
+    add     x23, x23, :lo12:desc    // descriptor write pointer
+    mov     x24, #0                 // line count
+parse_loop:
+    cmp     x22, x20
+    b.ge    parse_done
+    ldrb    w0, [x19, x22]
+    cmp     w0, #10                 // 0x0A newline
+    b.ne    parse_next
+    cmp     x24, #4096              // descriptor array capacity guard
+    b.ge    parse_done
+    add     x0, x19, x21            // line pointer = inbuf + start
+    str     x0, [x23], #8
+    sub     x0, x22, x21            // line length = i - start
+    str     x0, [x23], #8
+    add     x24, x24, #1
+    add     x21, x22, #1            // next line starts after the newline
+parse_next:
+    add     x22, x22, #1
+    b       parse_loop
+parse_done:
+    cmp     x21, x20
+    b.ge    no_final                // input ended with newline (or empty)
+    cmp     x24, #4096
+    b.ge    no_final
+    add     x0, x19, x21            // final line without trailing newline
+    str     x0, [x23], #8
+    sub     x0, x20, x21
+    str     x0, [x23], #8
+    add     x24, x24, #1
+no_final:
+    mov     x20, x24                // x20 = number of lines n
+
+    // ---- bottom-up merge sort of the descriptor array ----
+    cmp     x20, #2
+    b.lt    sort_done
+    adrp    x21, desc
+    add     x21, x21, :lo12:desc    // x21 = src
+    adrp    x22, tmp
+    add     x22, x22, :lo12:tmp     // x22 = dst
+    mov     x23, #1                 // x23 = width
+width_loop:
+    cmp     x23, x20
+    b.ge    width_done
+    mov     x24, #0                 // i = 0
+outer_loop:
+    cmp     x24, x20
+    b.ge    outer_done
+    add     x25, x24, x23           // mid = min(i + width, n)
+    cmp     x25, x20
+    b.lt    1f
+    mov     x25, x20
+1:
+    add     x26, x24, x23           // right = min(i + 2*width, n)
+    add     x26, x26, x23
+    cmp     x26, x20
+    b.lt    2f
+    mov     x26, x20
+2:
+    mov     x27, x24                // a = i   (left run index)
+    mov     x28, x25                // b = mid (right run index)
+    mov     x29, x24                // k = i   (write index)
+inner_loop:
+    cmp     x27, x25
+    b.ge    inner_done
+    cmp     x28, x26
+    b.ge    inner_done
+    lsl     x15, x27, #4
+    add     x15, x21, x15           // &src[a]
+    ldr     x0, [x15]               // ptr A
+    ldr     x1, [x15, #8]           // len A
+    lsl     x16, x28, #4
+    add     x16, x21, x16           // &src[b]
+    ldr     x2, [x16]               // ptr B
+    ldr     x3, [x16, #8]           // len B
+    bl      cmp_lines
+    cmp     w0, #0
+    b.gt    take_b                  // src[a] > src[b]: take from right run
+    lsl     x15, x27, #4            // take src[a] (stable on equality)
+    add     x15, x21, x15
+    ldp     x0, x1, [x15]
+    lsl     x16, x29, #4
+    add     x16, x22, x16           // &dst[k]
+    stp     x0, x1, [x16]
+    add     x27, x27, #1
+    add     x29, x29, #1
+    b       inner_loop
+take_b:
+    lsl     x15, x28, #4            // take src[b]
+    add     x15, x21, x15
+    ldp     x0, x1, [x15]
+    lsl     x16, x29, #4
+    add     x16, x22, x16
+    stp     x0, x1, [x16]
+    add     x28, x28, #1
+    add     x29, x29, #1
+    b       inner_loop
+inner_done:
+copy_a:
+    cmp     x27, x25                // copy rest of left run
+    b.ge    copy_b
+    lsl     x15, x27, #4
+    add     x15, x21, x15
+    ldp     x0, x1, [x15]
+    lsl     x16, x29, #4
+    add     x16, x22, x16
+    stp     x0, x1, [x16]
+    add     x27, x27, #1
+    add     x29, x29, #1
+    b       copy_a
+copy_b:
+    cmp     x28, x26                // copy rest of right run
+    b.ge    outer_next
+    lsl     x15, x28, #4
+    add     x15, x21, x15
+    ldp     x0, x1, [x15]
+    lsl     x16, x29, #4
+    add     x16, x22, x16
+    stp     x0, x1, [x16]
+    add     x28, x28, #1
+    add     x29, x29, #1
+    b       copy_b
+outer_next:
+    mov     x24, x26                // i = right
+    b       outer_loop
+outer_done:
+    mov     x15, x21                // swap src and dst
+    mov     x21, x22
+    mov     x22, x15
+    lsl     x23, x23, #1            // width *= 2
+    b       width_loop
+width_done:
+    adrp    x0, desc
+    add     x0, x0, :lo12:desc
+    cmp     x21, x0
+    b.eq    sort_done               // result already in desc
+    mov     x1, x20
+    lsl     x1, x1, #4              // bytes to copy = n * 16
+copy_back:
+    cmp     x1, #0
+    b.eq    sort_done
+    ldp     x2, x3, [x21], #16
+    stp     x2, x3, [x0], #16
+    sub     x1, x1, #16
+    b       copy_back
+sort_done:
+
+    // ---- write the sorted lines to standard output ----
+    adrp    x19, desc
+    add     x19, x19, :lo12:desc    // current descriptor
+output_loop:
+    cmp     x20, #0
+    b.eq    output_done
+    ldr     x1, [x19]               // line pointer
+    ldr     x2, [x19, #8]           // line length
+    mov     x0, #1                  // fd = 1 (stdout)
+    bl      write_all
+    adrp    x1, nl_char
+    add     x1, x1, :lo12:nl_char   // newline byte
+    mov     x2, #1
+    mov     x0, #1
+    bl      write_all
+    add     x19, x19, #16
+    sub     x20, x20, #1
+    b       output_loop
+output_done:
+    mov     x0, #0                  // exit status 0
+    mov     x8, #93                 // exit
+    svc     #0
+halt:
+    b       halt                    // exit never returns
+
+.section .rodata
+nl_char:
+    .byte   10
+
+.bss
+.balign 16
+inbuf:
+    .zero   65600                   // input buffer (capacity 65536 + slack)
+.balign 16
+desc:
+    .zero   65536                   // 4096 line descriptors { ptr, len }
+.balign 16
+tmp:
+    .zero   65536                   // merge sort scratch, same shape

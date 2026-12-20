@@ -1,0 +1,641 @@
+Write the complete program `json_lint`: a static Linux executable for x86-64 (AMD64), written in assembly. There is no C library, no C runtime and no helper code: you write the entry point `_start`, every function, every table and string, and make the system calls yourself.
+
+Entry state (as the Linux kernel sets it up): execution starts at the label `_start`. rsp is 16-byte aligned and points at argc = 0, followed by the NULL terminators of an empty argv, an empty envp and an empty auxiliary vector: the program gets no arguments. Every other general-purpose register is zero, and the direction flag is clear. There is no return address: `_start` must never return with `ret`; the program ends only through the exit system call.
+
+System calls: the `syscall` instruction, with the system call number in rax and the arguments in rdi, rsi, rdx; the result comes back in rax. The kernel overwrites rcx and r11; every other register is preserved. Exactly these four are available:
+- read = 0: read(fd = 0, buf, count) reads up to count bytes of standard input into buf; returns the number of bytes read, 0 at end of input.
+- write = 1: write(fd, buf, count) with fd 1 (standard output) or 2 (standard error); returns count.
+- exit = 60: exit(status) ends the program; the exit status is the low 8 bits of status.
+- exit_group = 231: the same as exit.
+Any other system call number, another file descriptor, `int 0x80` or `sysenter` stops the program with an error, and so does a buffer that is not entirely inside the program's memory.
+
+Memory: the program's own sections plus a stack of 1 MiB below the entry sp. There is no heap (no brk, no mmap, no malloc): put working storage in `.bss` (zero-initialised), at most 1 MiB in total, or on the stack. Code is not writable. Any access outside these areas stops the program. Each test run may execute at most 50,000,000 instructions.
+
+Output format: one complete assembly source file in GNU assembler (GNU as) syntax, Intel flavour without register prefixes: the harness puts `.intel_syntax noprefix` in front of your text, so do not write it yourself. Examples: `mov rax, qword ptr [rbx + rcx*8]`, `movzx eax, byte ptr [rsi]`, `lea rsi, [rip + buffer]`. Comments start with `#`; do not use `;`.
+Allowed in the file:
+- Sections: `.text` (code), `.section .rodata` (read-only data), `.data` (initialised writable data), `.bss` (zero-initialised space: only `.zero`/`.space` and alignment). Instructions go in `.text` only.
+- Data directives: `.byte`, `.short`/`.2byte`, `.word` (2 bytes on this target), `.long`/`.int`/`.4byte`, `.quad`/`.8byte`, `.ascii`, `.asciz`/`.string`, `.zero`/`.space`, alignment with `.align`/`.balign`/`.p2align`, and `.globl`/`.global` (write `.globl _start`).
+- Labels `name:` in any section, and GNU local labels `1:` referenced as `1f` (next) / `1b` (previous).
+- Constants: `.equ name, value` (or `.set name, value`, or `name = value`), where value is a number or a difference of labels defined earlier in the same section (e.g. `msg_len = . - msg`). Define every constant before its first use.
+- Addressing data: rip-relative, `lea rdi, [rip + table]` or `mov al, byte ptr [rip + table + 3]`. The program is linked at fixed low addresses, so absolute forms (`mov esi, offset buffer`, `movzx eax, byte ptr [table + rcx]`) work as well.
+Not allowed: macros (`.macro`, `.rept`, `.irp`), conditional assembly (`.if`), `.include`, `.incbin`, `.fill`, `.org`, `.comm`/`.lcomm`, `.inst`, `.cfi_*` directives, section stacks (`.pushsection`) and any other section. No libc and no other library: there is nothing to link against, so every symbol you use must be defined in your file.
+Instruction set: x86-64 with SSE up to SSE4.2 (including SSSE3, SSE4.1 and crc32), POPCNT, LZCNT, BMI1/BMI2 (andn, bextr, blsi, blsr, tzcnt, bzhi, mulx, pdep, pext, rorx, sarx, shlx, shrx), MOVBE, AES-NI and PCLMULQDQ. Not supported (rejected): AVX, AVX2, AVX-512, FMA, F16C and every other VEX/EVEX vector instruction, ADX (adcx/adox; use adc) and SHA.
+Output ONLY the assembly source: no Markdown fences, no prose before or after it.
+
+Specification: Task `json_lint`: check that standard input is exactly one valid JSON document (RFC 8259 grammar) and report
+the byte offset of the first error.
+
+Grammar (byte-level):
+- document = ws value ws, and nothing else. ws = any number of the bytes space 0x20, tab 0x09, newline 0x0A,
+  carriage return 0x0D (only these four).
+- value = object | array | string | number | `true` | `false` | `null` (lowercase only).
+- object = `{` ws `}`, or `{` ws member (ws `,` ws member)* ws `}`, where member = string ws `:` ws value.
+  array = `[` ws `]`, or `[` ws value (ws `,` ws value)* ws `]`. No trailing commas.
+- string = `"` chars `"`. A char is any byte 0x20-0xFF except `"` (0x22) and `\` (0x5C) (bytes >= 0x80 are
+  accepted as they are; no UTF-8 validation), or an escape: `\` followed by one of `"` `\` `/` `b` `f` `n` `r`
+  `t`, or `\u` followed by exactly 4 hex digits (`0-9a-fA-F`; any code unit, surrogates are not checked).
+  Bytes 0x00-0x1F inside a string are errors.
+- number = `-`? int frac? exp?, where int = `0` | a digit `1`-`9` followed by any digits; frac = `.` and one or
+  more digits; exp = `e` or `E`, an optional `+` or `-`, and one or more digits. (So `01`, `+1`, `.5`, `1.`,
+  `1e`, `-` are not valid numbers.)
+
+Output: if the input is valid, print `ok\n` and exit with status 0. Otherwise print `error at N\n` (N in
+decimal, no padding) and exit with status 1, where N is the 0-based offset of the first byte at which the input
+stops being the beginning of some valid document: the first byte that no valid document could have at that
+position given all the bytes before it. If every byte of the input is such a valid beginning but the document is
+incomplete (this includes empty and whitespace-only input), N is the length of the input.
+
+Examples: `[1, 2]` ok; empty input `error at 0`; `[1,]` `error at 3`; `{"a" 1}` `error at 5`; `01` `error at 1`;
+`tru` `error at 3`; `trux` `error at 3`; `[1] x` `error at 4`; `"a<TAB>b"` (a raw tab byte) `error at 2`;
+`-` `error at 1`; `1.e5` `error at 2`.
+
+Limits: the input is at most 65536 bytes; arrays and objects are nested at most 1000 deep. These limits
+describe the inputs you will be given; you do not need to detect or report inputs that exceed them.
+
+Input and output (applies to this whole task):
+- The input is the complete contents of standard input (file descriptor 0). Read it with `read` until `read`
+  returns 0 (end of input). A `read` may return FEWER bytes than requested, at any position (in the middle of a
+  line, a token or a group of bytes), so keep calling it; only a return value of 0 means end of input.
+- Write the output to standard output (file descriptor 1). Only the bytes this task describes may appear on
+  standard output (standard error is ignored). Every output byte must be written before the program exits.
+- Finish with `exit` (or `exit_group`) and the exit status this task gives. The program must not run off the end
+  of its code or crash.
+
+Your previous attempt was:
+<previous>
+.globl _start
+
+.section .rodata
+msg_ok:        .ascii "ok\n"
+.equ LEN_OK, 3
+msg_err_pfx:   .ascii "error at "
+.equ LEN_ERR, 9
+msg_nl:        .ascii "\n"
+lit_true_b:    .ascii "true"
+lit_false_b:   .ascii "false"
+lit_null_b:    .ascii "null"
+
+.bss
+.align 16
+input_buf:     .zero 65536
+.align 8
+g_len:         .zero 8
+g_pos:         .zero 8
+g_errpos:      .zero 8
+
+.text
+
+cur_byte:
+    lea rcx, [rip + g_pos]
+    mov rcx, qword ptr [rcx]
+    lea rax, [rip + g_len]
+    cmp rcx, qword ptr [rax]
+    jge .Lcb_eof
+    lea rax, [rip + input_buf]
+    movzx eax, byte ptr [rax + rcx]
+    ret
+.Lcb_eof:
+    mov eax, -1
+    ret
+
+advance:
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1
+    ret
+
+update_errpos:
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rcx, [rip + g_errpos]
+    cmp rax, qword ptr [rcx]
+    jle .Lue_ret
+    mov qword ptr [rcx], rax
+.Lue_ret:
+    ret
+
+parse_ws:
+.Lpws_top:
+    call cur_byte
+    cmp eax, 0x20
+    je .Lpws_adv
+    cmp eax, 0x09
+    je .Lpws_adv
+    cmp eax, 0x0A
+    je .Lpws_adv
+    cmp eax, 0x0D
+    je .Lpws_adv
+    ret
+.Lpws_adv:
+    call advance
+    jmp .Lpws_top
+
+is_digit:
+    cmp eax, 0x30
+    jl .Lid_no
+    cmp eax, 0x39
+    jle .Lid_yes
+.Lid_no:
+    xor eax, eax
+    ret
+.Lid_yes:
+    mov eax, 1
+    ret
+
+is_hex_digit:
+    cmp eax, 0x30
+    jl .Lihd_no
+    cmp eax, 0x39
+    jle .Lihd_yes
+    cmp eax, 0x41
+    jl .Lihd_no
+    cmp eax, 0x46
+    jle .Lihd_yes
+    cmp eax, 0x61
+    jl .Lihd_no
+    cmp eax, 0x66
+    jle .Lihd_yes
+.Lihd_no:
+    xor eax, eax
+    ret
+.Lihd_yes:
+    mov eax, 1
+    ret
+
+parse_literal:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    lea rax, [rip + g_pos]
+    mov r13, qword ptr [rax]
+    xor rcx, rcx
+.Lpl_loop:
+    cmp rcx, r12
+    jge .Lpl_ok
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rdx, [rip + g_len]
+    cmp rax, qword ptr [rdx]
+    jge .Lpl_fail
+    lea rdx, [rip + input_buf]
+    movzx eax, byte ptr [rdx + rax]
+    movzx edx, byte ptr [rbx + rcx]
+    cmp eax, edx
+    jne .Lpl_fail
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1
+    inc rcx
+    jmp .Lpl_loop
+.Lpl_ok:
+    mov eax, 1
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lpl_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], r13
+    xor eax, eax
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+parse_true:
+    lea rdi, [rip + lit_true_b]
+    mov rsi, 4
+    jmp parse_literal
+
+parse_false:
+    lea rdi, [rip + lit_false_b]
+    mov rsi, 5
+    jmp parse_literal
+
+parse_null:
+    lea rdi, [rip + lit_null_b]
+    mov rsi, 4
+    jmp parse_literal
+
+parse_string:
+    push rbx
+    push r12
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x22
+    jne .Lps_fail
+    call advance
+.Lps_char:
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    cmp eax, 0x22
+    je .Lps_close
+    cmp eax, 0x5C
+    je .Lps_esc
+    cmp eax, 0x20
+    jl .Lps_fail
+    call advance
+    jmp .Lps_char
+.Lps_close:
+    call advance
+    mov eax, 1
+    pop r12
+    pop rbx
+    ret
+.Lps_esc:
+    call advance
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    cmp eax, 0x22
+    je .Lps_esc1
+    cmp eax, 0x5C
+    je .Lps_esc1
+    cmp eax, 0x2F
+    je .Lps_esc1
+    cmp eax, 0x62
+    je .Lps_esc1
+    cmp eax, 0x66
+    je .Lps_esc1
+    cmp eax, 0x6E
+    je .Lps_esc1
+    cmp eax, 0x72
+    je .Lps_esc1
+    cmp eax, 0x74
+    je .Lps_esc1
+    cmp eax, 0x75
+    je .Lps_uni
+    jmp .Lps_fail
+.Lps_esc1:
+    call advance
+    jmp .Lps_char
+.Lps_uni:
+    call advance
+    mov r12d, 4
+.Lps_hex:
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    call is_hex_digit
+    test eax, eax
+    jz .Lps_fail
+    call advance
+    dec r12d
+    jnz .Lps_hex
+    jmp .Lps_char
+.Lps_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+
+parse_number:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x2D
+    jne .Lpn_int
+    call advance
+    call cur_byte
+.Lpn_int:
+    cmp eax, 0x30
+    je .Lpn_zero
+    cmp eax, 0x31
+    jl .Lpn_fail
+    cmp eax, 0x39
+    jg .Lpn_fail
+    call advance
+.Lpn_dig1:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_frac
+    call advance
+    jmp .Lpn_dig1
+.Lpn_zero:
+    call advance
+.Lpn_frac:
+    call cur_byte
+    cmp eax, 0x2E
+    jne .Lpn_exp
+    call advance
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_fail
+    call advance
+.Lpn_fdig:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_exp
+    call advance
+    jmp .Lpn_fdig
+.Lpn_exp:
+    call cur_byte
+    cmp eax, 0x65
+    je .Lpn_eok
+    cmp eax, 0x45
+    je .Lpn_eok
+    jmp .Lpn_ok
+.Lpn_eok:
+    call advance
+    call cur_byte
+    cmp eax, 0x2B
+    je .Lpn_esign
+    cmp eax, 0x2D
+    je .Lpn_esign
+    jmp .Lpn_edig0
+.Lpn_esign:
+    call advance
+.Lpn_edig0:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_fail
+    call advance
+.Lpn_edig:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_ok
+    call advance
+    jmp .Lpn_edig
+.Lpn_ok:
+    mov eax, 1
+    pop rbx
+    ret
+.Lpn_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+parse_array:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x5B
+    jne .Lpa_fail
+    call advance
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x5D
+    je .Lpa_close
+    call parse_value
+    test eax, eax
+    jz .Lpa_fail
+.Lpa_loop:
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x5D
+    je .Lpa_close
+    cmp eax, 0x2C
+    jne .Lpa_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpa_fail
+    jmp .Lpa_loop
+.Lpa_close:
+    call advance
+    mov eax, 1
+    pop rbx
+    ret
+.Lpa_fail_here:
+    call update_errpos
+.Lpa_fail:
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+parse_object:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x7B
+    jne .Lpo_fail
+    call advance
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x7D
+    je .Lpo_close
+    call parse_string
+    test eax, eax
+    jz .Lpo_fail
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x3A
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpo_fail
+.Lpo_loop:
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x7D
+    je .Lpo_close
+    cmp eax, 0x2C
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_string
+    test eax, eax
+    jz .Lpo_fail
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x3A
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpo_fail
+    jmp .Lpo_loop
+.Lpo_close:
+    call advance
+    mov eax, 1
+    pop rbx
+    ret
+.Lpo_fail_here:
+    call update_errpos
+.Lpo_fail:
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+parse_value:
+    call cur_byte
+    cmp eax, 0x22
+    je .Lpv_str
+    cmp eax, 0x7B
+    je .Lpv_obj
+    cmp eax, 0x5B
+    je .Lpv_arr
+    cmp eax, 0x74
+    je .Lpv_true
+    cmp eax, 0x66
+    je .Lpv_false
+    cmp eax, 0x6E
+    je .Lpv_null
+    cmp eax, 0x2D
+    je .Lpv_num
+    cmp eax, 0x30
+    jl .Lpv_fail
+    cmp eax, 0x39
+    jle .Lpv_num
+.Lpv_fail:
+    call update_errpos
+    xor eax, eax
+    ret
+.Lpv_str:
+    call parse_string
+    ret
+.Lpv_obj:
+    call parse_object
+    ret
+.Lpv_arr:
+    call parse_array
+    ret
+.Lpv_true:
+    call parse_true
+    ret
+.Lpv_false:
+    call parse_false
+    ret
+.Lpv_null:
+    call parse_null
+    ret
+.Lpv_num:
+    call parse_number
+    ret
+
+print_uint64:
+    push rbp
+    push rbx
+    mov rbp, rsp
+    sub rsp, 24
+    lea r8, [rsp]
+    xor r9d, r9d
+    mov rax, rdi
+    mov r10, 10
+    test rax, rax
+    jnz .Lpu_loop
+    mov byte ptr [r8], 0x30
+    mov r9d, 1
+    jmp .Lpu_rev
+.Lpu_loop:
+    test rax, rax
+    jz .Lpu_rev
+    xor edx, edx
+    div r10
+    add dl, 0x30
+    mov byte ptr [r8 + r9], dl
+    inc r9d
+    jmp .Lpu_loop
+.Lpu_rev:
+    xor ecx, ecx
+    mov ebx, r9d
+    dec ebx
+.Lpu_rl:
+    cmp ecx, ebx
+    jge .Lpu_wrt
+    movzx eax, byte ptr [r8 + rcx]
+    movzx edx, byte ptr [r8 + rbx]
+    mov byte ptr [r8 + rcx], dl
+    mov byte ptr [r8 + rbx], al
+    inc ecx
+    dec ebx
+    jmp .Lpu_rl
+.Lpu_wrt:
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r8
+    movzx rdx, r9d
+    syscall
+    add rsp, 24
+    pop rbx
+    pop rbp
+    ret
+
+_start:
+    xor rbx, rbx
+.Lrdlp:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, rbx
+    mov rdx, 65536
+    sub rdx, rbx
+    syscall
+    test rax, rax
+    jle .Lrddone
+    add rbx, rax
+    cmp rbx, 65536
+    jl .Lrdlp
+.Lrddone:
+    lea rax, [rip + g_len]
+    mov qword ptr [rax], rbx
+
+    call parse_ws
+    call parse_value
+    test rax, rax
+    jz .Lmfail
+    call parse_ws
+    call cur_byte
+    cmp eax, -1
+    jne .Lmtrail
+
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_ok]
+    mov rdx, LEN_OK
+    syscall
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+.Lmtrail:
+    call update_errpos
+.Lmfail:
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_err_pfx]
+    mov rdx, LEN_ERR
+    syscall
+    lea rax, [rip + g_errpos]
+    mov rdi, qword ptr [rax]
+    call print_uint64
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_nl]
+    mov rdx, 1
+    syscall
+    mov rax, 60
+    mov rdi, 1
+    syscall
+</previous>
+It failed:
+<failure>
+GNU as rejected the program:
+line 507: operand size mismatch for `movzx'
+</failure>
+Write a corrected, complete version. Same output format; output only the code.

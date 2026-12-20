@@ -1,0 +1,547 @@
+// json_lint: verify that stdin is exactly one valid JSON document (RFC 8259)
+// and report the byte offset of the first error.
+// Static AArch64 (ARMv8-A, little-endian) Linux executable.
+// No libc, no crt, no helper code: entry point, all functions, tables and
+// strings are below; only read(63), write(64) and exit(93) are used.
+//
+// On success: prints "ok\n", exit status 0.
+// On failure: prints "error at N\n", exit status 1, where N is the offset of
+// the first byte that no valid document could have at that position given the
+// preceding bytes (N = input length when the input is only an incomplete but
+// valid prefix, including empty / whitespace-only input.
+//
+// Parser state, kept in callee-saved registers across all parser calls:
+//   x19 = cursor (pointer to the next unparsed byte)
+//   x20 = end of input (buf + length)
+//   x21 = error flag (0 = ok, 1 = error; whenever x21=1, x19 = error position)
+//   x23 = buf base
+//   x25 = exit status (set just before printing)
+
+        .equ    SYS_read, 63
+        .equ    SYS_write, 64
+        .equ    SYS_exit, 93
+        .equ    BUFSZ, 131072
+
+        .text
+        .globl  _start
+
+// ---------------------------------------------------------------------------
+// entry point
+// ---------------------------------------------------------------------------
+_start:
+        adrp    x23, buf
+        add     x23, x23, :lo12:buf      // x23 = buf base (kept throughout)
+        mov     x24, #0                  // x24 = bytes read so far
+
+read_loop:
+        mov     x0, #0                   // fd = 0 (stdin)
+        add     x1, x23, x24             // destination = buf + len
+        mov     x2, #BUFSZ
+        sub     x2, x2, x24              // room left in buf
+        cbz     x2, read_done
+        mov     x8, #SYS_read
+        svc     #0
+        cmp     x0, #0
+        b.le    read_done                // 0 = EOF, negative = error
+        add     x24, x24, x0
+        b       read_loop
+
+read_done:
+        mov     x19, x23                 // cursor = buf
+        add     x20, x23, x24            // end = buf + len
+        mov     x21, #0                  // no error yet
+        bl      parse_document
+        cbnz    x21, report_error
+
+        // valid document: print "ok\n", exit 0
+        adrp    x1, msg_ok
+        add     x1, x1, :lo12:msg_ok
+        mov     x2, #3                   // length of "ok\n"
+        mov     x25, #0
+        b       write_out
+
+report_error:
+        sub     x0, x19, x23             // N = cursor - buf
+        bl      itoa                     // x1 = digits ptr, x2 = digit count
+        adrp    x3, outbuf
+        add     x3, x3, :lo12:outbuf     // x3 = output write pointer
+        adrp    x4, msg_err
+        add     x4, x4, :lo12:msg_err
+        mov     x5, #9                   // length of "error at "
+re_hdr:
+        ldrb    w6, [x4], #1
+        strb    w6, [x3], #1
+        subs    x5, x5, #1
+        b.ne    re_hdr
+        mov     x5, x2
+re_digits:
+        ldrb    w6, [x1], #1
+        strb    w6, [x3], #1
+        subs    x5, x5, #1
+        b.ne    re_digits
+        mov     w6, #10                  // '\n'
+        strb    w6, [x3], #1
+        adrp    x1, outbuf
+        add     x1, x1, :lo12:outbuf
+        sub     x2, x3, x1               // total message length
+        mov     x25, #1
+        b       write_out
+
+// write(1, x1, x2) until every byte is out, then exit(x25)
+write_out:
+wo_loop:
+        cmp     x2, #0
+        b.eq    wo_exit
+        mov     x0, #1                   // fd = 1 (stdout)
+        mov     x8, #SYS_write
+        svc     #0
+        cmp     x0, #0
+        b.le    wo_exit
+        add     x1, x1, x0
+        sub     x2, x2, x0
+        b       wo_loop
+wo_exit:
+        mov     x0, x25
+        mov     x8, #SYS_exit
+        svc     #0
+wo_hang:
+        b       wo_hang                  // exit never returns
+
+// ---------------------------------------------------------------------------
+// itoa: x0 = value -> x1 = pointer to decimal digits inside numbuf,
+//       x2 = number of digits.  Clobbers x0, x3-x8.  Leaf.
+// ---------------------------------------------------------------------------
+itoa:
+        adrp    x1, numbuf
+        add     x1, x1, :lo12:numbuf
+        add     x3, x1, #16              // one past the end of numbuf
+        mov     x4, x3                   // digits are written backwards
+        cmp     x0, #0
+        b.ne    itoa_loop
+        sub     x4, x4, #1
+        mov     w5, #0x30                // '0'
+        strb    w5, [x4]
+        b       itoa_done
+itoa_loop:
+        mov     x6, #10
+        udiv    x7, x0, x6               // quotient
+        msub    x8, x7, x6, x0           // remainder = x0 - q*10
+        add     w8, w8, #0x30
+        sub     x4, x4, #1
+        strb    w8, [x4]
+        mov     x0, x7
+        cbnz    x0, itoa_loop
+itoa_done:
+        mov     x1, x4
+        sub     x2, x3, x4
+        ret
+
+// ---------------------------------------------------------------------------
+// skip_ws: advance the cursor over space, tab, LF, CR.  Leaf.
+// ---------------------------------------------------------------------------
+skip_ws:
+sw_loop:
+        cmp     x19, x20
+        b.eq    sw_done
+        ldrb    w0, [x19]
+        cmp     w0, #0x20
+        b.eq    sw_take
+        cmp     w0, #0x09
+        b.eq    sw_take
+        cmp     w0, #0x0A
+        b.eq    sw_take
+        cmp     w0, #0x0D
+        b.ne    sw_done
+sw_take:
+        add     x19, x19, #1
+        b       sw_loop
+sw_done:
+        ret
+
+// ---------------------------------------------------------------------------
+// match_lit: x0 = expected bytes, x1 = count.  Consume them at the cursor.
+// On mismatch or end of input sets x21=1, x19 at the offending position.
+// Leaf.
+// ---------------------------------------------------------------------------
+match_lit:
+ml_loop:
+        cmp     x19, x20
+        b.eq    ml_err
+        ldrb    w2, [x19]
+        ldrb    w3, [x0], #1
+        cmp     w2, w3
+        b.ne    ml_err
+        add     x19, x19, #1
+        subs    x1, x1, #1
+        b.ne    ml_loop
+        ret
+ml_err:
+        mov     x21, #1
+        ret
+
+// ---------------------------------------------------------------------------
+// parse_string: cursor at the opening '"'.  Leaf.
+// ---------------------------------------------------------------------------
+parse_string:
+        add     x19, x19, #1             // consume opening quote
+ps_loop:
+        cmp     x19, x20
+        b.eq    ps_err                   // input ended inside the string
+        ldrb    w0, [x19]
+        cmp     w0, #0x22                // '"'
+        b.eq    ps_close
+        cmp     w0, #0x5C                // '\'
+        b.eq    ps_escape
+        cmp     w0, #0x20
+        b.lo    ps_err                   // raw byte below 0x20
+        add     x19, x19, #1
+        b       ps_loop
+ps_close:
+        add     x19, x19, #1
+        ret
+ps_escape:
+        add     x19, x19, #1             // consume '\'
+        cmp     x19, x20
+        b.eq    ps_err
+        ldrb    w0, [x19]
+        cmp     w0, #0x22                // "
+        b.eq    ps_simple
+        cmp     w0, #0x5C                // \
+        b.eq    ps_simple
+        cmp     w0, #0x2F                // /
+        b.eq    ps_simple
+        cmp     w0, #0x62                // b
+        b.eq    ps_simple
+        cmp     w0, #0x66                // f
+        b.eq    ps_simple
+        cmp     w0, #0x6E                // n
+        b.eq    ps_simple
+        cmp     w0, #0x72                // r
+        b.eq    ps_simple
+        cmp     w0, #0x74                // t
+        b.eq    ps_simple
+        cmp     w0, #0x75                // u
+        b.eq    ps_unicode
+        b       ps_err                   // invalid escape letter
+ps_simple:
+        add     x19, x19, #1
+        b       ps_loop
+ps_unicode:
+        add     x19, x19, #1             // consume 'u'
+        mov     w1, #4                   // exactly four hex digits
+ps_hex:
+        cmp     x19, x20
+        b.eq    ps_err
+        ldrb    w0, [x19]
+        sub     w2, w0, #0x30
+        cmp     w2, #9
+        b.ls    ps_hex_ok                // 0-9
+        sub     w2, w0, #0x61
+        cmp     w2, #5
+        b.ls    ps_hex_ok                // a-f
+        sub     w2, w0, #0x41
+        cmp     w2, #5
+        b.ls    ps_hex_ok                // A-F
+        b       ps_err
+ps_hex_ok:
+        add     x19, x19, #1
+        subs    w1, w1, #1
+        b.ne    ps_hex
+        b       ps_loop
+ps_err:
+        mov     x21, #1
+        ret
+
+// ---------------------------------------------------------------------------
+// parse_number: cursor at '-' or a digit.  Leaf.
+// number = '-'? int frac? exp?
+// ---------------------------------------------------------------------------
+parse_number:
+        ldrb    w0, [x19]
+        cmp     w0, #0x2D                // '-'
+        b.ne    pn_int
+        add     x19, x19, #1
+        cmp     x19, x20
+        b.eq    pn_err
+        ldrb    w0, [x19]
+pn_int:
+        cmp     w0, #0x30                // '0'
+        b.eq    pn_zero
+        sub     w1, w0, #0x31            // '1'
+        cmp     w1, #8
+        b.ls    pn_digits                // '1'-'9'
+        b       pn_err
+pn_zero:
+        add     x19, x19, #1             // int part is exactly "0"
+        b       pn_frac
+pn_digits:
+pn_digits_loop:
+        add     x19, x19, #1
+        cmp     x19, x20
+        b.eq    pn_frac
+        ldrb    w0, [x19]
+        sub     w1, w0, #0x30
+        cmp     w1, #9
+        b.ls    pn_digits_loop
+        b       pn_frac
+pn_frac:
+        cmp     x19, x20
+        b.eq    pn_done
+        ldrb    w0, [x19]
+        cmp     w0, #0x2E                // '.'
+        b.ne    pn_exp
+        add     x19, x19, #1
+        cmp     x19, x20
+        b.eq    pn_err
+        ldrb    w0, [x19]
+        sub     w1, w0, #0x30
+        cmp     w1, #9
+        b.hi    pn_err                   // at least one digit required
+pn_frac_loop:
+        add     x19, x19, #1
+        cmp     x19, x20
+        b.eq    pn_exp
+        ldrb    w0, [x19]
+        sub     w1, w0, #0x30
+        cmp     w1, #9
+        b.ls    pn_frac_loop
+pn_exp:
+        cmp     x19, x20
+        b.eq    pn_done
+        ldrb    w0, [x19]
+        cmp     w0, #0x65                // 'e'
+        b.eq    pn_exp_go
+        cmp     w0, #0x45                // 'E'
+        b.ne    pn_done
+pn_exp_go:
+        add     x19, x19, #1
+        cmp     x19, x20
+        b.eq    pn_err
+        ldrb    w0, [x19]
+        cmp     w0, #0x2B                // '+'
+        b.eq    pn_exp_sign
+        cmp     w0, #0x2D                // '-'
+        b.ne    pn_exp_digit
+pn_exp_sign:
+        add     x19, x19, #1
+        cmp     x19, x20
+        b.eq    pn_err
+        ldrb    w0, [x19]
+pn_exp_digit:
+        sub     w1, w0, #0x30
+        cmp     w1, #9
+        b.hi    pn_err                   // at least one digit required
+pn_exp_loop:
+        add     x19, x19, #1
+        cmp     x19, x20
+        b.eq    pn_done
+        ldrb    w0, [x19]
+        sub     w1, w0, #0x30
+        cmp     w1, #9
+        b.ls    pn_exp_loop
+pn_done:
+        ret
+pn_err:
+        mov     x21, #1
+        ret
+
+// ---------------------------------------------------------------------------
+// parse_value: dispatch on the byte at the cursor.
+// ---------------------------------------------------------------------------
+parse_value:
+        str     x30, [sp, #-16]!
+        cmp     x19, x20
+        b.eq    pv_err                   // input ended where a value was due
+        ldrb    w0, [x19]
+        cmp     w0, #0x7B                // '{'
+        b.eq    pv_object
+        cmp     w0, #0x5B                // '['
+        b.eq    pv_array
+        cmp     w0, #0x22                // '"'
+        b.eq    pv_string
+        cmp     w0, #0x74                // 't'
+        b.eq    pv_true
+        cmp     w0, #0x66                // 'f'
+        b.eq    pv_false
+        cmp     w0, #0x6E                // 'n'
+        b.eq    pv_null
+        cmp     w0, #0x2D                // '-'
+        b.eq    pv_number
+        sub     w1, w0, #0x30
+        cmp     w1, #9
+        b.ls    pv_number                // digit
+        b       pv_err
+pv_object:
+        bl      parse_object
+        b       pv_done
+pv_array:
+        bl      parse_array
+        b       pv_done
+pv_string:
+        bl      parse_string
+        b       pv_done
+pv_true:
+        adrp    x0, lit_true
+        add     x0, x0, :lo12:lit_true
+        mov     x1, #4
+        bl      match_lit
+        b       pv_done
+pv_false:
+        adrp    x0, lit_false
+        add     x0, x0, :lo12:lit_false
+        mov     x1, #5
+        bl      match_lit
+        b       pv_done
+pv_null:
+        adrp    x0, lit_null
+        add     x0, x0, :lo12:lit_null
+        mov     x1, #4
+        bl      match_lit
+        b       pv_done
+pv_number:
+        bl      parse_number
+        b       pv_done
+pv_err:
+        mov     x21, #1
+pv_done:
+        ldr     x30, [sp], #16
+        ret
+
+// ---------------------------------------------------------------------------
+// parse_object: cursor at '{'.
+// object = '{' ws '}' | '{' ws member (ws ',' ws member)* ws '}'
+// member = string ws ':' ws value
+// ---------------------------------------------------------------------------
+parse_object:
+        str     x30, [sp, #-16]!
+        add     x19, x19, #1             // consume '{'
+        bl      skip_ws
+        cmp     x19, x20
+        b.eq    po_err
+        ldrb    w0, [x19]
+        cmp     w0, #0x7D                // '}'
+        b.eq    po_close                 // empty object
+po_loop:
+        cmp     x19, x20
+        b.eq    po_err
+        ldrb    w0, [x19]
+        cmp     w0, #0x22                // member must start with '"'
+        b.ne    po_err
+        bl      parse_string
+        cbnz    x21, po_done
+        bl      skip_ws
+        cmp     x19, x20
+        b.eq    po_err
+        ldrb    w0, [x19]
+        cmp     w0, #0x3A                // ':'
+        b.ne    po_err
+        add     x19, x19, #1
+        bl      skip_ws
+        bl      parse_value
+        cbnz    x21, po_done
+        bl      skip_ws
+        cmp     x19, x20
+        b.eq    po_err
+        ldrb    w0, [x19]
+        cmp     w0, #0x2C                // ','
+        b.eq    po_comma
+        cmp     w0, #0x7D                // '}'
+        b.eq    po_close
+        b       po_err
+po_comma:
+        add     x19, x19, #1
+        bl      skip_ws
+        b       po_loop                  // next member (no trailing comma)
+po_close:
+        add     x19, x19, #1
+        b       po_done
+po_err:
+        mov     x21, #1
+po_done:
+        ldr     x30, [sp], #16
+        ret
+
+// ---------------------------------------------------------------------------
+// parse_array: cursor at '['.
+// array = '[' ws ']' | '[' ws value (ws ',' ws value)* ws ']'
+// ---------------------------------------------------------------------------
+parse_array:
+        str     x30, [sp, #-16]!
+        add     x19, x19, #1             // consume '['
+        bl      skip_ws
+        cmp     x19, x20
+        b.eq    pa_err
+        ldrb    w0, [x19]
+        cmp     w0, #0x5D                // ']'
+        b.eq    pa_close                 // empty array
+pa_loop:
+        bl      parse_value
+        cbnz    x21, pa_done
+        bl      skip_ws
+        cmp     x19, x20
+        b.eq    pa_err
+        ldrb    w0, [x19]
+        cmp     w0, #0x2C                // ','
+        b.eq    pa_comma
+        cmp     w0, #0x5D                // ']'
+        b.eq    pa_close
+        b       pa_err
+pa_comma:
+        add     x19, x19, #1
+        bl      skip_ws
+        b       pa_loop                  // next value (no trailing comma)
+pa_close:
+        add     x19, x19, #1
+        b       pa_done
+pa_err:
+        mov     x21, #1
+pa_done:
+        ldr     x30, [sp], #16
+        ret
+
+// ---------------------------------------------------------------------------
+// parse_document: document = ws value ws, and nothing else.
+// ---------------------------------------------------------------------------
+parse_document:
+        str     x30, [sp, #-16]!
+        bl      skip_ws
+        cmp     x19, x20
+        b.eq    pd_err                   // empty / whitespace-only input
+        bl      parse_value
+        cbnz    x21, pd_done
+        bl      skip_ws
+        cmp     x19, x20
+        b.ne    pd_err                   // trailing garbage after the value
+        b       pd_done
+pd_err:
+        mov     x21, #1
+pd_done:
+        ldr     x30, [sp], #16
+        ret
+
+// ---------------------------------------------------------------------------
+// read-only data
+// ---------------------------------------------------------------------------
+        .section .rodata
+msg_ok:
+        .ascii  "ok\n"
+msg_err:
+        .ascii  "error at "
+lit_true:
+        .ascii  "true"
+lit_false:
+        .ascii  "false"
+lit_null:
+        .ascii  "null"
+
+// ---------------------------------------------------------------------------
+// zero-initialised working storage
+// ---------------------------------------------------------------------------
+        .bss
+        .balign 16
+buf:
+        .zero   131072                   // input buffer (input is <= 65536)
+numbuf:
+        .zero   16                       // decimal digits scratch
+outbuf:
+        .zero   64                       // output message scratch

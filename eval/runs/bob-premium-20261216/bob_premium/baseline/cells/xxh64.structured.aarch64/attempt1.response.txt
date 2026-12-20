@@ -1,0 +1,687 @@
+I'll implement XXH64 in AArch64 assembly. Let me plan the register allocation and algorithm carefully.
+
+**Register plan:**
+- `x19` = pointer `p` (current position `q`)
+- `x20` = remaining bytes count
+- `x21` = `h`
+- `x22` = P1
+- `x23` = P2
+- `x24` = P3
+- `x25` = P4
+- `x26` = P5
+- `x27` = seed (x2 at entry)
+- `x28` = original `n` (for h += n)
+- v1..v4 in `x9..x12` (scratch, but we save/restore callee-saved for the loop)
+
+Actually v1-v4 need to survive the loop - I'll store them in callee-saved registers too. Let me use:
+- `x19` = q (pointer)
+- `x20` = remaining count
+- `x21` = h
+- `x22` = P1
+- `x23` = P2
+- `x24` = P3
+- `x25` = P4
+- `x26` = P5
+- `x27` = seed
+- `x28` = n (original)
+
+For the stripe loop, v1-v4 can be in scratch registers since I'm not calling any functions - no callee-saved needed for them in that scope. I'll use `x9-x12` for v1-v4 during the stripe loop.
+
+The `round` function: `rotl(acc + x*P2, 31) * P1` - inline it.
+The `merge` function: `(h ^ round(0, v)) * P1 + P4` - inline it.
+
+Let me also note: `read32` on a potentially unaligned address. I need to load byte by byte for correctness... but actually AArch64 supports unaligned loads natively (unless SCTLR_EL1.A is set, which it isn't on Linux). So `ldr w` and `ldr x` from unaligned addresses work fine on Linux AArch64.
+
+Let me compute the constants:
+- P1 = 0x9E3779B185EBCA87
+- P2 = 0xC2B2AE3D27D4EB4F
+- P3 = 0x165667B19E3779F9
+- P4 = 0x85EBCA77C2B2AE63
+- P5 = 0x27D4EB2F165667C5
+
+For loading 64-bit immediates, I'll use movz/movk sequences.
+
+Let me write the full instruction sequence now.
+
+```
+P1 = 0x9E3779B185EBCA87
+  movz x22, #0xCA87
+  movk x22, #0x85EB, lsl #16
+  movk x22, #0x79B1, lsl #32
+  movk x22, #0x9E37, lsl #48
+
+P2 = 0xC2B2AE3D27D4EB4F
+  movz x23, #0xEB4F
+  movk x23, #0x27D4, lsl #16
+  movk x23, #0xAE3D, lsl #32
+  movk x23, #0xC2B2, lsl #48
+
+P3 = 0x165667B19E3779F9
+  movz x24, #0x79F9
+  movk x24, #0x9E37, lsl #16
+  movk x24, #0x67B1, lsl #32
+  movk x24, #0x1656, lsl #48
+
+P4 = 0x85EBCA77C2B2AE63
+  movz x25, #0xAE63
+  movk x25, #0xC2B2, lsl #16
+  movk x25, #0xCA77, lsl #32
+  movk x25, #0x85EB, lsl #48
+
+P5 = 0x27D4EB2F165667C5
+  movz x26, #0x67C5
+  movk x26, #0x1656, lsl #16
+  movk x26, #0xEB2F, lsl #32
+  movk x26, #0x27D4, lsl #48
+```
+
+Now the full flow:
+
+```
+entry:
+  save callee-saved: x19-x28, x29, x30
+  x19 = x0 (p)
+  x20 = x1 (n) -- but n is int64_t, sign extend; since 0<=n<=300, it's fine
+  x27 = x2 (seed)
+  x28 = x1 (n, for h+=n)
+  load constants
+
+  if n >= 32: stripe path
+  else: h = seed + P5
+
+  h += n
+
+  // 8-byte chunks
+8byte_loop:
+  if x20 < 8: goto 4byte
+  load x9 = read64(q)
+  round(0, x9): x9*P2, rotl(x9*P2, 31) -> but round(0,v) = rotl(0 + v*P2, 31)*P1
+  h ^= round(0, x9)
+  h = rotl(h, 27)*P1 + P4
+  q += 8, x20 -= 8
+  goto 8byte_loop
+
+4byte:
+  if x20 < 4: goto 1byte
+  load w9 = read32(q) (zero-extended)
+  h ^= x9 * P1
+  h = rotl(h, 23)*P2 + P3
+  q += 4, x20 -= 4
+
+1byte_loop:
+  if x20 == 0: goto finalize
+  load w9 = byte
+  h ^= x9 * P5  (x9 zero-extended from byte)
+  h = rotl(h, 11)*P1
+  q++, x20--
+  goto 1byte_loop
+
+finalize:
+  h ^= h >> 33
+  h *= P2
+  h ^= h >> 29
+  h *= P3
+  h ^= h >> 32
+  x0 = h
+  restore, ret
+```
+
+The stripe loop uses x9-x12 for v1-v4, x13-x15 for temps.
+
+For `round(acc, x)`:
+```
+// t = acc + x * P2
+mul xtmp, x, P2
+add acc, acc, xtmp
+// rotl(acc, 31) = (acc << 31) | (acc >> 33)
+ror acc, acc, #33   // ror by 33 = rotl by 31 (since 64-33=31... wait ror by 33 means shift right by 33 and left by 31, which is rotl by 31? No: ror x, 33 = (x >> 33) | (x << 31) = rotl(x, 31). Yes!)
+// acc *= P1
+mul acc, acc, P1
+```
+
+For `merge(h, v)`:
+```
+// round(0, v): mul v, P2; ror v_tmp, #33; mul v_tmp, P1
+// h ^= v_tmp
+// h = h * P1 + P4
+```
+
+Let me now write this out. I'll save x19-x28 (10 regs) + x29,x30 = 12 regs = 96 bytes stack. That's 16-byte aligned.
+
+Stack layout: `stp x29,x30,[sp,#-96]!` then stp pairs for x19-x28.
+
+```
+stp x29, x30, [sp, #-96]!
+stp x19, x20, [sp, #16]
+stp x21, x22, [sp, #32]
+stp x23, x24, [sp, #48]
+stp x25, x26, [sp, #64]
+stp x27, x28, [sp, #80]
+```
+
+Now let me write the complete JSON. This is going to be long but let me be systematic.
+
+For the stripe loop, I need v1=x9, v2=x10, v3=x11, v4=x12 and they don't need to be callee-saved since I'm not calling any functions in the whole routine.
+
+Let me trace through carefully:
+
+**Stripe initialization:**
+- v1 = seed + P1 + P2 → x9 = x27 + x22 + x23
+- v2 = seed + P2 → x10 = x27 + x23
+- v3 = seed → x11 = x27
+- v4 = seed - P1 → x12 = x27 - x22
+
+**Stripe loop** (while x20 >= 32):
+```
+read64(q) -> x13; v1 = round(v1, x13) -> x9
+read64(q+8) -> x13; v2 = round(v2, x13) -> x10
+read64(q+16) -> x13; v3 = round(v3, x13) -> x11
+read64(q+24) -> x13; v4 = round(v4, x13) -> x12
+q += 32, x20 -= 32
+```
+
+After stripes:
+```
+h = rotl(v1,1) + rotl(v2,7) + rotl(v3,12) + rotl(v4,18)
+  = ror(x9,63) + ror(x10,57) + ror(x11,52) + ror(x12,46)
+```
+
+Then merge h with each vi.
+
+Let me now produce the JSON. I'll be careful with the `lsl` parameter in movk - the tool uses `lsl` as an optional key, with valid values 0,12,16,32,48. So movk with lsl 16 uses `{"imm": val, "lsl": 16}`.
+
+Wait - checking the schema: for movwide, `lsl` values are `[0,12,16,32,48]`. But standard ARM movk only allows lsl 0, 16, 32, 48. The 12 is probably for add/sub. Let me use 0, 16, 32, 48 for movk.
+
+Actually looking at the schema again: `"lsl":{"type":"integer","enum":[0,12,16,32,48]}` for movwide. I think 12 might be a mistake in the schema but I'll use 0, 16, 32, 48 which are the standard ARM values.
+
+Now let me write all instructions:
+
+{"instructions":[
+
+**Prologue:**
+1. `stp x29, x30, [sp, #-96]!`
+2. `stp x19, x20, [sp, #16]`
+3. `stp x21, x22, [sp, #32]`
+4. `stp x23, x24, [sp, #48]`
+5. `stp x25, x26, [sp, #64]`
+6. `stp x27, x28, [sp, #80]`
+7. `mov x19, x0` (q = p)
+8. `mov x20, x1` (remaining = n)  -- x1 is int64_t but >=0
+9. `mov x27, x2` (seed)
+10. `mov x28, x1` (save n for h += n)
+
+**Load P1 into x22:**
+11. `movz x22, #0xCA87`
+12. `movk x22, #0x85EB, lsl 16`
+13. `movk x22, #0x79B1, lsl 32`
+14. `movk x22, #0x9E37, lsl 48`
+
+**Load P2 into x23:**
+15. `movz x23, #0xEB4F`
+16. `movk x23, #0x27D4, lsl 16`
+17. `movk x23, #0xAE3D, lsl 32`
+18. `movk x23, #0xC2B2, lsl 48`
+
+**Load P3 into x24:**
+19. `movz x24, #0x79F9`
+20. `movk x24, #0x9E37, lsl 16`
+21. `movk x24, #0x67B1, lsl 32`
+22. `movk x24, #0x1656, lsl 48`
+
+**Load P4 into x25:**
+23. `movz x25, #0xAE63`
+24. `movk x25, #0xC2B2, lsl 16`
+25. `movk x25, #0xCA77, lsl 32`
+26. `movk x25, #0x85EB, lsl 48`
+
+**Load P5 into x26:**
+27. `movz x26, #0x67C5`
+28. `movk x26, #0x1656, lsl 16`
+29. `movk x26, #0xEB2F, lsl 32`
+30. `movk x26, #0x27D4, lsl 48`
+
+**Check n >= 32:**
+31. `cmp x20, #32`
+32. `b.lt small` → goto small (n < 32)
+
+**Stripe init:**
+33. `add x9, x27, x22`    // v1 = seed + P1
+34. `add x9, x9, x23`     // v1 += P2
+35. `add x10, x27, x23`   // v2 = seed + P2
+36. `mov x11, x27`         // v3 = seed
+37. `sub x12, x27, x22`   // v4 = seed - P1
+
+**Stripe loop:**
+38. label: `stripe_loop`
+39. `cmp x20, #32`
+40. `b.lt stripe_done`
+
+41. `ldr x13, [x19]`           // read64(q)
+42. `mul x14, x13, x23`         // x13*P2
+43. `add x9, x9, x14`           // v1 += x13*P2
+44. `ror x9, x9, #33`           // rotl(v1, 31) = ror(v1, 33)
+45. `mul x9, x9, x22`           // v1 *= P1
+
+46. `ldr x13, [x19, #8]`        // read64(q+8)
+47. `mul x14, x13, x23`
+48. `add x10, x10, x14`
+49. `ror x10, x10, #33`
+50. `mul x10, x10, x22`
+
+51. `ldr x13, [x19, #16]`       // read64(q+16)
+52. `mul x14, x13, x23`
+53. `add x11, x11, x14`
+54. `ror x11, x11, #33`
+55. `mul x11, x11, x22`
+
+56. `ldr x13, [x19, #24]`       // read64(q+24)
+57. `mul x14, x13, x23`
+58. `add x12, x12, x14`
+59. `ror x12, x12, #33`
+60. `mul x12, x12, x22`
+
+61. `add x19, x19, #32`         // q += 32
+62. `sub x20, x20, #32`         // remaining -= 32
+63. `b stripe_loop`
+
+**After stripes - compute h:**
+64. label: `stripe_done`
+65. `ror x21, x9, #63`          // rotl(v1, 1) = ror(v1, 63)
+66. `ror x13, x10, #57`         // rotl(v2, 7) = ror(v2, 57)
+67. `add x21, x21, x13`
+68. `ror x13, x11, #52`         // rotl(v3, 12) = ror(v3, 52)
+69. `add x21, x21, x13`
+70. `ror x13, x12, #46`         // rotl(v4, 18) = ror(v4, 46)
+71. `add x21, x21, x13`
+
+**merge(h, v1):**
+72. // round(0, v1): 0 + v1*P2, rotl(result,31)*P1
+    `mul x13, x9, x23`          // v1*P2 (acc=0, so just v1*P2)
+    `ror x13, x13, #33`         // rotl(v1*P2, 31)
+    `mul x13, x13, x22`         // * P1 = round(0,v1)
+    `eor x21, x21, x13`         // h ^= round(0,v1)
+    `mul x21, x21, x22`         // h *= P1
+    `add x21, x21, x25`         // h += P4
+
+**merge(h, v2):**
+    `mul x13, x10, x23`
+    `ror x13, x13, #33`
+    `mul x13, x13, x22`
+    `eor x21, x21, x13`
+    `mul x21, x21, x22`
+    `add x21, x21, x25`
+
+**merge(h, v3):**
+    `mul x13, x11, x23`
+    `ror x13, x13, #33`
+    `mul x13, x13, x22`
+    `eor x21, x21, x13`
+    `mul x21, x21, x22`
+    `add x21, x21, x25`
+
+**merge(h, v4):**
+    `mul x13, x12, x23`
+    `ror x13, x13, #33`
+    `mul x13, x13, x22`
+    `eor x21, x21, x13`
+    `mul x21, x21, x22`
+    `add x21, x21, x25`
+
+**b after_init:**
+    `b after_init`
+
+**small path (n < 32):**
+label: `small`
+    `add x21, x27, x26`         // h = seed + P5
+
+label: `after_init`
+**h += n:**
+    `add x21, x21, x28`         // h += n (original n)
+
+**8-byte loop:**
+label: `loop8`
+    `cmp x20, #8`
+    `b.lt done8`
+
+    `ldr x13, [x19]`            // read64(q)
+    // round(0, x13): x13*P2, ror #33, *P1
+    `mul x14, x13, x23`
+    `ror x14, x14, #33`
+    `mul x14, x14, x22`
+    `eor x21, x21, x14`         // h ^= round(0, read64(q))
+    `ror x21, x21, #37`         // rotl(h, 27) = ror(h, 37)
+    `mul x21, x21, x22`         // h *= P1
+    `add x21, x21, x25`         // h += P4
+    `add x19, x19, #8`
+    `sub x20, x20, #8`
+    `b loop8`
+
+label: `done8`
+    `cmp x20, #4`
+    `b.lt done4`
+
+    `ldr w13, [x19]`            // read32(q), zero-extended to x13
+    `mul x13, x13, x22`         // read32(q) * P1
+    `eor x21, x21, x13`         // h ^= ...
+    `ror x21, x21, #41`         // rotl(h, 23) = ror(h, 41)
+    `mul x21, x21, x23`         // h *= P2
+    `add x21, x21, x24`         // h += P3
+    `add x19, x19, #4`
+    `sub x20, x20, #4`
+
+label: `done4`
+label: `loop1`
+    `cbz x20, finalize`
+
+    `ldrb w13, [x19]`           // load byte, zero-extend
+    `mul x13, x13, x26`         // c * P5 (x13 is 64-bit zero-extended)
+    `eor x21, x21, x13`
+    `ror x21, x21, #53`         // rotl(h, 11) = ror(h, 53)
+    `mul x21, x21, x22`         // h *= P1
+    `add x19, x19, #1`
+    `sub x20, x20, #1`
+    `b loop1`
+
+label: `finalize`
+**Avalanche:**
+    `lsr x13, x21, #33`
+    `eor x21, x21, x13`         // h ^= h >> 33
+    `mul x21, x21, x23`         // h *= P2
+    `lsr x13, x21, #29`
+    `eor x21, x21, x13`         // h ^= h >> 29
+    `mul x21, x21, x24`         // h *= P3
+    `lsr x13, x21, #32`
+    `eor x21, x21, x13`         // h ^= h >> 32
+
+    `mov x0, x21`               // return h
+
+**Epilogue:**
+    `ldp x27, x28, [sp, #80]`
+    `ldp x25, x26, [sp, #64]`
+    `ldp x23, x24, [sp, #48]`
+    `ldp x21, x22, [sp, #32]`
+    `ldp x19, x20, [sp, #16]`
+    `ldp x29, x30, [sp], #96`
+    `ret`
+
+One issue: `ldrb w13` loads into w13, but then `mul x13, x13, x26` - w13 and x13 share the lower 32 bits, and ldrb zero-extends to 32 bits, then the 64-bit register x13 has the upper 32 bits zeroed. So `mul x13, x13, x26` will work correctly as x13 has the byte value zero-extended to 64 bits.
+
+Similarly `ldr w13, [x19]` zero-extends to x13.
+
+Also for `mul x13, x13, x22` after `ldr w13` - this multiplies the 64-bit value. The ldr w zero-extends so x13 = zero-extended 32-bit value. That's correct.
+
+Now let me also double-check: in `done4` section, `ldr w13, [x19]` - but `w13` is the 32-bit alias of `x13`. The mul uses `x13` (64-bit). Since ldrw zero-extends to 64 bits in AArch64, x13 gets the 32-bit value zero-extended. ✓
+
+Let me count instructions carefully and make sure the label ordering is correct. The `small` label should appear before `after_init`. The flow is:
+
+```
+... load constants ...
+cmp x20, #32
+b.lt small
+[stripe setup and loop]
+[compute h from v1-v4]
+b after_init
+{label: small}
+add x21, x27, x26   // h = seed + P5
+{label: after_init}
+add x21, x21, x28   // h += n
+...
+```
+
+This looks correct.
+
+Now let me write the full JSON:
+
+{"instructions": [
+  // prologue
+  stp x29, x30, [sp, -96]!
+  stp x19, x20, [sp, 16]
+  stp x21, x22, [sp, 32]
+  stp x23, x24, [sp, 48]
+  stp x25, x26, [sp, 64]
+  stp x27, x28, [sp, 80]
+  mov x19, x0
+  mov x20, x1
+  mov x27, x2
+  mov x28, x1
+  // load P1
+  movz x22, #0xCA87
+  movk x22, #0x85EB lsl 16
+  movk x22, #0x79B1 lsl 32
+  movk x22, #0x9E37 lsl 48
+  // load P2
+  movz x23, #0xEB4F
+  movk x23, #0x27D4 lsl 16
+  movk x23, #0xAE3D lsl 32
+  movk x23, #0xC2B2 lsl 48
+  // load P3
+  movz x24, #0x79F9
+  movk x24, #0x9E37 lsl 16
+  movk x24, #0x67B1 lsl 32
+  movk x24, #0x1656 lsl 48
+  // load P4
+  movz x25, #0xAE63
+  movk x25, #0xC2B2 lsl 16
+  movk x25, #0xCA77 lsl 32
+  movk x25, #0x85EB lsl 48
+  // load P5
+  movz x26, #0x67C5
+  movk x26, #0x1656 lsl 16
+  movk x26, #0xEB2F lsl 32
+  movk x26, #0x27D4 lsl 48
+  // check n >= 32
+  cmp x20, #32
+  b.lt small
+  // stripe init
+  add x9, x27, x22
+  add x9, x9, x23
+  add x10, x27, x23
+  mov x11, x27
+  sub x12, x27, x22
+  // stripe loop
+  {label: stripe_loop}
+  cmp x20, #32
+  b.lt stripe_done
+  ldr x13, [x19]
+  mul x14, x13, x23
+  add x9, x9, x14
+  ror x9, x9, #33
+  mul x9, x9, x22
+  ldr x13, [x19, 8]
+  mul x14, x13, x23
+  add x10, x10, x14
+  ror x10, x10, #33
+  mul x10, x10, x22
+  ldr x13, [x19, 16]
+  mul x14, x13, x23
+  add x11, x11, x14
+  ror x11, x11, #33
+  mul x11, x11, x22
+  ldr x13, [x19, 24]
+  mul x14, x13, x23
+  add x12, x12, x14
+  ror x12, x12, #33
+  mul x12, x12, x22
+  add x19, x19, #32
+  sub x20, x20, #32
+  b stripe_loop
+  {label: stripe_done}
+  ror x21, x9, #63
+  ror x13, x10, #57
+  add x21, x21, x13
+  ror x13, x11, #52
+  add x21, x21, x13
+  ror x13, x12, #46
+  add x21, x21, x13
+  // merge h,v1
+  mul x13, x9, x23
+  ror x13, x13, #33
+  mul x13, x13, x22
+  eor x21, x21, x13
+  mul x21, x21, x22
+  add x21, x21, x25
+  // merge h,v2
+  mul x13, x10, x23
+  ror x13, x13, #33
+  mul x13, x13, x22
+  eor x21, x21, x13
+  mul x21, x21, x22
+  add x21, x21, x25
+  // merge h,v3
+  mul x13, x11, x23
+  ror x13, x13, #33
+  mul x13, x13, x22
+  eor x21, x21, x13
+  mul x21, x21, x22
+  add x21, x21, x25
+  // merge h,v4
+  mul x13, x12, x23
+  ror x13, x13, #33
+  mul x13, x13, x22
+  eor x21, x21, x13
+  mul x21, x21, x22
+  add x21, x21, x25
+  b after_init
+  {label: small}
+  add x21, x27, x26
+  {label: after_init}
+  add x21, x21, x28
+  // 8-byte loop
+  {label: loop8}
+  cmp x20, #8
+  b.lt done8
+  ldr x13, [x19]
+  mul x14, x13, x23
+  ror x14, x14, #33
+  mul x14, x14, x22
+  eor x21, x21, x14
+  ror x21, x21, #37
+  mul x21, x21, x22
+  add x21, x21, x25
+  add x19, x19, #8
+  sub x20, x20, #8
+  b loop8
+  {label: done8}
+  cmp x20, #4
+  b.lt done4
+  ldr w13, [x19]
+  mul x13, x13, x22
+  eor x21, x21, x13
+  ror x21, x21, #41
+  mul x21, x21, x23
+  add x21, x21, x24
+  add x19, x19, #4
+  sub x20, x20, #4
+  {label: done4}
+  {label: loop1}
+  cbz x20, finalize
+  ldrb w13, [x19]
+  mul x13, x13, x26
+  eor x21, x21, x13
+  ror x21, x21, #53
+  mul x21, x21, x22
+  add x19, x19, #1
+  sub x20, x20, #1
+  b loop1
+  {label: finalize}
+  lsr x13, x21, #33
+  eor x21, x21, x13
+  mul x21, x21, x23
+  lsr x13, x21, #29
+  eor x21, x21, x13
+  mul x21, x21, x24
+  lsr x13, x21, #32
+  eor x21, x21, x13
+  mov x0, x21
+  ldp x27, x28, [sp, 80]
+  ldp x25, x26, [sp, 64]
+  ldp x23, x24, [sp, 48]
+  ldp x21, x22, [sp, 32]
+  ldp x19, x20, [sp, 16]
+  ldp x29, x30, [sp], #96
+  ret
+]}
+
+Now let me verify the two test cases mentally:
+
+**xxh64("", 0, 0):**
+- n=0 < 32, so h = seed + P5 = 0 + P5 = P5 = 0x27D4EB2F165667C5
+- h += 0 → h = 0x27D4EB2F165667C5
+- no 8-byte, 4-byte, or 1-byte loops
+- avalanche:
+  - h ^= h>>33: h = 0x27D4EB2F165667C5 ^ (0x27D4EB2F165667C5 >> 33)
+  - ... (complex, trust the reference)
+- Expected: 0xEF46DB3751D8E999
+
+This should work if algorithm is correct.
+
+**xxh64("abc", 3, 0):**
+- n=3 < 32, h = P5 = 0x27D4EB2F165667C5
+- h += 3 → 0x27D4EB2F165667C8
+- no 8-byte loop (3 < 8)
+- no 4-byte loop (3 < 4)
+- byte loop: 'a'=0x61, 'b'=0x62, 'c'=0x63
+- Expected: 0x44BC2CF5AD770999
+
+The algorithm looks correct. Let me now produce the final JSON carefully.
+
+{"instructions":[{"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-96,"writeback":"pre"}}]},{"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":16}}]},{"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":32}}]},{"op":"stp","src":["x23","x24",{"mem":{"base":"sp","disp":48}}]},{"op":"stp","src":["x25","x26",{"mem":{"base":"sp","disp":64}}]},{"op":"stp","src":["x27","x28",{"mem":{"base":"sp","disp":80}}]},{"op":"mov","dst":"x19","src":["x0"]},{"op":"mov","dst":"x20","src":["x1"]},{"op":"mov","dst":"x27","src":["x2"]},{"op":"mov","dst":"x28","src":["x1"]},{"op":"movz","dst":"x22","src":[{"imm":51847}]},{"op":"movk","dst":"x22","src":[{"imm":34283,"lsl":16}]},{"op":"movk","dst":"x22","src":[{"imm":31153,"lsl":32}]},{"op":"movk","dst":"x22","src":[{"imm":40503,"lsl":48}]},{"op":"movz","dst":"x23","src":[{"imm":60239}]},{"op":"movk","dst":"x23","src":[{"imm":10196,"lsl":16}]},{"op":"movk","dst":"x23","src":[{"imm":44605,"lsl":32}]},{"op":"movk","dst":"x23","src":[{"imm":49842,"lsl":48}]},{"op":"movz","dst":"x24","src":[{"imm":31225}]},{"op":"movk","dst":"x24","src":[{"imm":40503,"lsl":16}]},{"op":"movk","dst":"x24","src":[{"imm":26545,"lsl":32}]},{"op":"movk","dst":"x24","src":[{"imm":5718,"lsl":48}]},{"op":"movz","dst":"x25","src":[{"imm":44643}]},{"op":"movk","dst":"x25","src":[{"imm":49842,"lsl":16}]},{"op":"movk","dst":"x25","src":[{"imm":51831,"lsl":32}]},{"op":"movk","dst":"x25","src":[{"imm":34283,"lsl":48}]},{"op":"movz","dst":"x26","src":[{"imm":26565}]},{"op":"movk","dst":"x26","src":[{"imm":5718,"lsl":16}]},{"op":"movk","dst":"x26","src":[{"imm":60207,"lsl":32}]},{"op":"movk","dst":"x26","src":[{"imm":10196,"lsl":48}]},{"op":"cmp","src":["x20",{"imm":32}]},{"op":"b.lt","target":"small"},{"op":"add","dst":"x9","src":["x27","x22"]},{"op":"add","dst":"x9","src":["x9","x23"]},{"op":"add","dst":"x10","src":["x27","x23"]},{"op":"mov","dst":"x11","src":["x27"]},{"op":"sub","dst":"x12","src":["x27","x22"]},{"label":"stripe_loop"},{"op":"cmp","src":["x20",{"imm":32}]},{"op":"b.lt","target":"stripe_done"},{"op":"ldr","dst":"x13","src":[{"mem":{"base":"x19"}}]},{"op":"mul","dst":"x14","src":["x13","x23"]},{"op":"add","dst":"x9","src":["x9","x14"]},{"op":"ror","dst":"x9","src":["x9",{"imm":33}]},{"op":"mul","dst":"x9","src":["x9","x22"]},{"op":"ldr","dst":"x13","src":[{"mem":{"base":"x19","disp":8}}]},{"op":"mul","dst":"x14","src":["x13","x23"]},{"op":"add","dst":"x10","src":["x10","x14"]},{"op":"ror","dst":"x10","src":["x10",{"imm":33}]},{"op":"mul","dst":"x10","src":["x10","x22"]},{"op":"ldr","dst":"x13","src":[{"mem":{"base":"x19","disp":16}}]},{"op":"mul","dst":"x14","src":["x13","x23"]},{"op":"add","dst":"x11","src":["x11","x14"]},{"op":"ror","dst":"x11","src":["x11",{"imm":33}]},{"op":"mul","dst":"x11","src":["x11","x22"]},{"op":"ldr","dst":"x13","src":[{"mem":{"base":"x19","disp":24}}]},{"op":"mul","dst":"x14","src":["x13","x23"]},{"op":"add","dst":"x12","src":["x12","x14"]},{"op":"ror","dst":"x12","src":["x12",{"imm":33}]},{"op":"mul","dst":"x12","src":["x12","x22"]},{"op":"add","dst":"x19","src":["x19",{"imm":32}]},{"op":"sub","dst":"x20","src":["x20",{"imm":32}]},{"op":"b","target":"stripe_loop"},{"label":"stripe_done"},{"op":"ror","dst":"x21","src":["x9",{"imm":63}]},{"op":"ror","dst":"x13","src":["x10",{"imm":57}]},{"op":"add","dst":"x21","src":["x21","x13"]},{"op":"ror","dst":"x13","src":["x11",{"imm":52}]},{"op":"add","dst":"x21","src":["x21","x13"]},{"op":"ror","dst":"x13","src":["x12",{"imm":46}]},{"op":"add","dst":"x21","src":["x21","x13"]},{"op":"mul","dst":"x13","src":["x9","x23"]},{"op":"ror","dst":"x13","src":["x13",{"imm":33}]},{"op":"mul","dst":"x13","src":["x13","x22"]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"mul","dst":"x21","src":["x21","x22"]},{"op":"add","dst":"x21","src":["x21","x25"]},{"op":"mul","dst":"x13","src":["x10","x23"]},{"op":"ror","dst":"x13","src":["x13",{"imm":33}]},{"op":"mul","dst":"x13","src":["x13","x22"]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"mul","dst":"x21","src":["x21","x22"]},{"op":"add","dst":"x21","src":["x21","x25"]},{"op":"mul","dst":"x13","src":["x11","x23"]},{"op":"ror","dst":"x13","src":["x13",{"imm":33}]},{"op":"mul","dst":"x13","src":["x13","x22"]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"mul","dst":"x21","src":["x21","x22"]},{"op":"add","dst":"x21","src":["x21","x25"]},{"op":"mul","dst":"x13","src":["x12","x23"]},{"op":"ror","dst":"x13","src":["x13",{"imm":33}]},{"op":"mul","dst":"x13","src":["x13","x22"]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"mul","dst":"x21","src":["x21","x22"]},{"op":"add","dst":"x21","src":["x21","x25"]},{"op":"b","target":"after_init"},{"label":"small"},{"op":"add","dst":"x21","src":["x27","x26"]},{"label":"after_init"},{"op":"add","dst":"x21","src":["x21","x28"]},{"label":"loop8"},{"op":"cmp","src":["x20",{"imm":8}]},{"op":"b.lt","target":"done8"},{"op":"ldr","dst":"x13","src":[{"mem":{"base":"x19"}}]},{"op":"mul","dst":"x14","src":["x13","x23"]},{"op":"ror","dst":"x14","src":["x14",{"imm":33}]},{"op":"mul","dst":"x14","src":["x14","x22"]},{"op":"eor","dst":"x21","src":["x21","x14"]},{"op":"ror","dst":"x21","src":["x21",{"imm":37}]},{"op":"mul","dst":"x21","src":["x21","x22"]},{"op":"add","dst":"x21","src":["x21","x25"]},{"op":"add","dst":"x19","src":["x19",{"imm":8}]},{"op":"sub","dst":"x20","src":["x20",{"imm":8}]},{"op":"b","target":"loop8"},{"label":"done8"},{"op":"cmp","src":["x20",{"imm":4}]},{"op":"b.lt","target":"done4"},{"op":"ldr","dst":"w13","src":[{"mem":{"base":"x19"}}]},{"op":"mul","dst":"x13","src":["x13","x22"]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"ror","dst":"x21","src":["x21",{"imm":41}]},{"op":"mul","dst":"x21","src":["x21","x23"]},{"op":"add","dst":"x21","src":["x21","x24"]},{"op":"add","dst":"x19","src":["x19",{"imm":4}]},{"op":"sub","dst":"x20","src":["x20",{"imm":4}]},{"label":"done4"},{"label":"loop1"},{"op":"cbz","src":["x20"],"target":"finalize"},{"op":"ldrb","dst":"w13","src":[{"mem":{"base":"x19"}}]},{"op":"mul","dst":"x13","src":["x13","x26"]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"ror","dst":"x21","src":["x21",{"imm":53}]},{"op":"mul","dst":"x21","src":["x21","x22"]},{"op":"add","dst":"x19","src":["x19",{"imm":1}]},{"op":"sub","dst":"x20","src":["x20",{"imm":1}]},{"op":"b","target":"loop1"},{"label":"finalize"},{"op":"lsr","dst":"x13","src":["x21",{"imm":33}]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"mul","dst":"x21","src":["x21","x23"]},{"op":"lsr","dst":"x13","src":["x21",{"imm":29}]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"mul","dst":"x21","src":["x21","x24"]},{"op":"lsr","dst":"x13","src":["x21",{"imm":32}]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"mov","dst":"x0","src":["x21"]},{"op":"ldp","dst":["x27","x28"],"src":[{"mem":{"base":"sp","disp":80}}]},{"op":"ldp","dst":["x25","x26"],"src":[{"mem":{"base":"sp","disp":64}}]},{"op":"ldp","dst":["x23","x24"],"src":[{"mem":{"base":"sp","disp":48}}]},{"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":32}}]},{"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16}}]},{"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":0,"writeback":"post"}}]},{"op":"ret"}]}
+
+Wait - for the last ldp with post-increment, I need `ldp x29, x30, [sp], #96`. The disp for post-index should be 96. Let me fix that: `{"mem":{"base":"sp","disp":96,"writeback":"post"}}`.
+
+Also I need to double-check the hex values I'm using for movz/movk:
+
+P1 = 0x9E3779B185EBCA87:
+- bits 0-15:  0xCA87 = 51847 ✓
+- bits 16-31: 0x85EB = 34283 ✓
+- bits 32-47: 0x79B1 = 31153 ✓
+- bits 48-63: 0x9E37 = 40503 ✓
+
+P2 = 0xC2B2AE3D27D4EB4F:
+- bits 0-15:  0xEB4F = 60239 ✓
+- bits 16-31: 0x27D4 = 10196 ✓
+- bits 32-47: 0xAE3D = 44605 ✓
+- bits 48-63: 0xC2B2 = 49842 ✓
+
+P3 = 0x165667B19E3779F9:
+- bits 0-15:  0x79F9 = 31225 ✓
+- bits 16-31: 0x9E37 = 40503 ✓
+- bits 32-47: 0x67B1 = 26545 ✓
+- bits 48-63: 0x1656 = 5718 ✓
+
+P4 = 0x85EBCA77C2B2AE63:
+- bits 0-15:  0xAE63 = 44643 ✓
+- bits 16-31: 0xC2B2 = 49842 ✓
+- bits 32-47: 0xCA77 = 51831 ✓
+- bits 48-63: 0x85EB = 34283 ✓
+
+P5 = 0x27D4EB2F165667C5:
+- bits 0-15:  0x67C5 = 26565 ✓
+- bits 16-31: 0x1656 = 5718 ✓
+- bits 32-47: 0xEB2F = 60207 ✓
+- bits 48-63: 0x27D4 = 10196 ✓
+
+All correct. Now let me also reconsider the `ldrb w13` followed by `mul x13, x13, x26`. In AArch64, writing to a w-register zero-extends to the x-register. So after `ldrb w13, [x19]`, x13 has the byte value in bits 0-7 and zeros in bits 8-63. Then `mul x13, x13, x26` is a 64-bit multiply. ✓
+
+The `ldr w13, [x19]` similarly zero-extends to x13. ✓
+
+One more thing to verify: the `ror` instruction. `ror x9, x9, #33` rotates right by 33, which is equivalent to rotating left by 31. For the `round` function we need `rotl(acc, 31)` which is `ror(acc, 33)`. ✓
+
+For the h computation after stripes:
+- `rotl(v1, 1)` = `ror(v1, 63)` ✓
+- `rotl(v2, 7)` = `ror(v2, 57)` ✓
+- `rotl(v3, 12)` = `ror(v3, 52)` ✓
+- `rotl(v4, 18)` = `ror(v4, 46)` ✓
+
+For the 8-byte remainder loop:
+- `rotl(h, 27)` = `ror(h, 37)` ✓
+
+For the 4-byte remainder:
+- `rotl(h, 23)` = `ror(h, 41)` ✓
+
+For the 1-byte remainder:
+- `rotl(h, 11)` = `ror(h, 53)` ✓
+
+Everything checks out. Let me produce the final answer:
+
+{"instructions":[{"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-96,"writeback":"pre"}}]},{"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":16}}]},{"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":32}}]},{"op":"stp","src":["x23","x24",{"mem":{"base":"sp","disp":48}}]},{"op":"stp","src":["x25","x26",{"mem":{"base":"sp","disp":64}}]},{"op":"stp","src":["x27","x28",{"mem":{"base":"sp","disp":80}}]},{"op":"mov","dst":"x19","src":["x0"]},{"op":"mov","dst":"x20","src":["x1"]},{"op":"mov","dst":"x27","src":["x2"]},{"op":"mov","dst":"x28","src":["x1"]},{"op":"movz","dst":"x22","src":[{"imm":51847}]},{"op":"movk","dst":"x22","src":[{"imm":34283,"lsl":16}]},{"op":"movk","dst":"x22","src":[{"imm":31153,"lsl":32}]},{"op":"movk","dst":"x22","src":[{"imm":40503,"lsl":48}]},{"op":"movz","dst":"x23","src":[{"imm":60239}]},{"op":"movk","dst":"x23","src":[{"imm":10196,"lsl":16}]},{"op":"movk","dst":"x23","src":[{"imm":44605,"lsl":32}]},{"op":"movk","dst":"x23","src":[{"imm":49842,"lsl":48}]},{"op":"movz","dst":"x24","src":[{"imm":31225}]},{"op":"movk","dst":"x24","src":[{"imm":40503,"lsl":16}]},{"op":"movk","dst":"x24","src":[{"imm":26545,"lsl":32}]},{"op":"movk","dst":"x24","src":[{"imm":5718,"lsl":48}]},{"op":"movz","dst":"x25","src":[{"imm":44643}]},{"op":"movk","dst":"x25","src":[{"imm":49842,"lsl":16}]},{"op":"movk","dst":"x25","src":[{"imm":51831,"lsl":32}]},{"op":"movk","dst":"x25","src":[{"imm":34283,"lsl":48}]},{"op":"movz","dst":"x26","src":[{"imm":26565}]},{"op":"movk","dst":"x26","src":[{"imm":5718,"lsl":16}]},{"op":"movk","dst":"x26","src":[{"imm":60207,"lsl":32}]},{"op":"movk","dst":"x26","src":[{"imm":10196,"lsl":48}]},{"op":"cmp","src":["x20",{"imm":32}]},{"op":"b.lt","target":"small"},{"op":"add","dst":"x9","src":["x27","x22"]},{"op":"add","dst":"x9","src":["x9","x23"]},{"op":"add","dst":"x10","src":["x27","x23"]},{"op":"mov","dst":"x11","src":["x27"]},{"op":"sub","dst":"x12","src":["x27","x22"]},{"label":"stripe_loop"},{"op":"cmp","src":["x20",{"imm":32}]},{"op":"b.lt","target":"stripe_done"},{"op":"ldr","dst":"x13","src":[{"mem":{"base":"x19"}}]},{"op":"mul","dst":"x14","src":["x13","x23"]},{"op":"add","dst":"x9","src":["x9","x14"]},{"op":"ror","dst":"x9","src":["x9",{"imm":33}]},{"op":"mul","dst":"x9","src":["x9","x22"]},{"op":"ldr","dst":"x13","src":[{"mem":{"base":"x19","disp":8}}]},{"op":"mul","dst":"x14","src":["x13","x23"]},{"op":"add","dst":"x10","src":["x10","x14"]},{"op":"ror","dst":"x10","src":["x10",{"imm":33}]},{"op":"mul","dst":"x10","src":["x10","x22"]},{"op":"ldr","dst":"x13","src":[{"mem":{"base":"x19","disp":16}}]},{"op":"mul","dst":"x14","src":["x13","x23"]},{"op":"add","dst":"x11","src":["x11","x14"]},{"op":"ror","dst":"x11","src":["x11",{"imm":33}]},{"op":"mul","dst":"x11","src":["x11","x22"]},{"op":"ldr","dst":"x13","src":[{"mem":{"base":"x19","disp":24}}]},{"op":"mul","dst":"x14","src":["x13","x23"]},{"op":"add","dst":"x12","src":["x12","x14"]},{"op":"ror","dst":"x12","src":["x12",{"imm":33}]},{"op":"mul","dst":"x12","src":["x12","x22"]},{"op":"add","dst":"x19","src":["x19",{"imm":32}]},{"op":"sub","dst":"x20","src":["x20",{"imm":32}]},{"op":"b","target":"stripe_loop"},{"label":"stripe_done"},{"op":"ror","dst":"x21","src":["x9",{"imm":63}]},{"op":"ror","dst":"x13","src":["x10",{"imm":57}]},{"op":"add","dst":"x21","src":["x21","x13"]},{"op":"ror","dst":"x13","src":["x11",{"imm":52}]},{"op":"add","dst":"x21","src":["x21","x13"]},{"op":"ror","dst":"x13","src":["x12",{"imm":46}]},{"op":"add","dst":"x21","src":["x21","x13"]},{"op":"mul","dst":"x13","src":["x9","x23"]},{"op":"ror","dst":"x13","src":["x13",{"imm":33}]},{"op":"mul","dst":"x13","src":["x13","x22"]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"mul","dst":"x21","src":["x21","x22"]},{"op":"add","dst":"x21","src":["x21","x25"]},{"op":"mul","dst":"x13","src":["x10","x23"]},{"op":"ror","dst":"x13","src":["x13",{"imm":33}]},{"op":"mul","dst":"x13","src":["x13","x22"]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"mul","dst":"x21","src":["x21","x22"]},{"op":"add","dst":"x21","src":["x21","x25"]},{"op":"mul","dst":"x13","src":["x11","x23"]},{"op":"ror","dst":"x13","src":["x13",{"imm":33}]},{"op":"mul","dst":"x13","src":["x13","x22"]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"mul","dst":"x21","src":["x21","x22"]},{"op":"add","dst":"x21","src":["x21","x25"]},{"op":"mul","dst":"x13","src":["x12","x23"]},{"op":"ror","dst":"x13","src":["x13",{"imm":33}]},{"op":"mul","dst":"x13","src":["x13","x22"]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"mul","dst":"x21","src":["x21","x22"]},{"op":"add","dst":"x21","src":["x21","x25"]},{"op":"b","target":"after_init"},{"label":"small"},{"op":"add","dst":"x21","src":["x27","x26"]},{"label":"after_init"},{"op":"add","dst":"x21","src":["x21","x28"]},{"label":"loop8"},{"op":"cmp","src":["x20",{"imm":8}]},{"op":"b.lt","target":"done8"},{"op":"ldr","dst":"x13","src":[{"mem":{"base":"x19"}}]},{"op":"mul","dst":"x14","src":["x13","x23"]},{"op":"ror","dst":"x14","src":["x14",{"imm":33}]},{"op":"mul","dst":"x14","src":["x14","x22"]},{"op":"eor","dst":"x21","src":["x21","x14"]},{"op":"ror","dst":"x21","src":["x21",{"imm":37}]},{"op":"mul","dst":"x21","src":["x21","x22"]},{"op":"add","dst":"x21","src":["x21","x25"]},{"op":"add","dst":"x19","src":["x19",{"imm":8}]},{"op":"sub","dst":"x20","src":["x20",{"imm":8}]},{"op":"b","target":"loop8"},{"label":"done8"},{"op":"cmp","src":["x20",{"imm":4}]},{"op":"b.lt","target":"done4"},{"op":"ldr","dst":"w13","src":[{"mem":{"base":"x19"}}]},{"op":"mul","dst":"x13","src":["x13","x22"]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"ror","dst":"x21","src":["x21",{"imm":41}]},{"op":"mul","dst":"x21","src":["x21","x23"]},{"op":"add","dst":"x21","src":["x21","x24"]},{"op":"add","dst":"x19","src":["x19",{"imm":4}]},{"op":"sub","dst":"x20","src":["x20",{"imm":4}]},{"label":"done4"},{"label":"loop1"},{"op":"cbz","src":["x20"],"target":"finalize"},{"op":"ldrb","dst":"w13","src":[{"mem":{"base":"x19"}}]},{"op":"mul","dst":"x13","src":["x13","x26"]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"ror","dst":"x21","src":["x21",{"imm":53}]},{"op":"mul","dst":"x21","src":["x21","x22"]},{"op":"add","dst":"x19","src":["x19",{"imm":1}]},{"op":"sub","dst":"x20","src":["x20",{"imm":1}]},{"op":"b","target":"loop1"},{"label":"finalize"},{"op":"lsr","dst":"x13","src":["x21",{"imm":33}]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"mul","dst":"x21","src":["x21","x23"]},{"op":"lsr","dst":"x13","src":["x21",{"imm":29}]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"mul","dst":"x21","src":["x21","x24"]},{"op":"lsr","dst":"x13","src":["x21",{"imm":32}]},{"op":"eor","dst":"x21","src":["x21","x13"]},{"op":"mov","dst":"x0","src":["x21"]},{"op":"ldp","dst":["x27","x28"],"src":[{"mem":{"base":"sp","disp":80}}]},{"op":"ldp","dst":["x25","x26"],"src":[{"mem":{"base":"sp","disp":64}}]},{"op":"ldp","dst":["x23","x24"],"src":[{"mem":{"base":"sp","disp":48}}]},{"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":32}}]},{"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16}}]},{"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":96,"writeback":"post"}}]},{"op":"ret"}]}

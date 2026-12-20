@@ -55,6 +55,13 @@ MODELS = {
     "deepseek-v4-1-flash-1017": {"name": "deepseek-v4-1-flash-1017", "display_name": "DeepSeek V4.1 Flash (Mistral Hosted)",
                                  "thinking": "high", "temperature": 1.0,
                                  "thinking_levels": ["none", "low", "high", "max"], "max_context_length": 1048576},
+    # Added 2026-12-17 (user: "Vibe harness rows"). Not yet in the account's cached catalog (fetched 11-25, 30-day TTL);
+    # each answered one test call by this name at thinking `high` (eval/audits/vibe-3.1.2-catalog-20261217). Only
+    # `high` is listed because it is the only level tried; every Vibe row runs at `high`.
+    "mistral-5-flash": {"name": "mistral-5-flash", "display_name": "Mistral 5 Flash", "thinking": "high",
+                        "temperature": 1.0, "thinking_levels": ["high"]},
+    "mistral-5-nano": {"name": "mistral-5-nano", "display_name": "Mistral 5 Nano", "thinking": "high",
+                       "temperature": 1.0, "thinking_levels": ["high"]},
     "mistral-medium-3.5": {"name": "mistral-vibe-cli-latest", "display_name": "Mistral Medium 3.5", "thinking": "high",
                            "temperature": 1.0, "thinking_levels": ["off", "high"], "max_context_length": 262144},
 }

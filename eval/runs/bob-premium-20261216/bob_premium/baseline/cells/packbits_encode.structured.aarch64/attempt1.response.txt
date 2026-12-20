@@ -1,0 +1,654 @@
+I'll analyze the PackBits encoding specification carefully before implementing.
+
+Key points:
+- `run(j)`: consecutive bytes equal to `src[j]` starting at `j`, capped at 128
+- At position `i`: if `run(i) >= 3`, emit repeat packet (header = `257 - r`, then byte `b`); advance by `r`
+- Otherwise: build literal packet where `j` advances while `j < n`, `j - i < 128`, and `run(j) < 3`; emit header `L-1` then `L` bytes; set `i = j`
+- If packet doesn't fit in remaining room, write none of it and return -1
+
+Register allocation plan:
+- x19 = `src`
+- x20 = `n`
+- x21 = `out`
+- x22 = `cap`
+- x23 = `i` (current position in src)
+- x24 = `out_pos` (bytes written so far)
+
+No calls needed - pure computation.
+
+Let me trace through the logic carefully:
+
+**run(j) computation**: starting at `src[j]`, count consecutive equal bytes, cap at 128.
+
+**Main loop**:
+1. If `i >= n`, done → return `out_pos`
+2. Compute `run(i)` → stored in x9
+3. If `run(i) >= 3`: repeat packet needs 2 bytes; check `cap - out_pos >= 2`; write header `(257 - r) & 0xFF` and byte; advance `i += r`
+4. Else: build literal: `j = i`, advance `j` while `j < n && j - i < 128 && run(j) < 3`; `L = j - i`; packet needs `L + 1` bytes; check fit; write header `L - 1` then copy bytes; `i = j`
+
+For `run(j)` computation inline, I'll use a small inline loop.
+
+For the literal packet, I need to copy bytes and also check `run(j)` for each `j`. I'll compute run inline.
+
+Let me design the assembly carefully with labels:
+
+- `main_loop`: check `i < n`
+- `compute_run_i`: compute run at position i → x9 (run length, 1..128)
+- `repeat_branch`: if x9 >= 3
+- `repeat_packet`: emit repeat
+- `literal_packet`: build literal
+
+For computing run at position j (x10 = j):
+- Load `src[j]` into w11 (the reference byte)
+- x12 = j + 1 (probe)
+- x13 = j - i (count relative, for literal limit) — not needed for run itself
+- Loop: while `x12 < n` and `x12 - x10 < 128` and `src[x12] == w11`: x12++
+- run = x12 - x10
+
+For the literal building loop, j advances: for each j, compute run(j), if >= 3 stop.
+
+Let me now write the full instruction sequence:
+
+The run computation is used in two places:
+1. At position i to decide repeat vs literal
+2. Inside the literal loop for each j
+
+I'll inline both.
+
+Here's my plan in pseudocode:
+```
+// Prologue: save x19-x24, x29, x30
+// x19=src, x20=n, x21=out, x22=cap, x23=i=0, x24=out_pos=0
+
+main_loop:
+  if i >= n: goto done
+  // compute run(i) -> x9
+  w9 = src[i]  (reference byte, x9=byte value, x10=run_len)
+  x10 = i + 1
+  run_loop_i:
+    if x10 >= n: goto run_done_i
+    if x10 - i >= 128: goto run_done_i
+    w11 = src[x10]
+    if w11 != w9: goto run_done_i
+    x10++
+    goto run_loop_i
+  run_done_i:
+  x11 = x10 - i  // run length
+
+  if x11 < 3: goto literal_packet
+
+repeat_packet:
+  // need 2 bytes
+  x12 = cap - out_pos
+  if x12 < 2: goto return_neg1
+  // header = (257 - x11) & 0xFF = (256 - (x11-1)) & 0xFF
+  // 257 - r where r = x11
+  w13 = 257 - x11  ... as byte
+  strb w13, [out + out_pos]
+  out_pos++
+  w13 = src[i] (already in w9... wait, w9 was reference byte)
+  strb w9, [out + out_pos]
+  out_pos++
+  i += x11
+  goto main_loop
+
+literal_packet:
+  // j = i, advance j
+  x10 = i  // j
+  lit_advance_loop:
+    if x10 >= n: goto lit_done
+    if x10 - i >= 128: goto lit_done
+    // compute run(x10) -> x11
+    // load src[x10]
+    w12 = src[x10]
+    x13 = x10 + 1  // probe
+    run_loop_j:
+      if x13 >= n: goto run_done_j
+      if x13 - x10 >= 128: goto run_done_j  // actually just need >= 3 so can stop at 3
+      w14 = src[x13]
+      if w14 != w12: goto run_done_j
+      x13++
+      goto run_loop_j
+    run_done_j:
+    x11 = x13 - x10  // run(j)
+    if x11 >= 3: goto lit_done
+    x10++  // j++
+    goto lit_advance_loop
+  lit_done:
+  // L = x10 - i
+  x11 = x10 - i  // L
+  // need L+1 bytes
+  x12 = cap - out_pos
+  x13 = x11 + 1
+  if x12 < x13: goto return_neg1
+  // write header L-1
+  w13 = x11 - 1
+  strb w13, [out + out_pos]
+  out_pos++
+  // copy L bytes from src+i to out+out_pos
+  x13 = i  // copy index
+  copy_loop:
+    if x13 >= x10: goto copy_done
+    w14 = src[x13]
+    strb w14, [out + out_pos]
+    out_pos++
+    x13++
+    goto copy_loop
+  copy_done:
+  i = x10
+  goto main_loop
+
+done:
+  x0 = out_pos
+  // epilogue
+  ret
+
+return_neg1:
+  x0 = -1
+  // epilogue
+  ret
+```
+
+Wait, for run_loop_j, I only need to know if run >= 3, so I can cap the probe at 3 steps. But actually the run cap is 128 for the full run - but for the literal termination condition, I only need to know if `run(j) >= 3`. So I can break after finding 3 equal bytes.
+
+Let me optimize: for the literal loop's run check, just probe 2 more bytes ahead (total 3 equal = run >= 3). Actually `run(j)` counts from j, so if `src[j] == src[j+1] == src[j+2]`, run >= 3. But I need to be careful about n bounds.
+
+Let me keep it simple and just loop up to 3 (or n):
+
+```
+// run(j) >= 3 check: 
+// w12 = src[j]
+// if j+1 < n && src[j+1]==w12 && j+2 < n && src[j+2]==w12 then run>=3
+```
+
+Actually for the literal loop, I need the exact run(j) only to check >= 3. Let me inline a simple 3-step check.
+
+But wait - for the repeat packet, I need the exact run(i) to know how much to advance i. So for the initial run computation at i, I need the full run. Let me keep the full run loop for that case.
+
+For the literal advancement, I just need "run(j) >= 3". I'll use the optimized 3-check.
+
+Let me re-examine the literal advancement condition more carefully:
+- `j < n` ✓
+- `j - i < 128` ✓  
+- `run(j) < 3` ✓
+
+If `run(j) < 3`, include `src[j]` in literal and advance j. So I include bytes in the literal as long as runs are < 3.
+
+For checking `run(j) < 3`: src[j] must not equal src[j+1] or src[j+1] must not equal src[j+2] (or j+1 >= n or j+2 >= n). More precisely, run(j) >= 3 iff src[j]==src[j+1] AND src[j+1]==src[j+2] (all within bounds).
+
+Actually `run(j) >= 3` iff `j+2 < n && src[j]==src[j+1] && src[j+1]==src[j+2]`. Wait, that's not exactly right either. `run(j)` is the count of bytes equal to src[j] starting at j. So `run(j) >= 3` means `src[j]==src[j+1] && src[j]==src[j+2]` (and `j+1 < n` and `j+2 < n`).
+
+Since `src[j]==src[j+1] && src[j+1]==src[j+2]` is equivalent (by transitivity).
+
+So the check is:
+```
+if j+2 < n && src[j+1]==src[j] && src[j+2]==src[j]: run(j) >= 3
+```
+
+But I also need to handle j+1 >= n (run=1) and j+2 >= n (run could be 1 or 2).
+
+Let me use the simple 3-step inline check for the literal loop:
+
+```
+// Check if run(j) >= 3:
+w12 = src[j]  // = src[x10]
+x14 = j + 1   // x14 = x10 + 1
+run_ge3 = false
+if x14 < n:
+  w13 = src[x14]
+  if w13 == w12:
+    x14 = j + 2
+    if x14 < n:
+      w13 = src[x14]
+      if w13 == w12:
+        run_ge3 = true
+if run_ge3: goto lit_done
+```
+
+This is cleaner. Let me now write the actual instruction list.
+
+Register assignments (final):
+- x19 = src
+- x20 = n  
+- x21 = out
+- x22 = cap
+- x23 = i
+- x24 = out_pos
+
+Scratch: x9-x15 freely, plus more if needed within loops (w9 for byte values)
+
+Let me count instructions and write them out:
+
+**Prologue** (save x19-x24, fp, lr):
+```
+stp x29, x30, [sp, #-48]!
+stp x19, x20, [sp, #16]
+stp x21, x22, [sp, #32]
+stp x23, x24, [sp, #... hmm need more space]
+```
+
+Wait, I'm saving x19-x24 (6 registers = 3 pairs) plus x29/x30. That's 4 pairs = 32 bytes... no, 4 pairs = 8 registers = 64 bytes. Wait:
+- Pair 1: x29, x30 → 16 bytes
+- Pair 2: x19, x20 → 16 bytes  
+- Pair 3: x21, x22 → 16 bytes
+- Pair 4: x23, x24 → 16 bytes
+Total: 64 bytes. SP adjustment must be 16-byte aligned: 64 is fine.
+
+Actually I need to be careful: I'm not using the frame pointer for anything, but I'll set it up.
+
+```
+stp x29, x30, [sp, #-64]!
+mov x29, sp
+stp x19, x20, [sp, #16]
+stp x21, x22, [sp, #32]
+stp x23, x24, [sp, #48]
+```
+
+Then load args:
+```
+mov x19, x0   // src
+mov x20, x1   // n
+mov x21, x2   // out
+mov x22, x3   // cap
+mov x23, xzr  // i = 0
+mov x24, xzr  // out_pos = 0
+```
+
+**main_loop**:
+```
+cmp x23, x20       // i vs n
+b.ge done
+```
+
+**Compute run(i)**:
+```
+// x9 = reference byte at src[i]
+ldrb w9, [x19, x23]   // w9 = src[i]
+add x10, x23, #1       // x10 = probe = i+1
+
+// run loop: x10 is probe, run = x10 - i when done
+run_loop_i:
+  cmp x10, x20          // probe >= n?
+  b.ge run_done_i
+  sub x11, x10, x23     // x11 = probe - i
+  cmp x11, #128
+  b.ge run_done_i
+  ldrb w11, [x19, x10]  // src[probe]
+  cmp w11, w9
+  b.ne run_done_i
+  add x10, x10, #1
+  b run_loop_i
+run_done_i:
+sub x11, x10, x23      // x11 = run length
+```
+
+Wait, I'm reusing x11 inside the loop. Let me be careful:
+
+Inside run_loop_i:
+- `sub x11, x10, x23` → x11 = probe - i (run so far)
+- `cmp x11, #128` → check cap
+- `ldrb w11, [x19, x10]` → overwrites x11! 
+
+Let me use different registers:
+
+```
+run_loop_i:
+  cmp x10, x20          // probe >= n?
+  b.ge run_done_i
+  sub x12, x10, x23     // x12 = probe - i
+  cmp x12, #128
+  b.ge run_done_i
+  ldrb w12, [x19, x10]  // src[probe]  (reuse x12)
+  cmp w12, w9
+  b.ne run_done_i
+  add x10, x10, #1
+  b run_loop_i
+run_done_i:
+sub x11, x10, x23      // x11 = run length (1..128)
+```
+
+That works. Now x9 = byte value, x11 = run length.
+
+**Check repeat vs literal**:
+```
+cmp x11, #3
+b.lt literal_packet
+```
+
+**repeat_packet**:
+```
+// need 2 bytes
+sub x12, x22, x24      // remaining = cap - out_pos
+cmp x12, #2
+b.lt return_neg1
+// header = (257 - x11) as byte = (1 - x11 + 256) & 0xFF
+// In assembly: 257 - x11. As a byte: movz w12, #257 then sub w12, w12, w11
+mov w12, #257          // hmm, 257 > 255 for w but as 32-bit it's fine
+sub w12, w12, w11      // w12 = 257 - run  (this is the header byte)
+// write header
+add x13, x21, x24      // out + out_pos
+strb w12, [x13]
+add x24, x24, #1
+// write byte
+strb w9, [x21, x24]
+add x24, x24, #1
+// advance i by run
+add x23, x23, x11
+b main_loop
+```
+
+Wait, `mov w12, #257` - is this valid? The `mov` instruction with immediate... 257 = 0x101. For a w register, `movz w12, #257` works since 257 fits in 16 bits. Let me use movz.
+
+Actually I can compute `257 - x11` differently: note that the header byte for repeat is `-(r-1)` as signed byte = `257 - r` as unsigned byte. So `w12 = 257 - w11`. I can do:
+```
+movz w12, #257       // OK, 257 is an unsigned 16-bit value
+sub w12, w12, w11    // 257 - run_length
+```
+
+Or equivalently: `neg w12, w11; add w12, w12, #1` then it's `1-r` which as a byte is `257-r` (since -127 as signed byte = 129 as unsigned). Let me just use the movz approach.
+
+**literal_packet**:
+```
+// x10 = j = i
+mov x10, x23
+
+lit_advance_loop:
+  cmp x10, x20          // j >= n?
+  b.ge lit_done
+  sub x12, x10, x23     // j - i
+  cmp x12, #128
+  b.ge lit_done
+  
+  // Check run(j) >= 3
+  ldrb w12, [x19, x10]  // src[j] = reference byte
+  add x13, x10, #1       // j+1
+  cmp x13, x20           // j+1 >= n? then run=1 < 3
+  b.ge lit_no_run
+  ldrb w14, [x19, x13]  // src[j+1]
+  cmp w14, w12
+  b.ne lit_no_run
+  add x14, x10, #2       // j+2
+  cmp x14, x20           // j+2 >= n? then run=2 < 3
+  b.ge lit_no_run
+  ldrb w14, [x19, x14]  // src[j+2]
+  cmp w14, w12
+  b.eq lit_done          // run >= 3, stop literal
+  
+  lit_no_run:
+  add x10, x10, #1       // j++
+  b lit_advance_loop
+
+lit_done:
+// L = x10 - x23 (j - i)
+sub x11, x10, x23      // L
+// need L+1 bytes
+sub x12, x22, x24      // remaining
+add x13, x11, #1       // L+1
+cmp x12, x13
+b.lt return_neg1
+
+// write header: L-1
+sub w12, w11, #1       // Note: x11 is L (64-bit), sub w form
+strb w12, [x21, x24]
+add x24, x24, #1
+
+// copy L bytes: use x13 as copy counter, x14 as src pointer offset = i
+mov x13, x23           // src index = i
+copy_loop:
+  cmp x13, x10          // src_idx >= j?
+  b.ge copy_done
+  ldrb w14, [x19, x13]
+  strb w14, [x21, x24]
+  add x24, x24, #1
+  add x13, x13, #1
+  b copy_loop
+copy_done:
+mov x23, x10           // i = j
+b main_loop
+```
+
+**done**:
+```
+mov x0, x24
+
+ldp x23, x24, [sp, #48]
+ldp x21, x22, [sp, #32]
+ldp x19, x20, [sp, #16]
+ldp x29, x30, [sp], #64
+ret
+```
+
+**return_neg1**:
+```
+mov x0, #-1   // actually mov x0, xzr then sub... or movn x0, #0
+
+ldp x23, x24, [sp, #48]
+ldp x21, x22, [sp, #32]
+ldp x19, x20, [sp, #16]
+ldp x29, x30, [sp], #64
+ret
+```
+
+For `mov x0, -1`: I can use `movn x0, #0` which sets x0 = ~0 = -1 (all 1s). Or `mov x0, #-1` which the tool should expand to `movn x0, #0`.
+
+Let me also handle edge case: when `n = 0` or `cap = 0`. The main_loop check `i >= n` handles `n = 0` immediately → returns 0. The capacity checks inside packets handle insufficient cap.
+
+One more thing: for the literal packet check `cmp x12, x13` where x12 = remaining and x13 = L+1. This should be `b.lt` = unsigned less than... but these are signed comparisons. Since cap and out_pos are non-negative and cap <= 1200, remaining can be 0..1200, and L+1 >= 1. So I can use `b.lt` (signed lt) safely.
+
+Actually I should double-check: `sub x12, x22, x24` = cap - out_pos. These are 64-bit values. cap >= 0, out_pos >= 0 and out_pos <= cap (invariant). So remaining >= 0 always. And L >= 1 so L+1 >= 2. The comparison `x12 < x13` with both non-negative: `b.lt` (signed) is fine.
+
+For repeat: `cmp x12, #2; b.lt return_neg1` - x12 = cap - out_pos >= 0. If remaining is 0 or 1, we return -1. This is correct.
+
+Let me also re-examine the `sub w12, w11, #1` for the literal header. x11 = L (64-bit), but I'm doing `sub w12, w11, #1` - wait, `w11` is the lower 32 bits of x11. Since L is 1..128, this is fine. Actually the tool uses register names: I need to write `w11` not `x11` for the w-form. Let me check: `sub w12, w11, #1` - both w-form registers, should work.
+
+Similarly for repeat header: `sub w12, w12, w11` - both w-form... but w11 and w12 from x11, x12. The run length is in x11 (we computed it via `sub x11, x10, x23`), so w11 is the lower 32 bits = the actual value (since run is 1-128).
+
+Let me also double-check the `strb w9, [x21, x24]` for the repeat packet - this stores the run byte. w9 = src[i], correct.
+
+Also: in `add x13, x21, x24` for repeat header store - I could also use `strb w12, [x21, x24]` directly. Let me use that simpler form.
+
+One concern: in the run_loop_i, I do `ldrb w12, [x19, x10]` but earlier used `sub x12, x10, x23` for the cap check. This is fine since we re-compute x12 after the cmp.
+
+Let me now write out the complete JSON. I'll be careful about register forms (w vs x) for byte loads/stores.
+
+Let me finalize and write the JSON:
+
+```json
+{"instructions": [
+  // Prologue
+  {"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-64,"writeback":"pre"}}]},
+  {"op":"mov","dst":"x29","src":["sp"]},
+  {"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":16}}]},
+  {"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":32}}]},
+  {"op":"stp","src":["x23","x24",{"mem":{"base":"sp","disp":48}}]},
+  
+  // Load arguments into callee-saved registers
+  {"op":"mov","dst":"x19","src":["x0"]},  // src
+  {"op":"mov","dst":"x20","src":["x1"]},  // n
+  {"op":"mov","dst":"x21","src":["x2"]},  // out
+  {"op":"mov","dst":"x22","src":["x3"]},  // cap
+  {"op":"mov","dst":"x23","src":["xzr"]}, // i = 0
+  {"op":"mov","dst":"x24","src":["xzr"]}, // out_pos = 0
+  
+  // main_loop:
+  {"label":"main_loop"},
+  {"op":"cmp","src":["x23","x20"]},
+  {"op":"b.ge","target":"done"},
+  
+  // Compute run(i): x9=ref byte, x10=probe, x11=run length
+  {"op":"ldrb","dst":"w9","src":[{"mem":{"base":"x19","index":"x23","scale":1}}]},
+  {"op":"add","dst":"x10","src":["x23",{"imm":1}]},
+  
+  {"label":"run_loop_i"},
+  {"op":"cmp","src":["x10","x20"]},
+  {"op":"b.ge","target":"run_done_i"},
+  {"op":"sub","dst":"x12","src":["x10","x23"]},
+  {"op":"cmp","src":["x12",{"imm":128}]},
+  {"op":"b.ge","target":"run_done_i"},
+  {"op":"ldrb","dst":"w12","src":[{"mem":{"base":"x19","index":"x10","scale":1}}]},
+  {"op":"cmp","src":["w12","w9"]},
+  {"op":"b.ne","target":"run_done_i"},
+  {"op":"add","dst":"x10","src":["x10",{"imm":1}]},
+  {"op":"b","target":"run_loop_i"},
+  
+  {"label":"run_done_i"},
+  {"op":"sub","dst":"x11","src":["x10","x23"]},
+  
+  // if run >= 3: repeat packet
+  {"op":"cmp","src":["x11",{"imm":3}]},
+  {"op":"b.lt","target":"literal_packet"},
+  
+  // repeat_packet:
+  {"label":"repeat_packet"},
+  {"op":"sub","dst":"x12","src":["x22","x24"]},
+  {"op":"cmp","src":["x12",{"imm":2}]},
+  {"op":"b.lt","target":"return_neg1"},
+  // header = 257 - run_length
+  {"op":"movz","dst":"w12","src":[{"imm":257}]},
+  {"op":"sub","dst":"w12","src":["w12","w11"]},
+  {"op":"strb","src":["w12",{"mem":{"base":"x21","index":"x24","scale":1}}]},
+  {"op":"add","dst":"x24","src":["x24",{"imm":1}]},
+  {"op":"strb","src":["w9",{"mem":{"base":"x21","index":"x24","scale":1}}]},
+  {"op":"add","dst":"x24","src":["x24",{"imm":1}]},
+  {"op":"add","dst":"x23","src":["x23","x11"]},
+  {"op":"b","target":"main_loop"},
+  
+  // literal_packet:
+  {"label":"literal_packet"},
+  {"op":"mov","dst":"x10","src":["x23"]},  // j = i
+  
+  {"label":"lit_advance_loop"},
+  {"op":"cmp","src":["x10","x20"]},
+  {"op":"b.ge","target":"lit_done"},
+  {"op":"sub","dst":"x12","src":["x10","x23"]},
+  {"op":"cmp","src":["x12",{"imm":128}]},
+  {"op":"b.ge","target":"lit_done"},
+  
+  // Check run(j) >= 3
+  {"op":"ldrb","dst":"w12","src":[{"mem":{"base":"x19","index":"x10","scale":1}}]},
+  {"op":"add","dst":"x13","src":["x10",{"imm":1}]},
+  {"op":"cmp","src":["x13","x20"]},
+  {"op":"b.ge","target":"lit_no_run"},
+  {"op":"ldrb","dst":"w14","src":[{"mem":{"base":"x19","index":"x13","scale":1}}]},
+  {"op":"cmp","src":["w14","w12"]},
+  {"op":"b.ne","target":"lit_no_run"},
+  {"op":"add","dst":"x14","src":["x10",{"imm":2}]},
+  {"op":"cmp","src":["x14","x20"]},
+  {"op":"b.ge","target":"lit_no_run"},
+  {"op":"ldrb","dst":"w14","src":[{"mem":{"base":"x19","index":"x14","scale":1}}]},
+  {"op":"cmp","src":["w14","w12"]},
+  {"op":"b.eq","target":"lit_done"},
+  
+  {"label":"lit_no_run"},
+  {"op":"add","dst":"x10","src":["x10",{"imm":1}]},
+  {"op":"b","target":"lit_advance_loop"},
+  
+  {"label":"lit_done"},
+  {"op":"sub","dst":"x11","src":["x10","x23"]},  // L
+  {"op":"sub","dst":"x12","src":["x22","x24"]},  // remaining
+  {"op":"add","dst":"x13","src":["x11",{"imm":1}]},  // L+1
+  {"op":"cmp","src":["x12","x13"]},
+  {"op":"b.lt","target":"return_neg1"},
+  
+  // write header L-1
+  {"op":"sub","dst":"w12","src":["w11",{"imm":1}]},
+  {"op":"strb","src":["w12",{"mem":{"base":"x21","index":"x24","scale":1}}]},
+  {"op":"add","dst":"x24","src":["x24",{"imm":1}]},
+  
+  // copy loop
+  {"op":"mov","dst":"x13","src":["x23"]},  // src idx = i
+  
+  {"label":"copy_loop"},
+  {"op":"cmp","src":["x13","x10"]},
+  {"op":"b.ge","target":"copy_done"},
+  {"op":"ldrb","dst":"w14","src":[{"mem":{"base":"x19","index":"x13","scale":1}}]},
+  {"op":"strb","src":["w14",{"mem":{"base":"x21","index":"x24","scale":1}}]},
+  {"op":"add","dst":"x24","src":["x24",{"imm":1}]},
+  {"op":"add","dst":"x13","src":["x13",{"imm":1}]},
+  {"op":"b","target":"copy_loop"},
+  
+  {"label":"copy_done"},
+  {"op":"mov","dst":"x23","src":["x10"]},  // i = j
+  {"op":"b","target":"main_loop"},
+  
+  // done:
+  {"label":"done"},
+  {"op":"mov","dst":"x0","src":["x24"]},
+  {"op":"ldp","dst":["x23","x24"],"src":[{"mem":{"base":"sp","disp":48}}]},
+  {"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":32}}]},
+  {"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16}}]},
+  {"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":0,"writeback":"post"}}]}, // should be post with #64
+  {"op":"ret"},
+  
+  // return_neg1:
+  {"label":"return_neg1"},
+  {"op":"mov","dst":"x0","src":[{"imm":-1}]},
+  {"op":"ldp","dst":["x23","x24"],"src":[{"mem":{"base":"sp","disp":48}}]},
+  {"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":32}}]},
+  {"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16}}]},
+  {"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":0,"writeback":"post"}}]},
+  {"op":"ret"}
+]}
+```
+
+Wait, the `ldp x29, x30, [sp], #64` - in the tool's schema, writeback "post" means `[base], #disp`. So I need `disp: 64` for the post-increment. The last load pair restores sp. But the other ldp's (x23/x24, x21/x22, x19/x20) need to happen before sp is restored. The order should be:
+1. ldp x23, x24 from [sp, #48]
+2. ldp x21, x22 from [sp, #32]
+3. ldp x19, x20 from [sp, #16]
+4. ldp x29, x30 from [sp], #64  (post-increment restores sp)
+
+This is correct.
+
+For the `{"mem":{"base":"sp","disp":0,"writeback":"post"}}` with disp=64... the post-index means `[sp], #64`: load from sp+0, then sp += 64. So `disp` in post-writeback is the increment, not the memory offset? Let me check the schema: `"post": [base], #disp` - yes, disp is the amount added to base after the load. So `{"mem":{"base":"sp","disp":64,"writeback":"post"}}` means load from [sp+0] then sp += 64. That's what I want.
+
+Let me also verify the `{"mem":{"base":"x19","index":"x10","scale":1}}` for ldrb. Scale 1 means index is not shifted, so effective address = x19 + x10*1 = x19 + x10. That's correct for byte addressing.
+
+One issue: the `ldrb w14, [x19, x14]` where x14 is the index - I wrote:
+```json
+{"op":"ldrb","dst":"w14","src":[{"mem":{"base":"x19","index":"x14","scale":1}}]}
+```
+x14 is the base... wait, I have `add x14, x10, #2` and then `ldrb w14, [x19, x14]`. That means I'm using x14 as both the index value and the destination. The load reads x14 before writing w14 (lower 32 bits). This is fine in AArch64 since the base and index are read first. Actually wait: `ldrb w14` writes to w14 which zeros the upper 32 bits of x14. But by the time we use x14 as the memory address operand, the instruction has already computed the effective address. So yes, `ldrb w14, [x19, x14]` is safe even when the destination and index are the same register.
+
+Actually I want to double-check: in `ldrb w14, [x19, x14]`, does the hardware read x14 (as index) before writing to w14 (destination)? Yes, in AArch64, all source registers are read before any destination is written. So this is safe.
+
+Now let me think about whether the `ldrb w12, [x19, x10]` with index x10 is correct. The mem schema has `index` and `scale`. For `ldrb`, the index can be any x register. Scale 1 means no shift. The effective address is `x19 + x10 * 1`. Correct.
+
+Let me also reconsider whether `{"mem":{"base":"x19","index":"x23","scale":1}}` for the first load (`ldrb w9, [x19, x23]`) is correct. Yes, it loads byte from address x19+x23.
+
+I think the code is correct. Let me also verify the example:
+- Input: "abcccd" = [0x61, 0x62, 0x63, 0x63, 0x63, 0x64], n=6
+
+Trace:
+- i=0: run(0): src[0]='a', probe=1: src[1]='b'≠'a' → run=1. run<3 → literal
+  - j=0: advance j:
+    - j=0: run(0)<3 ✓, j++→1
+    - j=1: src[1]='b'. j+1=2, src[2]='c'. j+2=3, src[3]='c'. 'c'='c' and 'c'≠'b'? Wait: src[2]='c', src[3]='c', src[1]='b'. Check: src[j]='b', src[j+1]='c', cmp w14,w12 → 'c'≠'b' → lit_no_run. j++→2
+    - j=2: src[2]='c'. j+1=3, src[3]='c', cmp ok. j+2=4, src[4]='c', cmp ok → run≥3 → lit_done
+  - L = j-i = 2-0 = 2. Need 3 bytes. Write header=1, then 'a','b'. out_pos=3
+  - i=2
+- i=2: run(2): src[2]='c', probe=3: 'c'='c', probe=4: 'c'='c', probe=5: src[5]='d'≠'c' → run=3. run≥3 → repeat
+  - remaining=cap-3. Need 2. Write header=257-3=254=0xFE, then 'c'. out_pos=5
+  - i=2+3=5
+- i=5: run(5): src[5]='d', probe=6: 6≥n=6 → run=1. run<3 → literal
+  - j=5: advance j:
+    - j=5: j+1=6≥n → lit_no_run. j++→6
+    - j=6: 6≥n=6 → lit_done
+  - L=6-5=1. Need 2 bytes. Write header=0, then 'd'. out_pos=7
+  - i=6
+- i=6: 6≥n=6 → done. Return 7.
+
+Expected output: 01 'a' 'b' FE 'c' 00 'd' (7 bytes) ✓
+
+Header for literal with L=2: L-1=1=0x01 ✓
+Header for repeat with r=3: 257-3=254=0xFE ✓
+Header for literal with L=1: L-1=0=0x00 ✓
+
+The logic is correct. Let me now emit the final JSON carefully.
+
+One thing: I realize I should double check the `ldrb` with index. Looking at the schema for memory: `{"base": "x19", "index": "x10", "scale": 1}`. The scale must be one of `[1,2,4,8]`. Scale 1 for ldrb is correct (byte access, no shift of index). Good.
+
+Also checking `strb` with index: `{"mem":{"base":"x21","index":"x24","scale":1}}`. Same pattern. Good.
+
+Now let me emit the actual tool call:
+
+{"instructions":[{"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-64,"writeback":"pre"}}]},{"op":"mov","dst":"x29","src":["sp"]},{"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":16}}]},{"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":32}}]},{"op":"stp","src":["x23","x24",{"mem":{"base":"sp","disp":48}}]},{"op":"mov","dst":"x19","src":["x0"]},{"op":"mov","dst":"x20","src":["x1"]},{"op":"mov","dst":"x21","src":["x2"]},{"op":"mov","dst":"x22","src":["x3"]},{"op":"mov","dst":"x23","src":["xzr"]},{"op":"mov","dst":"x24","src":["xzr"]},{"label":"main_loop"},{"op":"cmp","src":["x23","x20"]},{"op":"b.ge","target":"done"},{"op":"ldrb","dst":"w9","src":[{"mem":{"base":"x19","index":"x23","scale":1}}]},{"op":"add","dst":"x10","src":["x23",{"imm":1}]},{"label":"run_loop_i"},{"op":"cmp","src":["x10","x20"]},{"op":"b.ge","target":"run_done_i"},{"op":"sub","dst":"x12","src":["x10","x23"]},{"op":"cmp","src":["x12",{"imm":128}]},{"op":"b.ge","target":"run_done_i"},{"op":"ldrb","dst":"w12","src":[{"mem":{"base":"x19","index":"x10","scale":1}}]},{"op":"cmp","src":["w12","w9"]},{"op":"b.ne","target":"run_done_i"},{"op":"add","dst":"x10","src":["x10",{"imm":1}]},{"op":"b","target":"run_loop_i"},{"label":"run_done_i"},{"op":"sub","dst":"x11","src":["x10","x23"]},{"op":"cmp","src":["x11",{"imm":3}]},{"op":"b.lt","target":"literal_packet"},{"label":"repeat_packet"},{"op":"sub","dst":"x12","src":["x22","x24"]},{"op":"cmp","src":["x12",{"imm":2}]},{"op":"b.lt","target":"return_neg1"},{"op":"movz","dst":"w12","src":[{"imm":257}]},{"op":"sub","dst":"w12","src":["w12","w11"]},{"op":"strb","src":["w12",{"mem":{"base":"x21","index":"x24","scale":1}}]},{"op":"add","dst":"x24","src":["x24",{"imm":1}]},{"op":"strb","src":["w9",{"mem":{"base":"x21","index":"x24","scale":1}}]},{"op":"add","dst":"x24","src":["x24",{"imm":1}]},{"op":"add","dst":"x23","src":["x23","x11"]},{"op":"b","target":"main_loop"},{"label":"literal_packet"},{"op":"mov","dst":"x10","src":["x23"]},{"label":"lit_advance_loop"},{"op":"cmp","src":["x10","x20"]},{"op":"b.ge","target":"lit_done"},{"op":"sub","dst":"x12","src":["x10","x23"]},{"op":"cmp","src":["x12",{"imm":128}]},{"op":"b.ge","target":"lit_done"},{"op":"ldrb","dst":"w12","src":[{"mem":{"base":"x19","index":"x10","scale":1}}]},{"op":"add","dst":"x13","src":["x10",{"imm":1}]},{"op":"cmp","src":["x13","x20"]},{"op":"b.ge","target":"lit_no_run"},{"op":"ldrb","dst":"w14","src":[{"mem":{"base":"x19","index":"x13","scale":1}}]},{"op":"cmp","src":["w14","w12"]},{"op":"b.ne","target":"lit_no_run"},{"op":"add","dst":"x14","src":["x10",{"imm":2}]},{"op":"cmp","src":["x14","x20"]},{"op":"b.ge","target":"lit_no_run"},{"op":"ldrb","dst":"w14","src":[{"mem":{"base":"x19","index":"x14","scale":1}}]},{"op":"cmp","src":["w14","w12"]},{"op":"b.eq","target":"lit_done"},{"label":"lit_no_run"},{"op":"add","dst":"x10","src":["x10",{"imm":1}]},{"op":"b","target":"lit_advance_loop"},{"label":"lit_done"},{"op":"sub","dst":"x11","src":["x10","x23"]},{"op":"sub","dst":"x12","src":["x22","x24"]},{"op":"add","dst":"x13","src":["x11",{"imm":1}]},{"op":"cmp","src":["x12","x13"]},{"op":"b.lt","target":"return_neg1"},{"op":"sub","dst":"w12","src":["w11",{"imm":1}]},{"op":"strb","src":["w12",{"mem":{"base":"x21","index":"x24","scale":1}}]},{"op":"add","dst":"x24","src":["x24",{"imm":1}]},{"op":"mov","dst":"x13","src":["x23"]},{"label":"copy_loop"},{"op":"cmp","src":["x13","x10"]},{"op":"b.ge","target":"copy_done"},{"op":"ldrb","dst":"w14","src":[{"mem":{"base":"x19","index":"x13","scale":1}}]},{"op":"strb","src":["w14",{"mem":{"base":"x21","index":"x24","scale":1}}]},{"op":"add","dst":"x24","src":["x24",{"imm":1}]},{"op":"add","dst":"x13","src":["x13",{"imm":1}]},{"op":"b","target":"copy_loop"},{"label":"copy_done"},{"op":"mov","dst":"x23","src":["x10"]},{"op":"b","target":"main_loop"},{"label":"done"},{"op":"mov","dst":"x0","src":["x24"]},{"op":"ldp","dst":["x23","x24"],"src":[{"mem":{"base":"sp","disp":48}}]},{"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":32}}]},{"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16}}]},{"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":64,"writeback":"post"}}]},{"op":"ret"},{"label":"return_neg1"},{"op":"mov","dst":"x0","src":[{"imm":-1}]},{"op":"ldp","dst":["x23","x24"],"src":[{"mem":{"base":"sp","disp":48}}]},{"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":32}}]},{"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16}}]},{"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":64,"writeback":"post"}}]},{"op":"ret"}]}

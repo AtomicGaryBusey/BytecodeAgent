@@ -1,0 +1,460 @@
+.globl _start
+
+.section .rodata
+error_msg:
+    .ascii "error\n"
+error_msg_len = . - error_msg
+
+.bss
+.align 4
+input_buf:
+    .zero 65536
+output_buf:
+    .zero 65536
+stack_buf:
+    .zero 1024    // 128 * 8 bytes for int64 stack
+
+.text
+
+// Register allocation for main loop:
+// x19 = pointer to input_buf (base)
+// x20 = total bytes read (input length)
+// x21 = current position in input (index)
+// x22 = output buffer pointer (address of output_buf)
+// x23 = output bytes count
+// x24 = RPN stack pointer (index into stack_buf, in entries)
+
+_start:
+    // Save sp for reference, set up frame
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+
+    // Read all input
+    adrp x19, input_buf
+    add x19, x19, :lo12:input_buf
+    mov x20, #0         // total bytes read
+
+read_loop:
+    mov x0, #0          // fd = stdin
+    add x1, x19, x20    // buf = input_buf + bytes_read
+    movz x2, #0x8000    // count = 32768 (read in chunks)
+    mov x8, #63
+    svc #0
+    cmp x0, #0
+    ble read_done
+    add x20, x20, x0
+    // Don't overflow 65536
+    movz x2, #0x10000
+    cmp x20, x2
+    blt read_loop
+read_done:
+    // x19 = input_buf base, x20 = total length
+    // Set up output buf
+    adrp x22, output_buf
+    add x22, x22, :lo12:output_buf
+    mov x23, #0         // output count
+
+    mov x21, #0         // current position
+
+process_lines:
+    // Check if we've consumed all input
+    cmp x21, x20
+    bge all_done
+
+    // Find end of line (newline or end of input)
+    // x25 = line start, x26 = line end (exclusive, points past newline or at end)
+    // x27 = line length (without newline)
+    mov x25, x21        // line start index
+
+    // Find newline
+    mov x26, x21
+find_newline:
+    cmp x26, x20
+    bge newline_found_end
+    add x1, x19, x26
+    ldrb w0, [x1]
+    cmp w0, #0x0A
+    beq newline_found
+    add x26, x26, #1
+    b find_newline
+newline_found:
+    // x26 points to the newline
+    mov x27, x26        // line end (without newline)
+    sub x27, x27, x25   // line length
+    add x21, x26, #1    // advance past newline
+    b process_line
+newline_found_end:
+    // No newline, x26 = x20
+    mov x27, x20
+    sub x27, x27, x25   // line length
+    mov x21, x20        // consumed everything
+    // If line length is 0, don't process (empty remainder after final newline is not a line)
+    cmp x27, #0
+    beq all_done
+process_line:
+    // Process a single line
+    // x25 = start index, x27 = line length
+    // Initialize RPN stack
+    adrp x24, stack_buf
+    add x24, x24, :lo12:stack_buf
+    mov x28, #0         // stack depth
+
+    // Token processing loop
+    // x0 = current offset within line (0..x27)
+    mov x0, #0          // pos within line
+
+line_token_loop:
+    // Skip whitespace
+skip_ws:
+    cmp x0, x27
+    bge line_end
+    add x1, x19, x25
+    add x1, x1, x0
+    ldrb w2, [x1]
+    cmp w2, #0x20
+    beq skip_ws_cont
+    cmp w2, #0x09
+    beq skip_ws_cont
+    b ws_done
+skip_ws_cont:
+    add x0, x0, #1
+    b skip_ws
+ws_done:
+    // Check if at end
+    cmp x0, x27
+    bge line_end
+
+    // Find end of token
+    mov x3, x0          // token start
+find_tok_end:
+    cmp x0, x27
+    bge tok_end_found
+    add x1, x19, x25
+    add x1, x1, x0
+    ldrb w2, [x1]
+    cmp w2, #0x20
+    beq tok_end_found
+    cmp w2, #0x09
+    beq tok_end_found
+    add x0, x0, #1
+    b find_tok_end
+tok_end_found:
+    // Token: x3 = start offset, x0 = end offset (exclusive)
+    // Token length = x0 - x3
+    sub x4, x0, x3      // token length in x4
+
+    // Get pointer to token
+    add x5, x19, x25
+    add x5, x5, x3      // x5 = pointer to token
+
+    // Check if operator (single char)
+    cmp x4, #1
+    bne not_single_char
+    ldrb w6, [x5]
+    cmp w6, #'+'
+    beq op_add
+    cmp w6, #'-'
+    beq op_sub
+    cmp w6, #'*'
+    beq op_mul
+    cmp w6, #'/'
+    beq op_div
+    cmp w6, #'%'
+    beq op_mod
+    b try_parse_number
+
+not_single_char:
+    // Try to parse as integer
+    b try_parse_number
+
+try_parse_number:
+    // Parse integer from x5, length x4
+    // Result in x6 (int64), sets error flag if invalid
+    // Check for leading minus
+    mov x6, #0          // accumulator
+    mov x7, #0          // index
+    mov x9, #0          // negative flag
+    ldrb w10, [x5]
+    cmp w10, #'-'
+    bne parse_digits
+    // Leading minus: must have at least one digit after
+    mov x9, #1
+    mov x7, #1
+    cmp x4, #2
+    blt parse_error     // just "-" is op_sub, but we're here with length>1 or length=1 handled above
+    // Actually length=1 is handled above, so here length>=2 with leading '-'
+parse_digits:
+    cmp x7, x4
+    bge parse_done
+    add x1, x5, x7
+    ldrb w10, [x1]
+    cmp w10, #'0'
+    blt parse_error
+    cmp w10, #'9'
+    bgt parse_error
+    // Check digit count <= 18 (excluding sign)
+    // digit index from start of digits = x7 - x9
+    sub x11, x7, x9
+    cmp x11, #18
+    bge parse_error_toomany
+    sub w10, w10, #'0'
+    // acc = acc * 10 + digit
+    mov x12, #10
+    mul x6, x6, x12
+    add x6, x6, x10
+    add x7, x7, #1
+    b parse_digits
+
+parse_error_toomany:
+    // 19+ digits = invalid
+    b parse_error
+
+parse_done:
+    // Check we consumed all chars
+    cmp x7, x4
+    bne parse_error
+    // Check digit count >= 1
+    sub x11, x4, x9
+    cmp x11, #0
+    ble parse_error
+    // Apply sign
+    cmp x9, #1
+    bne push_int
+    neg x6, x6
+push_int:
+    // Push x6 onto RPN stack
+    cmp x28, #128
+    bge parse_error     // stack overflow (treat as error)
+    str x6, [x24, x28, lsl #3]
+    add x28, x28, #1
+    b line_token_loop
+
+parse_error:
+    // Emit "error\n" and go to next line
+    b emit_error_line
+
+op_add:
+    cmp x28, #2
+    blt emit_error_line
+    sub x28, x28, #2
+    ldr x1, [x24, x28, lsl #3]       // a
+    add x11, x28, #1
+    ldr x2, [x24, x11, lsl #3]       // b
+    add x1, x1, x2
+    str x1, [x24, x28, lsl #3]
+    add x28, x28, #1
+    b line_token_loop
+
+op_sub:
+    cmp x28, #2
+    blt emit_error_line
+    sub x28, x28, #2
+    ldr x1, [x24, x28, lsl #3]       // a
+    add x11, x28, #1
+    ldr x2, [x24, x11, lsl #3]       // b
+    sub x1, x1, x2
+    str x1, [x24, x28, lsl #3]
+    add x28, x28, #1
+    b line_token_loop
+
+op_mul:
+    cmp x28, #2
+    blt emit_error_line
+    sub x28, x28, #2
+    ldr x1, [x24, x28, lsl #3]       // a
+    add x11, x28, #1
+    ldr x2, [x24, x11, lsl #3]       // b
+    mul x1, x1, x2
+    str x1, [x24, x28, lsl #3]
+    add x28, x28, #1
+    b line_token_loop
+
+op_div:
+    cmp x28, #2
+    blt emit_error_line
+    sub x28, x28, #2
+    ldr x1, [x24, x28, lsl #3]       // a
+    add x11, x28, #1
+    ldr x2, [x24, x11, lsl #3]       // b
+    cbz x2, emit_error_line
+    // Check overflow: INT64_MIN / -1
+    movz x10, #0x0000
+    movk x10, #0x0000, lsl #16
+    movk x10, #0x0000, lsl #32
+    movk x10, #0x8000, lsl #48
+    cmp x1, x10
+    bne do_div
+    cmn x2, #1
+    beq emit_error_line
+do_div:
+    sdiv x1, x1, x2
+    str x1, [x24, x28, lsl #3]
+    add x28, x28, #1
+    b line_token_loop
+
+op_mod:
+    cmp x28, #2
+    blt emit_error_line
+    sub x28, x28, #2
+    ldr x1, [x24, x28, lsl #3]       // a
+    add x11, x28, #1
+    ldr x2, [x24, x11, lsl #3]       // b
+    cbz x2, emit_error_line
+    // Check overflow: INT64_MIN % -1
+    movz x10, #0x0000
+    movk x10, #0x0000, lsl #16
+    movk x10, #0x0000, lsl #32
+    movk x10, #0x8000, lsl #48
+    cmp x1, x10
+    bne do_mod
+    cmn x2, #1
+    beq emit_error_line
+do_mod:
+    sdiv x3, x1, x2
+    msub x1, x3, x2, x1
+    str x1, [x24, x28, lsl #3]
+    add x28, x28, #1
+    b line_token_loop
+
+line_end:
+    // Check stack has exactly 1 value
+    cmp x28, #1
+    bne emit_error_line
+    // Print the value
+    ldr x1, [x24]       // the result
+    // Convert int64 to decimal and append to output_buf
+    // x1 = value to print, x22 = output_buf base, x23 = output count
+    // We'll write digits into a temp buffer on the stack
+    sub sp, sp, #32
+    mov x2, sp          // temp buffer
+    // Handle negative
+    mov x3, #0          // sign flag
+    cmp x1, #0
+    bge convert_positive
+    mov x3, #1
+    neg x1, x1
+    // Check INT64_MIN (negation would wrap)
+    // If original was INT64_MIN, neg gives INT64_MIN again (positive check fails)
+    // Actually: if x1 was INT64_MIN, neg x1, x1 still gives INT64_MIN (overflow)
+    // We need special handling
+    // After neg: if x1 is negative, it was INT64_MIN
+    cmp x1, #0
+    bge convert_positive
+    // INT64_MIN case: -9223372036854775808
+    // Write it directly
+    adrp x4, int64_min_str
+    add x4, x4, :lo12:int64_min_str
+    // append int64_min_str to output
+    mov x5, #0
+copy_min_loop:
+    ldrb w6, [x4, x5]
+    cbz w6, copy_min_done
+    add x7, x22, x23
+    strb w6, [x7]
+    add x23, x23, #1
+    add x5, x5, #1
+    b copy_min_loop
+copy_min_done:
+    // Add newline
+    add x7, x22, x23
+    mov w6, #0x0A
+    strb w6, [x7]
+    add x23, x23, #1
+    add sp, sp, #32
+    b check_flush
+
+convert_positive:
+    // Convert x1 to decimal digits (reverse order)
+    mov x4, #0          // digit count
+    cbz x1, zero_case
+digit_loop:
+    cbz x1, digit_done
+    mov x5, #10
+    udiv x6, x1, x5
+    msub x7, x6, x5, x1
+    add w7, w7, #'0'
+    strb w7, [x2, x4]
+    add x4, x4, #1
+    mov x1, x6
+    b digit_loop
+zero_case:
+    mov w7, #'0'
+    strb w7, [x2, x4]
+    add x4, x4, #1
+digit_done:
+    // Write to output: sign, then digits in reverse
+    cmp x3, #1
+    bne no_sign
+    add x7, x22, x23
+    mov w6, #'-'
+    strb w6, [x7]
+    add x23, x23, #1
+no_sign:
+    // Reverse copy from temp buffer
+    sub x5, x4, #1      // index from end
+reverse_loop:
+    cmp x5, #0
+    blt reverse_done
+    ldrb w6, [x2, x5]
+    add x7, x22, x23
+    strb w6, [x7]
+    add x23, x23, #1
+    sub x5, x5, #1
+    b reverse_loop
+reverse_done:
+    // Add newline
+    add x7, x22, x23
+    mov w6, #0x0A
+    strb w6, [x7]
+    add x23, x23, #1
+    add sp, sp, #32
+    b check_flush
+
+emit_error_line:
+    // Append "error\n" to output_buf
+    adrp x1, error_msg
+    add x1, x1, :lo12:error_msg
+    mov x2, #0
+copy_error_loop:
+    cmp x2, #6
+    bge copy_error_done
+    ldrb w3, [x1, x2]
+    add x4, x22, x23
+    strb w3, [x4]
+    add x23, x23, #1
+    add x2, x2, #1
+    b copy_error_loop
+copy_error_done:
+    b check_flush
+
+check_flush:
+    // If output count >= 32768, flush
+    movz x1, #0x8000
+    cmp x23, x1
+    blt continue_lines
+    // Flush output
+    mov x0, #1
+    mov x1, x22
+    mov x2, x23
+    mov x8, #64
+    svc #0
+    mov x23, #0
+continue_lines:
+    b process_lines
+
+all_done:
+    // Flush remaining output
+    cbz x23, exit_now
+    mov x0, #1
+    mov x1, x22
+    mov x2, x23
+    mov x8, #64
+    svc #0
+exit_now:
+    mov x0, #0
+    mov x8, #93
+    svc #0
+
+.section .rodata
+int64_min_str:
+    .asciz "-9223372036854775808"

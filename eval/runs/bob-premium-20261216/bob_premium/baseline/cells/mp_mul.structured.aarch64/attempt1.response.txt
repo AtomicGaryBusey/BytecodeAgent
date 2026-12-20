@@ -1,0 +1,773 @@
+I'll implement schoolbook multi-precision multiplication in AArch64 assembly. Let me plan the algorithm carefully.
+
+**Algorithm:**
+- Zero out all `na+nb` limbs of `r`
+- For each `i` in `[0, na)`, for each `j` in `[0, nb)`: compute `a[i] * b[j]` (128-bit via `mul`/`umulh`), add to `r[i+j]` and `r[i+j+1]` with carry propagation
+- Then find the highest non-zero limb and return count
+
+**Register allocation:**
+- `x19` = `a` pointer
+- `x20` = `na`
+- `x21` = `b` pointer
+- `x22` = `nb`
+- `x23` = `r` pointer
+- `x24` = outer loop index `i`
+- `x25` = inner loop index `j`
+- `x26` = temporary for carry propagation
+
+The carry propagation when adding to `r[i+j+1]` might itself carry, so I need to continue propagating up through `r[i+j+2]`, etc.
+
+Let me think about the carry chain:
+- Load `r[i+j]`, add low product → store, get carry
+- Load `r[i+j+1]`, add high product + carry → store, get carry  
+- If carry, continue up: load `r[i+j+2]`, add carry → store, get carry, repeat
+
+For the carry ripple, I'll use a small loop.
+
+**Register plan for inner body:**
+- `x9` = `a[i]`
+- `x10` = `b[j]`
+- `x11` = `mul` low
+- `x12` = `umulh` high
+- `x13` = index `i+j`, address
+- `x14` = carry ripple index
+
+**Return value:** scan from top of `r`, find last non-zero.
+
+Let me count the frame: I save x19-x26 (8 regs) + x29,x30 = 10 regs = 80 bytes → round to 96 for alignment safety. I'll use 96 bytes.
+
+Actually 10 pairs need 80 bytes which is divisible by 16. I'll save as: `stp x29,x30,[sp,#-96]!`, then pairs of callee-saved at offsets 16,32,48,64,80.
+
+Let me write this out:
+
+```
+Frame layout (96 bytes):
+[sp+0]  = x29, x30
+[sp+16] = x19, x20
+[sp+32] = x21, x22
+[sp+48] = x23, x24
+[sp+64] = x25, x26
+[sp+80] = (unused padding - 16 bytes)
+```
+
+Now let me construct the full instruction sequence:
+
+**Prologue:** save frame, move args to callee-saved regs
+
+**Zero loop:** fill r[0..na+nb-1] with 0
+
+**Outer loop i=0..na-1:**
+  - Load a[i] into x9
+  - **Inner loop j=0..nb-1:**
+    - Load b[j] into x10
+    - `mul x11, x9, x10` (low 64)
+    - `umulh x12, x9, x10` (high 64)
+    - Load r[i+j] into x13; `adds x13, x13, x11`; store r[i+j]
+    - Compute k = i+j+1; load r[k] into x14; `adcs x14, x14, x12`; store r[k]
+    - **Carry ripple:** while carry (cs): k++; load r[k]; `adcs r[k], r[k], xzr`; store; k++
+
+**Find significant limbs:** scan from top.
+
+**Epilogue:** restore, ret.
+
+For the carry ripple I need a loop. The maximum carry chain length is bounded by `na+nb` so it's safe.
+
+Let me now write the JSON:
+
+```json
+{"instructions": [
+  // prologue
+  stp x29,x30,[sp,#-96]!
+  mov x29,sp
+  stp x19,x20,[sp,#16]
+  stp x21,x22,[sp,#32]
+  stp x23,x24,[sp,#48]
+  stp x25,x26,[sp,#64]
+  
+  // move args
+  x19=x0(a), x20=x1(na), x21=x2(b), x22=x3(nb), x23=x4(r)
+  
+  // if na<=0 or nb<=0, skip to zero/return
+  ...
+]}
+```
+
+Let me write the complete JSON carefully:
+
+```json
+{"instructions":[
+  {"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-96,"writeback":"pre"}}]},
+  {"op":"mov","dst":"x29","src":["sp"]},
+  {"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":16}}]},
+  {"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":32}}]},
+  {"op":"stp","src":["x23","x24",{"mem":{"base":"sp","disp":48}}]},
+  {"op":"stp","src":["x25","x26",{"mem":{"base":"sp","disp":64}}]},
+  // x19=a, x20=na, x21=b, x22=nb, x23=r
+  {"op":"mov","dst":"x19","src":["x0"]},
+  {"op":"mov","dst":"x20","src":["x1"]},
+  {"op":"mov","dst":"x21","src":["x2"]},
+  {"op":"mov","dst":"x22","src":["x3"]},
+  {"op":"mov","dst":"x23","src":["x4"]},
+  ...
+```
+
+Now let me think about edge cases and the full algorithm carefully before writing the final JSON.
+
+**Edge case:** if `na <= 0` or `nb <= 0`, the product is 0, return 0. But we still need to write 0 limbs (na+nb could be 0 or negative — but wait, na and nb are signed int64 but semantically 0..8). If both are 0, na+nb=0, nothing to write, return 0. If one is 0 and the other isn't, na+nb could be e.g. 3, but we'd write 3 zeros? Actually re-reading: "write r[0..na+nb-1]" — if na=0, nb=3: na+nb=3, we write r[0..2] = 0. Return value = 0 (smallest k such that r[k..] are all 0, so k=0).
+
+So the zero-out loop runs for `na+nb` iterations regardless, then we do multiplication only if both na>0 and nb>0.
+
+Actually let me be careful: na and nb are int64_t but constrained 0<=na,nb<=8. So I'll treat them as non-negative. `na+nb` can be 0 to 16.
+
+Let me structure:
+
+1. Compute total = na + nb; if total == 0, return 0 immediately (nothing to write)
+2. Zero out r[0..total-1]
+3. If na == 0 or nb == 0, jump to find_sig (which will return 0)
+4. Outer loop i=0..na-1, inner loop j=0..nb-1, do multiply-accumulate
+5. find_sig: scan from r[total-1] downward, return first non-zero+1
+
+Wait, actually "return the smallest k such that r[k..na+nb-1] are all 0". So if r = [1, 2, 0, 0], return 2. If all zero, return 0. So it's the index of the first trailing zero from the top, i.e., `total - (number of leading zeros from top)`.
+
+Equivalently: start from index `total-1`, scan down while `r[i] == 0`, return `i+1` when we find non-zero, or 0 if all zero.
+
+Let me code the find_sig loop:
+- x24 = total - 1
+- while x24 >= 0 and r[x24] == 0: x24--
+- return x24 + 1
+
+Now let me write the full instruction sequence. I'll use:
+- `x19` = a
+- `x20` = na  
+- `x21` = b
+- `x22` = nb
+- `x23` = r
+- `x24` = i (outer), then repurposed for find_sig
+- `x25` = j (inner)
+- `x26` = total (na+nb)
+
+Scratch in loops: x9, x10, x11, x12, x13, x14, x15
+
+Let me write it now:
+
+```
+prologue: save x19-x26, x29, x30
+move args to saved regs
+compute total = x20 + x22 (= na + nb)
+if total == 0: jump to done (return 0)
+zero loop: for k=0; k<total; k++: r[k] = 0
+if na == 0 or nb == 0: jump to find_sig
+outer: i=0
+outer_loop:
+  if i >= na: jump to find_sig
+  load a[i] -> x9
+  j=0 -> x25
+  inner_loop:
+    if j >= nb: jump to inner_done
+    load b[j] -> x10
+    mul x11, x9, x10   // low
+    umulh x12, x9, x10  // high
+    // add x11 to r[i+j]
+    x13 = i + j
+    ldr x14, [r + x13*8]
+    adds x14, x14, x11
+    str x14, [r + x13*8]
+    // add x12 + carry to r[i+j+1]
+    add x13, x13, 1
+    ldr x14, [r + x13*8]
+    adcs x14, x14, x12
+    str x14, [r + x13*8]
+    // ripple carry
+    ripple_loop:
+      b.cc ripple_done   // no carry, stop
+      add x13, x13, 1
+      ldr x14, [r + x13*8]
+      adcs x14, x14, xzr
+      str x14, [r + x13*8]
+      b ripple_loop
+    ripple_done:
+    add x25, x25, 1    // j++
+    b inner_loop
+  inner_done:
+  add x24, x24, 1    // i++
+  b outer_loop
+find_sig:
+  x24 = total - 1
+  find_loop:
+    if x24 < 0: jump to done  // return 0
+    ldr x9, [r + x24*8]
+    if x9 != 0: jump to found
+    sub x24, x24, 1
+    b find_loop
+  found:
+    add x0, x24, 1
+    b epilogue
+done:
+  mov x0, 0
+epilogue:
+  restore regs
+  ret
+```
+
+For `ldr x14, [r + x13*8]` I need scaled index: `{"mem":{"base":"x23","index":"x13","scale":8}}`.
+
+For the find_sig scan, `x24 = total - 1` as signed comparison: I'll check `tst x24, x24` then `b.mi` for negative (since x24 starts as total-1 which could be -1 if total=0, but we handle total=0 early).
+
+Actually I already handle total==0 early (jump to done which returns 0). So in find_sig, total >= 1, so total-1 >= 0.
+
+The find_loop: after `sub x24, x24, 1`, x24 could become -1 (all limbs zero). I should check for `x24 < 0` with `b.mi` after the sub.
+
+Let me now be very precise about the registers and emit the JSON. I need to be careful with:
+1. The `adds`/`adcs` for carry tracking — the flags must not be disturbed between them
+2. The index computation for `r[i+j]` — I'll compute i+j into a temp, then use scaled index load/store
+
+Actually the scaled index for store needs attention. `str x14, [x23, x13, lsl #3]` — but the tool uses `{"mem":{"base":"x23","index":"x13","scale":8}}`. Let me verify this is valid for `str` too.
+
+Looking at the schema for store: src[1] is a mem operand with same structure. Yes, it supports `index`+`scale`.
+
+One issue: between computing `adds` (which sets carry) and the subsequent `adcs`, I cannot do any instruction that modifies flags. The index computations `add x13, x13, 1` would set flags only if I use `adds`. Regular `add` does NOT set flags, so that's fine. Load/store don't set flags. Good.
+
+But wait — when I do `ldr x14, [x23, x13, lsl #3]` AFTER `adds x14, x14, x11` and before `adcs` — I need to reload from memory which is fine, flags are preserved by ldr. Then `add x13, x13, 1` — `add` (not `adds`) preserves flags. Then `ldr` again, then `adcs`. ✓
+
+For the ripple loop: the `b.cc` is checking carry-clear (no carry), so if the previous `adcs` had no carry, we skip the loop. The `adcs x14, x14, xzr` adds 0+carry, sets new carry. The `str` doesn't affect flags. The `add x13, x13, 1` doesn't affect flags. Good.
+
+Now let me count all the instructions and write the JSON. I'll be methodical:
+
+**Prologue (6 instructions):**
+1. `stp x29, x30, [sp, #-96]!`
+2. `mov x29, sp`
+3. `stp x19, x20, [sp, #16]`
+4. `stp x21, x22, [sp, #32]`
+5. `stp x23, x24, [sp, #48]`
+6. `stp x25, x26, [sp, #64]`
+
+**Setup (7 instructions):**
+7. `mov x19, x0` (a)
+8. `mov x20, x1` (na)
+9. `mov x21, x2` (b)
+10. `mov x22, x3` (nb)
+11. `mov x23, x4` (r)
+12. `add x26, x20, x22` (total = na + nb)
+13. `cbz x26, done` (if total==0, return 0)
+
+**Zero loop (4 instructions + label):**
+14. `mov x24, xzr` (k=0)
+- label: zero_loop
+15. `cmp x24, x26` (k < total?)
+16. `b.ge mul_check` (if k >= total, done zeroing)
+17. `str xzr, [x23, x24, lsl #3]` — wait, I need `str xzr, [x23, x24, lsl #3]`. The store op takes `src[0]` = register and `src[1]` = mem. For `xzr`, the register is "xzr". Scaled index with scale=8, index=x24. ✓
+18. `add x24, x24, 1`
+19. `b zero_loop`
+
+**Mul check (2 instructions + label):**
+- label: mul_check
+20. `cbz x20, find_sig` (if na==0, skip)
+21. `cbz x22, find_sig` (if nb==0, skip)
+
+**Outer loop setup (2 instructions):**
+22. `mov x24, xzr` (i=0)
+- label: outer_loop
+23. `cmp x24, x20` (i < na?)
+24. `b.ge find_sig`
+
+**Load a[i] and inner setup:**
+25. `ldr x9, [x19, x24, lsl #3]` (a[i])
+26. `mov x25, xzr` (j=0)
+- label: inner_loop
+27. `cmp x25, x22` (j < nb?)
+28. `b.ge inner_done`
+
+**Multiply accumulate:**
+29. `ldr x10, [x21, x25, lsl #3]` (b[j])
+30. `mul x11, x9, x10`
+31. `umulh x12, x9, x10`
+32. `add x13, x24, x25` (k = i+j)
+33. `ldr x14, [x23, x13, lsl #3]` (r[k])
+34. `adds x14, x14, x11`
+35. `str x14, [x23, x13, lsl #3]`
+36. `add x13, x13, 1` (k = i+j+1)
+37. `ldr x14, [x23, x13, lsl #3]` (r[k])
+38. `adcs x14, x14, x12`
+39. `str x14, [x23, x13, lsl #3]`
+
+**Ripple carry loop:**
+- label: ripple_loop
+40. `b.cc ripple_done` (no carry)
+41. `add x13, x13, 1`
+42. `ldr x14, [x23, x13, lsl #3]`
+43. `adcs x14, x14, xzr`
+44. `str x14, [x23, x13, lsl #3]`
+45. `b ripple_loop`
+- label: ripple_done
+
+**Inner loop increment:**
+46. `add x25, x25, 1`
+47. `b inner_loop`
+- label: inner_done
+
+**Outer loop increment:**
+48. `add x24, x24, 1`
+49. `b outer_loop`
+
+**Find significant limbs:**
+- label: find_sig
+50. `sub x24, x26, 1` (idx = total - 1)
+- label: find_loop
+51. `tst x24, x24` — wait, I need to check if x24 < 0. Actually I can use `cbz x26, done` path... but here I should check if x24 went below 0. Actually `tst x24, x24` checks if x24==0, not <0. I need `cmp x24, xzr` and `b.lt done`. But actually I can just check with b.mi after something. Let me use:
+
+51. `cmp x24, xzr`
+52. `b.lt done` (if idx < 0, all zero, return 0)
+53. `ldr x9, [x23, x24, lsl #3]`
+54. `cbnz x9, found`
+55. `sub x24, x24, 1`
+56. `b find_loop`
+
+**Found:**
+- label: found
+57. `add x0, x24, 1`
+58. `b epilogue`
+
+**Done:**
+- label: done
+59. `mov x0, xzr`
+
+**Epilogue:**
+- label: epilogue
+60. `ldp x25, x26, [sp, #64]`
+61. `ldp x23, x24, [sp, #48]`
+62. `ldp x21, x22, [sp, #32]`
+63. `ldp x19, x20, [sp, #16]`
+64. `ldp x29, x30, [sp], #96`
+65. `ret`
+
+That's the complete sequence. Let me now write the JSON carefully.
+
+One concern: `str xzr, [x23, x24, lsl #3]` — the store instruction format: `{"op":"str","src":["xzr",{"mem":{"base":"x23","index":"x24","scale":8}}]}`. The xzr register in store should work for 64-bit zero store.
+
+Another concern: `ldr x9, [x19, x24, lsl #3]` — this is `{"op":"ldr","dst":"x9","src":[{"mem":{"base":"x19","index":"x24","scale":8}}]}`. ✓
+
+For `b.lt` — that's `b.lt` which should be `{"op":"b.lt","target":"done"}`. ✓
+
+Let me double-check the `finds_sig` logic when total=1 (one limb): x24 = 0, we check r[0], if zero return 0, else return 1. ✓
+
+When na=0, nb=0: total=0, we jump to done immediately, return 0. ✓
+
+When na=1, nb=1: total=2, zero r[0],r[1]. Then multiply a[0]*b[0], add to r[0] and r[1]. find_sig starts at idx=1. ✓
+
+The example: a={2^64-1}, b={2^64-1}: product = (2^64-1)^2 = 2^128 - 2*2^64 + 1. So r[0]=1, r[1]=2^64-2. find_sig: r[1]=2^64-2 ≠ 0, return 2. ✓
+
+Let me verify the multiply-accumulate for this case:
+- i=0, j=0: a[0]=2^64-1, b[0]=2^64-1
+- mul: low = (2^64-1)^2 mod 2^64 = (2^128 - 2^65 + 1) mod 2^64 = 1
+- umulh: high = floor((2^64-1)^2 / 2^64) = floor((2^128 - 2^65 + 1)/2^64) = 2^64 - 2
+- r[0] = 0 + 1 = 1, no carry
+- r[1] = 0 + (2^64-2) + 0 = 2^64-2, no carry
+✓
+
+Now let me also think about potential overflow in the index `x13` during ripple. The maximum value of `i+j` is `(na-1)+(nb-1) = na+nb-2`. We ripple up to at most `na+nb-1` (last limb). The bounds are correct since we zeroed `r[0..total-1]` and total = na+nb.
+
+One more thing: in the ripple loop, when we do `adcs x14, x14, xzr`, we're adding 0 + carry_in. If the result overflows (the limb was 0xFFFFFFFFFFFFFFFF and carry was 1), we get 0 and carry out 1, which is correct. The ripple will continue. The ripple can propagate at most up to index `na+nb-1`, and since we pre-zeroed everything, there won't be any issue going out of bounds. The maximum ripple: at i+j+1 = na+nb-2, we could get carry, then ripple to na+nb-1. But na+nb-1 is still within bounds. After that, can carry ripple further? The ripple would try to access `r[na+nb]` which is out of bounds!
+
+Wait, can carry actually propagate beyond index na+nb-1? Let me think... The product of two (na*64)-bit numbers fits in (na+nb)*64 bits. So the final sum of all partial products fits in na+nb limbs. During intermediate steps though, could a temporary carry go out of bounds?
+
+Let's think about the worst case: all limbs are 0xFFFFFFFFFFFFFFFF (all ones). After zeroing, we accumulate. At any intermediate step, r[k] could be temporarily very large, but... let me think more carefully.
+
+Actually the ripple IS bounded. After fully processing all (i,j) pairs that contribute to position k (there are min(k+1, na, nb, na+nb-k) such pairs, at most min(na,nb) ≤ 8 pairs), the value at r[k] is at most `8 * (2^64-1)^2 / 2^64 + carries_in`. Each `mul` result adds at most 2^128-1 split across positions k and k+1. During processing, if we process pair (i,j) and r[k] was 0xFFFF...FFFF, adding the low product could cause a carry into r[k+1], which could cause r[k+1] to overflow, causing ripple to k+2, etc.
+
+The question is: can the ripple ever reach index >= na+nb?
+
+The key insight: the total sum of all contributions to r[0..na+nb-1] equals A*B which fits in na+nb limbs. But at any INTERMEDIATE step (not all pairs processed yet), could r[k] temporarily overflow such that carry ripples to position na+nb?
+
+Consider: na=nb=1, total=2. The only pair is (0,0). r[0] gets the low product, r[1] gets the high product. r has indices 0 and 1 only. Ripple from r[1] would go to r[2] which is out of bounds.
+
+Can r[1] overflow after adding the high product? r[1] was zeroed to 0. We add high product (umulh result) + carry from r[0]. The umulh result is at most 2^64-2 (since (2^64-1)^2 high half = 2^64-2). The carry from r[0] is at most 1. So r[1] gets at most 2^64-1. No overflow! Good.
+
+But with na=nb=2:
+- Pair (0,0): r[0]+=low00, r[1]+=high00+carry
+- Pair (0,1): r[1]+=low01, r[2]+=high01+carry, possibly r[3]+=carry...
+- Pair (1,0): r[1]+=low10, r[2]+=high10+carry
+- Pair (1,1): r[2]+=low11, r[3]+=high11+carry, possibly r[4]+=carry...
+
+After pair (1,1), ripple could try to go to r[4] which is at index na+nb=4, out of bounds (valid indices 0..3)!
+
+Wait, can r[3] overflow? After all pairs contributing to r[3] (which are (1,2) and (2,1) but those don't exist for na=nb=2; actually for na=nb=2, pairs contributing to position 3 are (1,2) doesn't exist. The pairs are (i,j) where i<2, j<2: (0,0),(0,1),(1,0),(1,1). Contributing to position k=3 is pair (1,2) [doesn't exist] plus carry from k=2. So only carries can reach position 3.
+
+But `r[3]` starts at 0. We only write to r[3] when processing pair (1,1) (since i+j+1 = 3). The umulh of a[1]*b[1] plus carry is at most (2^64-2)+1 = 2^64-1. So r[3] gets at most 2^64-1. No overflow. ✓
+
+Hmm but wait, what about pair (0,1): i+j=1, so r[1]+=low01, r[2]+=high01+carry. Then pair (1,0): r[1]+=low10, r[2]+=high10+carry. These both write to r[2]. Could r[2] overflow? r[2] gets contributions from high01, high10 (from pairs (0,1) and (1,0)), and low11 (from pair (1,1)), each time with possible carry input. The max value: each umulh is ≤ 2^64-2, low product ≤ 2^64-1. With carries from previous operations... this could exceed 2^64.
+
+Actually for na=nb=8, position k=7 gets contributions from pairs (0,7),(1,6),(2,5),(3,4),(4,3),(5,2),(6,1),(7,0) — 8 pairs, each contributing a low product up to 2^64-1. So r[7] could accumulate up to 8*(2^64-1) ≈ 8*2^64. That's way larger than 2^64! The ripple from position 7 to 8 to 9... could go quite far.
+
+Specifically, after all 8 pairs contributing to position 7, r[7] = sum of 8 low products + 8 carries ≤ 8*(2^64-1)+8 < 9*2^64. So that's at most ~9*2^64, which needs at most 4 bits of overflow into higher positions. The ripple from r[7] could carry into r[8], r[9]... But na+nb=16, so positions 8-15 are valid! So for na=nb=8, we have positions 0..15.
+
+The maximum overflow from any position k during intermediate processing: at most `min(k+1, na, nb)` pairs contribute to position k. For k=7, na=nb=8: 8 pairs, each contributing up to 2^64-1 low product + 1 carry = 2^64. Total at r[7] ≤ 8*2^64. The carry out of r[7] is at most 7 (since 8*2^64 / 2^64 = 8, but let's be exact: max is 8*(2^64-1)+8-ε, divided by 2^64 gives carry ≤ 7 or 8). Actually carry can be more than 1!
+
+Oh wait, `adcs` only produces a 1-bit carry! Each `adcs` adds two 64-bit values + 1-bit carry and produces a 64-bit result + 1-bit carry out. So each individual add can only carry 1 bit. The ripple loop propagates one carry at a time, one `adcs xr, xr, xzr` per step.
+
+The issue: when I add the low product to r[i+j], that's ONE add, producing carry 0 or 1. Then I add the high product + carry to r[i+j+1], producing carry 0 or 1. Then ripple 1 bit at a time. 
+
+So the ripple IS bounded by 1 bit each time. The question is how far can the ripple propagate from position i+j+1? In the worst case, r[i+j+1] through r[na+nb-1] are all 0xFFFFFFFFFFFFFFFF, and we add 1 (carry). This would ripple all the way to... r[na+nb-1]+1 = 0, carry out to position na+nb. But that position doesn't exist!
+
+However, can this actually happen? The final product A*B fits in na+nb limbs, so the FINAL r[0..na+nb-1] is correct. But during intermediate computation, can the carry ripple past position na+nb-1?
+
+Yes, in theory it could happen during intermediate steps! For example with na=nb=1:
+- Zero: r[0]=0, r[1]=0
+- Pair (0,0): r[0] = low, r[1] = high + carry_from_r0
+- Since high ≤ 2^64-2 and carry ≤ 1, r[1] ≤ 2^64-1. No overflow past position 1. ✓
+
+For na=1, nb=2:
+- Zero: r[0]=r[1]=r[2]=0
+- Pair (0,0): r[0]+=low00 → possible carry to r[1]+=high00+carry → possible ripple
+- Pair (0,1): r[1]+=low01 → possible carry to r[2]+=high01+carry → possible ripple to r[3] OUT OF BOUNDS!
+
+r[2] = high01 + carry_from_r1_step. r[2] was potentially already modified by previous ripple from pair (0,0). So r[2] could be as high as (2^64-1) + (high01) + carry ≤ (2^64-1) + (2^64-2) + 1 = 2^65 - 2. That's bigger than 2^64! But the `adcs` instruction for r[2] += high01 + carry would produce carry out = 1 if overflow occurs, and then the ripple would try to go to r[3].
+
+But for na=1, nb=2: total = 3, indices 0..2. Position 3 is out of bounds!
+
+Is this mathematically possible? A = a[0] (1 limb), B = b[0] + b[1]*2^64 (2 limbs). A*B = a[0]*b[0] + a[0]*b[1]*2^64. The low part is a[0]*b[0] (fits in 2 limbs: r[0], r[1]). The high part is a[0]*b[1]*2^64 (fits in 2 limbs: r[1], r[2]). Total result = a[0]*b[0] + a[0]*b[1]*2^64, which fits in 3 limbs (positions 0..2). The intermediate step: after pair (0,0), r[1] = umulh(a[0],b[0]) + carry ≤ 2^64-1. Then pair (0,1): add umulh(a[0],b[1]) + carry_from_r1 to r[2]. r[2] was already set by ripple from pair (0,0)? Wait, r[2] is only written if the ripple from r[1] after pair (0,0) carries into r[2]. But r[1] ≤ 2^64-1 and we add high00+carry ≤ 2^64-1, so at most r[1] = 2^64-1 (no overflow out of pair (0,0)'s operations on r[1]). So r[2] = 0 after pair (0,0). Then pair (0,1): add low01 to r[1], possibly carry to r[2] += high01 + carry. r[2] gets at most 2^64-2 + 1 = 2^64-1. No overflow to position 3. ✓
+
+Hmm, let me think of na=2, nb=2 more carefully:
+
+After processing (0,0): r = [low00, high00+c0, 0, 0] where c0 is carry from r[0] step
+After processing (0,1): 
+  - Add low01 to r[1], carry c1
+  - Add high01+c1 to r[2], carry c2
+  - Ripple: add c2 to r[3]
+  r[1] could overflow: high00+c0+low01. Max: (2^64-2)+1+(2^64-1) = 2^65-2. This fits but carry c1=1.
+  r[2] gets high01+c1. Max: (2^64-2)+1 = 2^64-1. No carry c2. ✓
+After processing (1,0):
+  - Add low10 to r[1], carry c3
+  - Add high10+c3 to r[2], carry c4
+  - Ripple c4 to r[3]
+  r[1] was up to 2^64-1 (from before), now +low10 (up to 2^64-1) = up to 2^65-2, carry c3=1.
+  r[2] was up to 2^64-1, +high10+c3 ≤ (2^64-1)+(2^64-2)+1 = 2^65-2, carry c4=1.
+  Ripple: r[3] += c4 = 1. r[3] was 0, now 1. No further ripple.
+After processing (1,1):
+  - Add low11 to r[2], carry c5
+  - Add high11+c5 to r[3], carry c6
+  - Ripple c6 to r[4] OUT OF BOUNDS!
+
+r[2] was up to 2^64-1, +low11 (up to 2^64-1) = up to 2^65-2, carry c5=1.
+r[3] was 1 (from previous ripple), +high11+c5 ≤ 1+(2^64-2)+1 = 2^64. Overflow! carry c6=1.
+Ripple tries to go to r[4] = out of bounds!
+
+BUT WAIT: does this actually happen? The total product of two 2-limb numbers fits in 4 limbs. If we're getting carry out of r[3], that would mean the product is ≥ 2^(4*64) = 2^256, which is impossible for two 2-limb numbers (max product < (2^128)^2 = 2^256). So it CAN'T happen in the final answer. But can it happen as an intermediate overflow during the schoolbook accumulation?
+
+Let me try to actually compute with max values. Let a[0]=a[1]=b[0]=b[1]=2^64-1:
+A = (2^64-1) + (2^64-1)*2^64 = (2^64-1)(1+2^64) = 2^128-1
+B = same = 2^128-1
+A*B = (2^128-1)^2 = 2^256 - 2^129 + 1
+
+In 4 limbs (256 bits):
+r[0] = 1
+r[1] = 0
+r[2] = 2^64-2 = 0xFFFFFFFFFFFFFFFE  
+r[3] = 2^64-2 = 0xFFFFFFFFFFFFFFFE
+(Check: 1 + 0*2^64 + (2^64-2)*2^128 + (2^64-2)*2^192 = 1 + (2^64-2)*2^128*(1+2^64) = 1 + (2^64-2)*2^128*(1+2^64))
+Let me verify: 2^256 - 2^129 + 1 in 4 limbs:
+= 1 + 0*2^64 + (-2)*2^128 + 2^128*2^128 ... hmm let me be careful.
+
+2^256 - 2*2^128 + 1:
+r[0] = 1
+r[1] = 0
+r[2] = -2 mod 2^64 = 2^64-2, borrow from r[3]
+r[3] = 2^128/2^192 ... 
+
+Actually 2^256 in 4 limbs: [0,0,0,0] with overflow (doesn't fit in 4 limbs)! But (2^128-1)^2 = 2^256 - 2*2^128 + 1 which is a 256-bit number. The maximum 4-limb value is 2^256-1, so yes it fits.
+
+2^256 - 2*2^128 + 1 as 4 limbs:
+= 1 + 0*2^64 + (2^64-2)*2^128 + (2^64-1)*2^192? Let me compute:
+
+(2^64-1)*2^192 + (2^64-2)*2^128 + 0*2^64 + 1
+= 2^256 - 2^192 + 2^192 - 2*2^128 + 1
+= 2^256 - 2*2^128 + 1 ✓
+
+So r[3] = 2^64-1, r[2] = 2^64-2, r[1] = 0, r[0] = 1.
+
+Now let's trace through the algorithm step by step:
+
+Initial: r = [0, 0, 0, 0]
+
+**Pair (0,0):** a[0]=a[0]=2^64-1, b[0]=2^64-1
+- low = (2^64-1)^2 mod 2^64 = 1 (as computed earlier)
+- high = 2^64-2
+- r[0]: 0 + 1 = 1, no carry (c=0)
+- r[1]: 0 + (2^64-2) + 0 = 2^64-2, no carry
+- r = [1, 2^64-2, 0, 0]
+
+**Pair (0,1):** a[0]=2^64-1, b[1]=2^64-1
+- same products: low=1, high=2^64-2
+- k=0+1=1: r[1] = (2^64-2) + 1 = 2^64-1, no carry (c=0)
+- k=2: r[2] = 0 + (2^64-2) + 0 = 2^64-2, no carry
+- r = [1, 2^64-1, 2^64-2, 0]
+
+**Pair (1,0):** a[1]=2^64-1, b[0]=2^64-1
+- low=1, high=2^64-2
+- k=1+0=1: r[1] = (2^64-1) + 1 = 2^64 → 0, carry=1
+- k=2: r[2] = (2^64-2) + (2^64-2) + 1 = 2^65-3, which is (2^65-3) mod 2^64 = 2^64-3? No: 2^65-3 = 2*2^64 - 3. So (2^65-3) mod 2^64 = 2^64-3, carry=1? Wait: 2^65-3 = 1*2^64 + (2^64-3). So carry=1, r[2] = 2^64-3.
+- Ripple: r[3] = 0 + 1 = 1, no carry.
+- r = [1, 0, 2^64-3, 1]
+
+**Pair (1,1):** a[1]=2^64-1, b[1]=2^64-1
+- low=1, high=2^64-2
+- k=1+1=2: r[2] = (2^64-3) + 1 = 2^64-2, no carry
+- k=3: r[3] = 1 + (2^64-2) + 0 = 2^64-1, no carry
+- r = [1, 0, 2^64-2, 2^64-1]
+
+Final: r = [1, 0, 2^64-2, 2^64-1] ✓ (matches our expected answer!)
+
+Great, so in this worst case, we never ripple past position 3 (index na+nb-1 = 3). Let me understand why intuitively:
+
+The key insight is that after processing pair (i,j), we're accumulating a[i]*b[j] = mul_lo(a[i],b[j]) + mul_hi(a[i],b[j])*2^64. The maximum value of a[i]*b[j] is (2^64-1)^2 = 2^128 - 2^65 + 1, contributing at most 2^64-2 to position i+j+1 and 1 to position i+j (with possible carries). 
+
+At position i+j+1, we have r[i+j+1] ≤ 2^64-1 (can't overflow more than 1 bit) and we add high ≤ 2^64-2 plus carry ≤ 1. Total ≤ (2^64-1) + (2^64-2) + 1 = 2^65 - 2 < 2^65. That's exactly 1 bit of carry.
+
+The ripple from position i+j+1 to i+j+2: adds at most 1 to r[i+j+2]. At worst r[i+j+2] = 2^64-1, so 2^64-1+1 = 2^64, carry 1 to i+j+3. This ripple can indeed propagate!
+
+But can the ripple reach position na+nb? The maximum position we write directly is i+j+1 where i=na-1, j=nb-1, so max = na+nb-1. If carry ripples from there, we'd go to na+nb which is out of bounds. 
+
+As shown above, r[na+nb-1] after all operations ≤ 2^64-1 (the final product fits). But during intermediate steps, can we get a carry out of r[na+nb-1]?
+
+Let me check: for the case na=nb=2, max position is 3 (na+nb-1). After pair (1,1):
+- We add high11 + carry_from_pair_1_1 to r[3]
+- r[3] was at most... from previous operations on pair (0,1) ripple: r[3] ≤ 0 + 1 (from (1,0) ripple) = 1 at most? In our trace, r[3]=1 before pair (1,1).
+- high11 ≤ 2^64-2, carry ≤ 1
+- r[3] ≤ 1 + (2^64-2) + 1 = 2^64. Overflow!
+
+But in our actual computation, we got r[3] = 2^64-1 after pair (1,1), which is fine. The *potential* r[3]+high11+carry could be 2^64 in extreme cases. But does this actually happen?
+
+For na=nb=2, the ONLY pairs are (0,0), (0,1), (1,0), (1,1). Position 3 is ONLY written by pair (1,1) (i+j+1=3) and possibly by ripple from (0,1) (which writes to r[2], can ripple to r[3]) and (1,0) (same). Position 3 itself cannot have its carry ripple to position 4, because:
+
+The final result at position 3 must be ≤ 2^64-1 (since A*B < 2^256 for A,B < 2^128). But during the INTERMEDIATE step of pair (1,1), when we `adcs r[3], r[3], high11`, could there be a temporary carry?
+
+The intermediate r[3] before processing pair (1,1) is the sum of all carry contributions from previous pairs. This is bounded by the final r[3] value which is ≤ 2^64-1 (contribution to r[3] from pairs (0,1), (1,0) in the form of ripple carries). Actually it might not be bounded by the final value since we add both positive things and some might cancel... but all additions here are non-negative (we're only adding, never subtracting). So the intermediate r[3] is LESS THAN the final r[3].
+
+Wait, is it true that the intermediate values are all ≤ final values? YES! Because we're doing pure accumulation (only adding positive values, never subtracting). So r[k] at any intermediate step ≤ r[k] at the end.
+
+But the final r[k] ≤ 2^64-1 for all k (since the product fits in na+nb limbs). Therefore, during pair (1,1), when we add high11+carry to r[3]:
+
+r[3]_intermediate ≤ r[3]_final_before_pair(1,1) ≤ r[3]_final - (what pair(1,1) contributes)
+
+Hmm, this is getting circular. Let me think differently.
+
+Actually, the final r[3] = r[3]_before_pair(1,1) + high11 + carry_from_pair(1,1)_low_add.
+
+Since final r[3] ≤ 2^64-1, we know:
+r[3]_before + high11 + carry ≤ 2^64-1
+
+This means the `adcs` on r[3] CANNOT overflow, because the final result is ≤ 2^64-1. QED.
+
+So no carry escapes past position na+nb-1 for the LAST pair that writes to that position. And for earlier pairs, the ripple can go UP TO na+nb-1, but at that point r[na+nb-1] is small enough (combined with subsequent contributions) that no overflow occurs.
+
+Wait, that argument is circular again. Let me try directly:
+
+For the LAST PAIR in terms of which positions it writes to: pair (na-1, nb-1) writes to positions na+nb-2 and na+nb-1. No other pair writes to position na+nb-1 directly. The ONLY way carry propagates to position na+nb-1 is from ripple.
+
+A ripple to position na+nb-1 means r[na+nb-2] overflowed when we added to it. After that ripple, r[na+nb-1] = old_r[na+nb-1] + 1. And the final step (last pair's high product) adds to r[na+nb-1]. The final r[na+nb-1] = old_r + 1 + high_(na-1,nb-1) + carry ≤ 2^64-1.
+
+So old_r + 1 + high + carry ≤ 2^64-1, meaning old_r ≤ 2^64-2 - high - carry ≤ 2^64-2.
+
+OK so by the fact that the final answer fits, intermediate values also fit without overflow past the array bounds. 
+
+But this only holds true if the LAST operation on position na+nb-1 (which is pair (na-1, nb-1)) doesn't overflow. The argument works by induction on the structure of the product. I'm now fairly convinced by the trace above that no carry ever escapes the array bounds.
+
+Actually, let me think about it more carefully with a formal argument. During the schoolbook, we're computing exactly:
+
+After ALL pairs: r[0..na+nb-1] = A*B (which fits in na+nb limbs).
+
+Each pair (i,j) adds a[i]*b[j] to r starting at position i+j. All additions are of non-negative values. The sum of all contributions to positions 0..na+nb-1 is EXACTLY A*B. Therefore, at no intermediate point can r[na+nb-1] temporarily exceed its final value (since only non-negative additions are made), and the final value fits in 64 bits. Similarly, any carry from r[na+nb-1] would add to a position na+nb which must be 0 in the final result. Since only non-negative additions are ever made to that position, it stays 0 throughout. Therefore, there's NEVER a carry out of position na+nb-1.
+
+Great, so the ripple loop is safe and always terminates within the array bounds. The algorithm is correct.
+
+Now let me write the final JSON:
+
+```json
+{"instructions": [
+  // === PROLOGUE ===
+  stp x29,x30,[sp,#-96]!
+  mov x29, sp
+  stp x19,x20,[sp,#16]
+  stp x21,x22,[sp,#32]
+  stp x23,x24,[sp,#48]
+  stp x25,x26,[sp,#64]
+  
+  // === LOAD ARGS into callee-saved ===
+  mov x19, x0  // a
+  mov x20, x1  // na
+  mov x21, x2  // b
+  mov x22, x3  // nb
+  mov x23, x4  // r
+  
+  // === COMPUTE TOTAL ===
+  add x26, x20, x22  // total = na + nb
+  cbz x26, done      // if total==0, return 0
+  
+  // === ZERO r[0..total-1] ===
+  mov x24, xzr  // k = 0
+// zero_loop:
+  cmp x24, x26
+  b.ge mul_check
+  str xzr, [x23, x24, lsl #3]
+  add x24, x24, 1
+  b zero_loop
+  
+// mul_check:
+  cbz x20, find_sig
+  cbz x22, find_sig
+  
+  // === OUTER LOOP: i = 0..na-1 ===
+  mov x24, xzr  // i = 0
+// outer_loop:
+  cmp x24, x20
+  b.ge find_sig
+  ldr x9, [x19, x24, lsl #3]  // x9 = a[i]
+  mov x25, xzr  // j = 0
+// inner_loop:
+  cmp x25, x22
+  b.ge inner_done
+  ldr x10, [x21, x25, lsl #3]  // x10 = b[j]
+  mul x11, x9, x10              // low product
+  umulh x12, x9, x10            // high product
+  add x13, x24, x25             // k = i+j
+  ldr x14, [x23, x13, lsl #3]  // r[k]
+  adds x14, x14, x11
+  str x14, [x23, x13, lsl #3]
+  add x13, x13, 1               // k = i+j+1
+  ldr x14, [x23, x13, lsl #3]
+  adcs x14, x14, x12
+  str x14, [x23, x13, lsl #3]
+// ripple_loop:
+  b.cc ripple_done
+  add x13, x13, 1
+  ldr x14, [x23, x13, lsl #3]
+  adcs x14, x14, xzr
+  str x14, [x23, x13, lsl #3]
+  b ripple_loop
+// ripple_done:
+  add x25, x25, 1
+  b inner_loop
+// inner_done:
+  add x24, x24, 1
+  b outer_loop
+  
+  // === FIND SIGNIFICANT LIMBS ===
+// find_sig:
+  sub x24, x26, 1   // idx = total - 1
+// find_loop:
+  cmp x24, xzr
+  b.lt done
+  ldr x9, [x23, x24, lsl #3]
+  cbnz x9, found
+  sub x24, x24, 1
+  b find_loop
+// found:
+  add x0, x24, 1
+  b epilogue
+// done:
+  mov x0, xzr
+// epilogue:
+  ldp x25,x26,[sp,#64]
+  ldp x23,x24,[sp,#48]
+  ldp x21,x22,[sp,#32]
+  ldp x19,x20,[sp,#16]
+  ldp x29,x30,[sp],#96
+  ret
+```
+
+This looks complete and correct. Let me emit it as the JSON:
+
+```json
+{"instructions":[
+{"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-96,"writeback":"pre"}}]},
+{"op":"mov","dst":"x29","src":["sp"]},
+{"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":16}}]},
+{"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":32}}]},
+{"op":"stp","src":["x23","x24",{"mem":{"base":"sp","disp":48}}]},
+{"op":"stp","src":["x25","x26",{"mem":{"base":"sp","disp":64}}]},
+{"op":"mov","dst":"x19","src":["x0"]},
+{"op":"mov","dst":"x20","src":["x1"]},
+{"op":"mov","dst":"x21","src":["x2"]},
+{"op":"mov","dst":"x22","src":["x3"]},
+{"op":"mov","dst":"x23","src":["x4"]},
+{"op":"add","dst":"x26","src":["x20","x22"]},
+{"op":"cbz","src":["x26"],"target":"done"},
+{"op":"mov","dst":"x24","src":["xzr"]},
+{"label":"zero_loop"},
+{"op":"cmp","src":["x24","x26"]},
+{"op":"b.ge","target":"mul_check"},
+{"op":"str","src":["xzr",{"mem":{"base":"x23","index":"x24","scale":8}}]},
+{"op":"add","dst":"x24","src":["x24",{"imm":1}]},
+{"op":"b","target":"zero_loop"},
+{"label":"mul_check"},
+{"op":"cbz","src":["x20"],"target":"find_sig"},
+{"op":"cbz","src":["x22"],"target":"find_sig"},
+{"op":"mov","dst":"x24","src":["xzr"]},
+{"label":"outer_loop"},
+{"op":"cmp","src":["x24","x20"]},
+{"op":"b.ge","target":"find_sig"},
+{"op":"ldr","dst":"x9","src":[{"mem":{"base":"x19","index":"x24","scale":8}}]},
+{"op":"mov","dst":"x25","src":["xzr"]},
+{"label":"inner_loop"},
+{"op":"cmp","src":["x25","x22"]},
+{"op":"b.ge","target":"inner_done"},
+{"op":"ldr","dst":"x10","src":[{"mem":{"base":"x21","index":"x25","scale":8}}]},
+{"op":"mul","dst":"x11","src":["x9","x10"]},
+{"op":"umulh","dst":"x12","src":["x9","x10"]},
+{"op":"add","dst":"x13","src":["x24","x25"]},
+{"op":"ldr","dst":"x14","src":[{"mem":{"base":"x23","index":"x13","scale":8}}]},
+{"op":"adds","dst":"x14","src":["x14","x11"]},
+{"op":"str","src":["x14",{"mem":{"base":"x23","index":"x13","scale":8}}]},
+{"op":"add","dst":"x13","src":["x13",{"imm":1}]},
+{"op":"ldr","dst":"x14","src":[{"mem":{"base":"x23","index":"x13","scale":8}}]},
+{"op":"adcs","dst":"x14","src":["x14","x12"]},
+{"op":"str","src":["x14",{"mem":{"base":"x23","index":"x13","scale":8}}]},
+{"label":"ripple_loop"},
+{"op":"b.cc","target":"ripple_done"},
+{"op":"add","dst":"x13","src":["x13",{"imm":1}]},
+{"op":"ldr","dst":"x14","src":[{"mem":{"base":"x23","index":"x13","scale":8}}]},
+{"op":"adcs","dst":"x14","src":["x14","xzr"]},
+{"op":"str","src":["x14",{"mem":{"base":"x23","index":"x13","scale":8}}]},
+{"op":"b","target":"ripple_loop"},
+{"label":"ripple_done"},
+{"op":"add","dst":"x25","src":["x25",{"imm":1}]},
+{"op":"b","target":"inner_loop"},
+{"label":"inner_done"},
+{"op":"add","dst":"x24","src":["x24",{"imm":1}]},
+{"op":"b","target":"outer_loop"},
+{"label":"find_sig"},
+{"op":"sub","dst":"x24","src":["x26",{"imm":1}]},
+{"label":"find_loop"},
+{"op":"cmp","src":["x24","xzr"]},
+{"op":"b.lt","target":"done"},
+{"op":"ldr","dst":"x9","src":[{"mem":{"base":"x23","index":"x24","scale":8}}]},
+{"op":"cbnz","src":["x9"],"target":"found"},
+{"op":"sub","dst":"x24","src":["x24",{"imm":1}]},
+{"op":"b","target":"find_loop"},
+{"label":"found"},
+{"op":"add","dst":"x0","src":["x24",{"imm":1}]},
+{"op":"b","target":"epilogue"},
+{"label":"done"},
+{"op":"mov","dst":"x0","src":["xzr"]},
+{"label":"epilogue"},
+{"op":"ldp","dst":["x25","x26"],"src":[{"mem":{"base":"sp","disp":64}}]},
+{"op":"ldp","dst":["x23","x24"],"src":[{"mem":{"base":"sp","disp":48}}]},
+{"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":32}}]},
+{"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16}}]},
+{"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":0,"writeback":"post"}}]},
+{"op":"ret"}
+]}
+```
+
+Wait, the last `ldp` with post-increment of 96: `ldp x29,x30,[sp],#96` — the `disp` for post-increment is 96. Let me check: `{"mem":{"base":"sp","disp":96,"writeback":"post"}}`. Yes that's correct — post-index means: load from [sp+0], then sp += 96.
+
+Also, I realize `str xzr, [x23, x24, lsl #3]` — the `xzr` register in a store: this is storing the 64-bit zero register. The store instruction takes `src[0]` as the value register. `xzr` should work here.
+
+Also need to check: `adcs x14, x14, xzr` — this is `adcs` with `xzr` as second source. This computes x14 = x14 + 0 + carry = x14 + carry. Valid. ✓
+
+Let me also verify `cmp x24, xzr` — this sets flags from x24 - 0 = x24. Then `b.lt` branches if negative (N flag set). This checks if x24 < 0 as a signed comparison. ✓
+
+One potential issue: `b.lt` in the JSON is `{"op":"b.lt","target":"done"}`. Let me verify this is a valid op string — the schema lists `"b.lt"` among the enum values for bcond. ✓
+
+I think the solution is correct and complete. Let me emit it:
+
+{"instructions":[{"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-96,"writeback":"pre"}}]},{"op":"mov","dst":"x29","src":["sp"]},{"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":16}}]},{"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":32}}]},{"op":"stp","src":["x23","x24",{"mem":{"base":"sp","disp":48}}]},{"op":"stp","src":["x25","x26",{"mem":{"base":"sp","disp":64}}]},{"op":"mov","dst":"x19","src":["x0"]},{"op":"mov","dst":"x20","src":["x1"]},{"op":"mov","dst":"x21","src":["x2"]},{"op":"mov","dst":"x22","src":["x3"]},{"op":"mov","dst":"x23","src":["x4"]},{"op":"add","dst":"x26","src":["x20","x22"]},{"op":"cbz","src":["x26"],"target":"done"},{"op":"mov","dst":"x24","src":["xzr"]},{"label":"zero_loop"},{"op":"cmp","src":["x24","x26"]},{"op":"b.ge","target":"mul_check"},{"op":"str","src":["xzr",{"mem":{"base":"x23","index":"x24","scale":8}}]},{"op":"add","dst":"x24","src":["x24",{"imm":1}]},{"op":"b","target":"zero_loop"},{"label":"mul_check"},{"op":"cbz","src":["x20"],"target":"find_sig"},{"op":"cbz","src":["x22"],"target":"find_sig"},{"op":"mov","dst":"x24","src":["xzr"]},{"label":"outer_loop"},{"op":"cmp","src":["x24","x20"]},{"op":"b.ge","target":"find_sig"},{"op":"ldr","dst":"x9","src":[{"mem":{"base":"x19","index":"x24","scale":8}}]},{"op":"mov","dst":"x25","src":["xzr"]},{"label":"inner_loop"},{"op":"cmp","src":["x25","x22"]},{"op":"b.ge","target":"inner_done"},{"op":"ldr","dst":"x10","src":[{"mem":{"base":"x21","index":"x25","scale":8}}]},{"op":"mul","dst":"x11","src":["x9","x10"]},{"op":"umulh","dst":"x12","src":["x9","x10"]},{"op":"add","dst":"x13","src":["x24","x25"]},{"op":"ldr","dst":"x14","src":[{"mem":{"base":"x23","index":"x13","scale":8}}]},{"op":"adds","dst":"x14","src":["x14","x11"]},{"op":"str","src":["x14",{"mem":{"base":"x23","index":"x13","scale":8}}]},{"op":"add","dst":"x13","src":["x13",{"imm":1}]},{"op":"ldr","dst":"x14","src":[{"mem":{"base":"x23","index":"x13","scale":8}}]},{"op":"adcs","dst":"x14","src":["x14","x12"]},{"op":"str","src":["x14",{"mem":{"base":"x23","index":"x13","scale":8}}]},{"label":"ripple_loop"},{"op":"b.cc","target":"ripple_done"},{"op":"add","dst":"x13","src":["x13",{"imm":1}]},{"op":"ldr","dst":"x14","src":[{"mem":{"base":"x23","index":"x13","scale":8}}]},{"op":"adcs","dst":"x14","src":["x14","xzr"]},{"op":"str","src":["x14",{"mem":{"base":"x23","index":"x13","scale":8}}]},{"op":"b","target":"ripple_loop"},{"label":"ripple_done"},{"op":"add","dst":"x25","src":["x25",{"imm":1}]},{"op":"b","target":"inner_loop"},{"label":"inner_done"},{"op":"add","dst":"x24","src":["x24",{"imm":1}]},{"op":"b","target":"outer_loop"},{"label":"find_sig"},{"op":"sub","dst":"x24","src":["x26",{"imm":1}]},{"label":"find_loop"},{"op":"cmp","src":["x24","xzr"]},{"op":"b.lt","target":"done"},{"op":"ldr","dst":"x9","src":[{"mem":{"base":"x23","index":"x24","scale":8}}]},{"op":"cbnz","src":["x9"],"target":"found"},{"op":"sub","dst":"x24","src":["x24",{"imm":1}]},{"op":"b","target":"find_loop"},{"label":"found"},{"op":"add","dst":"x0","src":["x24",{"imm":1}]},{"op":"b","target":"epilogue"},{"label":"done"},{"op":"mov","dst":"x0","src":["xzr"]},{"label":"epilogue"},{"op":"ldp","dst":["x25","x26"],"src":[{"mem":{"base":"sp","disp":64}}]},{"op":"ldp","dst":["x23","x24"],"src":[{"mem":{"base":"sp","disp":48}}]},{"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":32}}]},{"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16}}]},{"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":0,"writeback":"post"}}]},{"op":"ret"}]}

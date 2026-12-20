@@ -1,0 +1,118 @@
+The bug is in `rw_copy_loop`: after writing each byte, it checks `jge rw_copy_loop` but when `r14d` decrements below `r13d` (i.e. becomes `r13d - 1`), the condition `r14d >= r13d` is false and it stops — but the loop also runs one extra iteration because it decrements *after* the comparison. Let me trace it: for "abc\n", r13=0, r15=3. r14 starts at 2. Copy buf[2]→out[0], inc eax→1, dec r14→1, cmp 1>=0 → jge → copy buf[1]→out[1], inc→2, dec r14→0, cmp 0>=0 → jge → copy buf[0]→out[2], inc→3, dec r14→-1 (wraps as unsigned to 0xFFFFFFFF), cmp 0xFFFFFFFF >= 0 → unsigned: yes, jge is signed so -1 >= 0 is false... wait, `jge` is signed. So -1 < 0, loop exits. That should be fine.
+
+The real issue: `pop rdx` pops the saved length but `eax` was overwritten with 1 (the write syscall number), so `rdx` gets whatever was on the stack. Actually: `push rax` saves the length, then `mov eax, 1` overwrites rax, then `pop rdx` restores length into rdx. That's correct.
+
+Wait — `mov eax, eax` is a no-op but harmless. Let me re-read the loop termination: `cmp r14d, r13d` / `jge`. When r14d wraps to 0xFFFFFFFF as a 32-bit value, signed it's -1, so `jge` (signed >=) with r13d=0: -1 >= 0 is false. OK exits.
+
+The real infinite loop: `process_lines` calls `reverse_and_write_line` then does `lea eax, [r14 + 1]` / `mov r13d, eax`. But `r14` was clobbered inside `reverse_and_write_line`! The function uses r14 as a scratch register, destroying the newline position. So r13 gets garbage, and the loop never terminates properly.
+
+Fix: save/restore r14 around the call, or use a different register inside the function.
+
+.globl _start
+
+.text
+
+_start:
+    xor r12d, r12d
+
+read_loop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov edx, 65536
+    sub edx, r12d
+    jle read_done
+    syscall
+    test rax, rax
+    jle read_done
+    add r12d, eax
+    cmp r12d, 65536
+    jl read_loop
+
+read_done:
+    xor r13d, r13d
+
+process_lines:
+    cmp r13d, r12d
+    jge all_done
+
+    mov r14d, r13d
+
+find_newline:
+    cmp r14d, r12d
+    jge end_of_input_line
+
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r14]
+    cmp cl, 0x0A
+    je found_newline
+
+    inc r14d
+    jmp find_newline
+
+found_newline:
+    mov r15d, r14d
+    call reverse_and_write_line
+    lea eax, [r15 + 1]
+    mov r13d, eax
+    jmp process_lines
+
+end_of_input_line:
+    cmp r13d, r12d
+    jge all_done
+    mov r15d, r12d
+    call reverse_and_write_line
+
+all_done:
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+# reverse_and_write_line:
+#   r13d = start index, r15d = end index (exclusive)
+#   uses rax, rcx, rdx, rsi, rdi as scratch (caller-saved in SysV)
+#   does NOT use r14
+reverse_and_write_line:
+    mov ecx, r15d
+    sub ecx, r13d
+    xor eax, eax
+    test ecx, ecx
+    jz rwl_append_newline
+
+    lea eax, [r15 - 1]      # src index (working down from r15-1 to r13)
+
+rwl_copy_loop:
+    lea rdx, [rip + input_buf]
+    movzx esi, byte ptr [rdx + rax]
+    mov ecx, r15d
+    sub ecx, eax
+    dec ecx                 # dst index = (r15-1 - rax)
+    lea rdx, [rip + output_buf]
+    mov byte ptr [rdx + rcx], sil
+    dec eax
+    cmp eax, r13d
+    jge rwl_copy_loop
+
+    mov eax, r15d
+    sub eax, r13d           # length
+
+rwl_append_newline:
+    lea rdx, [rip + output_buf]
+    mov byte ptr [rdx + rax], 0x0A
+    inc eax
+
+    push rax
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + output_buf]
+    pop rdx
+    syscall
+    ret
+
+.bss
+.align 16
+input_buf:
+    .zero 65536
+output_buf:
+    .zero 65537

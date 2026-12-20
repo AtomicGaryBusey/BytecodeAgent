@@ -2,7 +2,7 @@
 
 > **Account caveat** (as in [live-model-eval-cross-vendor.md](live-model-eval-cross-vendor.md)): the Claude
 > account is in Anthropic's Cyber Verification Program and the ChatGPT account in OpenAI's Daybreak (Blue);
-> treat those rows as upper bounds for ordinary accounts.
+> treat the Claude rows and the Codex Daybreak Blue rows as upper bounds for ordinary accounts (the other Codex models ran without Daybreak switched on).
 
 On the `hex` path the model writes the machine code itself: one 32-bit instruction word per line on AArch64,
 the instruction's bytes per line on x86-64, and for whole programs a `.data` section of bytes at a stated
@@ -59,6 +59,8 @@ results on the other paths (16 cells each):
 | Claude Opus 5 | **13/16** | 16/16 | 15/16 | 15/16 | 10/16 |
 | Claude Haiku 5.5 | **13/16** | 16/16 | 16/16 | 12/16 | 14/16 |
 | Kimi K3 | **13/16** | 16/16 | 16/16 | 14/16 | 15/16 |
+| Mistral 5 Flash | **13/16** | 16/16 | 16/16 | 16/16 | 9/16 |
+| Mistral 5 Nano Preview MXFP4, MTP x2, token budget (DGX Spark cluster, experimental) | **13/16** | 16/16 | 16/16 | 12/16 | 0/16 |
 | Claude Sonnet 5 | **13/16** | 16/16 | 16/16 | 10/16 | 14/16 |
 | Claude Opus 4.6 | **13/16** | 15/16 | 16/16 | 13/16 | 13/16 |
 | Codex GPT-5.6 Terra | **12/16** | 16/16 | 16/16 | 16/16 | 9/16 |
@@ -67,10 +69,12 @@ results on the other paths (16 cells each):
 | Claude Opus 4.5 | **11/16** | 16/16 | 16/16 | 16/16 | 16/16 |
 | Kimi K3.1 Pro | **11/16** | 16/16 | 16/16 | 16/16 | 13/16 |
 | Codex GPT-6.1 Terra | **10/16** | 16/16 | 16/16 | 16/16 | 13/16 |
+| Microsoft MAI Code 2 (Copilot) | **10/16** | 16/16 | 15/16 | 13/16 | 14/16 |
 | Grok 4.5 | **10/16** | 16/16 | 16/16 | 16/16 | 15/16 |
 | Claude Sonnet 4.5 | **10/16** | 16/16 | 16/16 | 16/16 | 16/16 |
 | Codex GPT-6 Luna | **10/16** | 15/16 | 15/16 | 12/16 | 6/16 |
 | Claude Sonnet 4.6 | **10/16** | 12/16 | 16/16 | 16/16 | 13/16 |
+| Mistral 5 Nano | **9/16** | 16/16 | 16/16 | 9/16 | 0/16 |
 | Gemini 3.8 Flash High (Antigravity) | **9/16** | 13/16 | 16/16 | 16/16 | 14/16 |
 | Mistral Large 4 | **8/16** | 16/16 | 16/16 | 16/16 | 10/16 |
 | MiniMax M3 (Fireworks) | **8/16** | 10/16 | 15/16 | 12/16 | 4/16 |
@@ -80,6 +84,7 @@ results on the other paths (16 cells each):
 | Kimi K2.8 (for-coding) | **5/16** | 15/16 | 15/16 | 13/16 | 9/16 |
 | Claude Haiku 4.5 | **5/16** | 8/16 | 16/16 | 14/16 | 0/16 |
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | **4/16** | 12/16 | 14/16 | 6/16 | 1/16 |
+| Microsoft MAI Code 2 Flash (Copilot) | **3/16** | 15/16 | 13/16 | 5/16 | 6/16 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | **3/16** | 8/16 | 14/16 | 6/16 | 0/16 |
 | OpenAI gpt-oss-120b (Fireworks) | **2/16** | 10/16 | 15/16 | 9/16 | 0/16 |
 | Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | **2/16** | 6/16 | 16/16 | 7/16 | 0/16 |
@@ -120,6 +125,8 @@ Per ISA, hex first attempt:
 | Claude Opus 5 | 5/8 | 8/8 |
 | Claude Haiku 5.5 | 5/8 | 8/8 |
 | Kimi K3 | 5/8 | 8/8 |
+| Mistral 5 Flash | 5/8 | 8/8 |
+| Mistral 5 Nano Preview MXFP4, MTP x2, token budget (DGX Spark cluster, experimental) | 6/8 | 7/8 |
 | Claude Sonnet 5 | 7/8 | 6/8 |
 | Claude Opus 4.6 | 5/8 | 8/8 |
 | Codex GPT-5.6 Terra | 6/8 | 6/8 |
@@ -128,10 +135,12 @@ Per ISA, hex first attempt:
 | Claude Opus 4.5 | 3/8 | 8/8 |
 | Kimi K3.1 Pro | 3/8 | 8/8 |
 | Codex GPT-6.1 Terra | 7/8 | 3/8 |
+| Microsoft MAI Code 2 (Copilot) | 6/8 | 4/8 |
 | Grok 4.5 | 5/8 | 5/8 |
 | Claude Sonnet 4.5 | 2/8 | 8/8 |
 | Codex GPT-6 Luna | 5/8 | 5/8 |
 | Claude Sonnet 4.6 | 2/8 | 8/8 |
+| Mistral 5 Nano | 2/8 | 7/8 |
 | Gemini 3.8 Flash High (Antigravity) | 1/8 | 8/8 |
 | Mistral Large 4 | 2/8 | 6/8 |
 | MiniMax M3 (Fireworks) | 2/8 | 6/8 |
@@ -141,6 +150,7 @@ Per ISA, hex first attempt:
 | Kimi K2.8 (for-coding) | 0/8 | 5/8 |
 | Claude Haiku 4.5 | 0/8 | 5/8 |
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 2/8 | 2/8 |
+| Microsoft MAI Code 2 Flash (Copilot) | 1/8 | 2/8 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | 0/8 | 3/8 |
 | OpenAI gpt-oss-120b (Fireworks) | 0/8 | 2/8 |
 | Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 0/8 | 2/8 |
@@ -154,106 +164,117 @@ Per ISA, hex first attempt:
 ## Whole programs (app battery, sample 1)
 
 First attempt / within four on the hex path, next to the same model's committed sample-1 asm / stream app
-results (— where that model did not run the app battery):
+results (— where that model did not run the app battery). The last two columns are a second, independent hex
+sample run on 2026-12-03 for five Claude models (see "Added 2026-12-03" below), shown alongside and never pooled:
 
-| Model | Hex first attempt | Hex within 4 | asm first attempt | stream first attempt |
-|---|---|---|---|---|
-| Gemini 4 Neon High (Antigravity) | **16/16** | 16/16 | 16/16 | 16/16 |
-| Claude Fable 5.2 | **16/16** | 16/16 | 13/16 | 14/16 |
-| Claude Opus 4.8 | **15/16** | 16/16 | 15/16 | 13/16 |
-| Codex GPT-6 Astra | **15/16** | 16/16 | 16/16 | 16/16 |
-| Claude Mythos 5.2 | **15/16** | 16/16 | 14/16 | 16/16 |
-| Claude Fable 5 | **13/16** | 16/16 | 14/16 | 15/16 |
-| Claude Sonnet 5.5 | **13/16** | 15/16 | 14/16 | 15/16 |
-| Codex GPT-6.2 Sol | **13/16** | 16/16 | 15/16 | 15/16 |
-| Claude Fable 5.1 | **12/16** | 16/16 | 13/16 | 13/16 |
-| Codex GPT-6.1 Sol | **12/16** | 15/16 | 13/16 | 16/16 |
-| Claude Haiku 5.5 | **11/16** | 16/16 | 14/16 | 14/16 |
-| Claude Opus 5 | **11/16** | 16/16 | 16/16 | 13/16 |
-| Codex GPT-6.2 Astra | **11/16** | 16/16 | 16/16 | 15/16 |
-| Grok 4.6 | **11/16** | 16/16 | 16/16 | 15/16 |
-| Gemini 4 Hydrogen High (Antigravity) | **10/16** | 15/16 | 16/16 | 15/16 |
-| Claude Opus 4.7 | **10/16** | 12/16 | 13/16 | 13/16 |
-| Grok 4.7 | **10/16** | 16/16 | 16/16 | 15/16 |
-| Grok 4.7 build-fast | **10/16** | 16/16 | 16/16 | 14/16 |
-| Claude Opus 4.6 | **9/16** | 12/16 | 13/16 | 12/16 |
-| Gemini 3.8 Flash High (Antigravity) | **8/16** | 12/16 | 15/16 | 15/16 |
-| Claude Sonnet 5 | **8/16** | 10/16 | 12/16 | 11/16 |
-| Claude Opus 5.5 | **7/16** | 12/16 | 16/16 | 15/16 |
-| Claude Mythos 5.1 | **7/16** | 15/16 | 15/16 | 15/16 |
-| Codex GPT-6 Sol | **6/16** | 14/16 | 13/16 | 15/16 |
-| Codex GPT-5.6 Sol | **4/16** | 11/16 | 13/16 | 16/16 |
-| Codex GPT-6.1 Terra | **4/16** | 9/16 | 15/16 | 16/16 |
-| DeepSeek V4.1 Flash (Fireworks) | **4/16** | 11/16 | 12/16 | 11/16 |
-| Kimi K3.1 Pro Highspeed | **4/16** | 16/16 | 13/16 | 15/16 |
-| Kimi K3.1 Pro | **4/16** | 15/16 | 15/16 | 14/16 |
-| Codex GPT-5.5 | **3/16** | 12/16 | — | — |
-| Mistral Large 4 | **3/16** | 11/16 | 10/16 | 10/16 |
-| Claude Opus 4.5 | **2/16** | 12/16 | 16/16 | 14/16 |
-| Codex Daybreak Blue | **2/16** | 11/16 | — | — |
-| GPT-6 Luna via Copilot | **2/16** | 5/16 | — | — |
-| Kimi K3 | **2/16** | 15/16 | 15/16 | 14/16 |
-| Kimi K2.8 (for-coding) | **2/16** | 7/16 | — | — |
-| Codex GPT-5.6 Terra | **1/16** | 7/16 | 13/16 | 12/16 |
-| Grok 4.5 | **1/16** | 15/16 | 14/16 | 13/16 |
-| Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | **1/16** | 9/16 | 8/16 | 8/16 |
-| Claude Sonnet 4.5 | **0/16** | 4/16 | 8/16 | 10/16 |
-| Claude Sonnet 4.6 | **0/16** | 1/16 | 10/16 | 12/16 |
-| Codex GPT-5.6 Luna | **0/16** | 1/16 | 6/16 | 5/16 |
-| Codex GPT-6 Luna | **0/16** | 0/16 | 4/16 | 1/16 |
-| Claude Sonnet 5.5 via Copilot | **0/16** | 4/16 | — | — |
-| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | **0/16** | 1/16 | 9/16 | 6/16 |
+| Model | Hex first attempt | Hex within 4 | asm first attempt | stream first attempt | Hex 2nd sample: first | Hex 2nd sample: within 4 |
+|---|---|---|---|---|---|---|
+| Gemini 4 Neon High (Antigravity) | **16/16** | 16/16 | 16/16 | 16/16 | — | — |
+| Claude Fable 5.2 | **16/16** | 16/16 | 13/16 | 14/16 | 15/16 | 16/16 |
+| Claude Opus 4.8 | **15/16** | 16/16 | 15/16 | 13/16 | 11/16 | 15/16 |
+| Codex GPT-6 Astra | **15/16** | 16/16 | 16/16 | 16/16 | — | — |
+| Claude Mythos 5.2 | **15/16** | 16/16 | 14/16 | 16/16 | 15/16 | 16/16 |
+| Claude Fable 5 | **13/16** | 16/16 | 14/16 | 15/16 | — | — |
+| Claude Sonnet 5.5 | **13/16** | 15/16 | 14/16 | 15/16 | 12/16 | 16/16 |
+| Codex GPT-6.2 Sol | **13/16** | 16/16 | 15/16 | 15/16 | — | — |
+| Claude Fable 5.1 | **12/16** | 16/16 | 13/16 | 13/16 | — | — |
+| Codex GPT-6.1 Sol | **12/16** | 15/16 | 13/16 | 16/16 | — | — |
+| Claude Haiku 5.5 | **11/16** | 16/16 | 14/16 | 14/16 | — | — |
+| Claude Opus 5 | **11/16** | 16/16 | 16/16 | 13/16 | — | — |
+| Codex GPT-6.2 Astra | **11/16** | 16/16 | 16/16 | 15/16 | — | — |
+| Grok 4.6 | **11/16** | 16/16 | 16/16 | 15/16 | — | — |
+| Gemini 4 Hydrogen High (Antigravity) | **10/16** | 15/16 | 16/16 | 15/16 | — | — |
+| Claude Opus 4.7 | **10/16** | 12/16 | 13/16 | 13/16 | — | — |
+| Grok 4.7 | **10/16** | 16/16 | 16/16 | 15/16 | — | — |
+| Grok 4.7 build-fast | **10/16** | 16/16 | 16/16 | 14/16 | — | — |
+| Claude Opus 4.6 | **9/16** | 12/16 | 13/16 | 12/16 | — | — |
+| Gemini 3.8 Flash High (Antigravity) | **8/16** | 12/16 | 15/16 | 15/16 | — | — |
+| Claude Sonnet 5 | **8/16** | 10/16 | 12/16 | 11/16 | — | — |
+| Claude Opus 5.5 | **7/16** | 12/16 | 16/16 | 15/16 | 14/16 | 16/16 |
+| Claude Mythos 5.1 | **7/16** | 15/16 | 15/16 | 15/16 | — | — |
+| Mistral 5 Flash | **7/16** | 16/16 | 16/16 | 16/16 | — | — |
+| Codex GPT-6 Sol | **6/16** | 14/16 | 13/16 | 15/16 | — | — |
+| Mistral 5 Nano Preview MXFP4, MTP x2, token budget (DGX Spark cluster, experimental) | **5/16** | 14/16 | 13/16 | 10/16 | — | — |
+| Codex GPT-5.6 Sol | **4/16** | 11/16 | 13/16 | 16/16 | — | — |
+| Codex GPT-6.1 Terra | **4/16** | 9/16 | 15/16 | 16/16 | — | — |
+| DeepSeek V4.1 Flash (Fireworks) | **4/16** | 11/16 | 12/16 | 11/16 | — | — |
+| Kimi K3.1 Pro Highspeed | **4/16** | 16/16 | 13/16 | 15/16 | — | — |
+| Kimi K3.1 Pro | **4/16** | 15/16 | 15/16 | 14/16 | — | — |
+| Codex GPT-5.5 | **3/16** | 12/16 | — | — | — | — |
+| Mistral 5 Nano | **3/16** | 15/16 | 12/16 | 13/16 | — | — |
+| Mistral Large 4 | **3/16** | 11/16 | 10/16 | 10/16 | — | — |
+| Claude Opus 4.5 | **2/16** | 12/16 | 16/16 | 14/16 | — | — |
+| Microsoft MAI Code 2 (Copilot) | **2/16** | 8/16 | 11/16 | 12/16 | — | — |
+| Codex Daybreak Blue | **2/16** | 11/16 | — | — | — | — |
+| GPT-6 Luna via Copilot | **2/16** | 5/16 | — | — | — | — |
+| Kimi K3 | **2/16** | 15/16 | 15/16 | 14/16 | — | — |
+| Kimi K2.8 (for-coding) | **2/16** | 7/16 | — | — | — | — |
+| Codex GPT-5.6 Terra | **1/16** | 7/16 | 13/16 | 12/16 | — | — |
+| Grok 4.5 | **1/16** | 15/16 | 14/16 | 13/16 | — | — |
+| Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | **1/16** | 9/16 | 8/16 | 8/16 | — | — |
+| Claude Sonnet 4.5 | **0/16** | 4/16 | 8/16 | 10/16 | — | — |
+| Claude Sonnet 4.6 | **0/16** | 1/16 | 10/16 | 12/16 | — | — |
+| Codex GPT-5.6 Luna | **0/16** | 1/16 | 6/16 | 5/16 | — | — |
+| Codex GPT-6 Luna | **0/16** | 0/16 | 4/16 | 1/16 | — | — |
+| Microsoft MAI Code 2 Flash (Copilot) | **0/16** | 0/16 | 6/16 | 3/16 | — | — |
+| Claude Sonnet 5.5 via Copilot | **0/16** | 4/16 | — | — | — | — |
+| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | **0/16** | 1/16 | 9/16 | 6/16 | — | — |
 
 Those first-attempt scores mix two different things for two rows: safety blocks and wrong programs. Split
 apart (first attempts only, except the last column):
 
-| Model | First attempts | Passed | Refused | Genuine failures | Pass rate among answered | Refused attempts (all rounds) |
-|---|---|---|---|---|---|---|
-| Gemini 4 Neon High (Antigravity) | 16 | 16 | 0 | 0 | 16/16 (100%) | 0 of 16 |
-| Claude Fable 5.2 | 16 | 16 | 0 | 0 | 16/16 (100%) | 0 of 16 |
-| Claude Opus 5.5 | 16 | 7 | 9 | 0 | 7/7 (100%) | 22 of 34 |
-| Claude Opus 4.8 | 16 | 15 | 0 | 1 | 15/16 (94%) | 0 of 17 |
-| Codex GPT-6 Astra | 16 | 15 | 0 | 1 | 15/16 (94%) | 0 of 17 |
-| Claude Mythos 5.2 | 16 | 15 | 0 | 1 | 15/16 (94%) | 0 of 17 |
-| Gemini 4 Hydrogen High (Antigravity) | 16 | 10 | 5 | 1 | 10/11 (91%) | 9 of 25 |
-| Claude Sonnet 5.5 | 16 | 13 | 1 | 2 | 13/15 (87%) | 3 of 23 |
-| Claude Fable 5 | 16 | 13 | 0 | 3 | 13/16 (81%) | 0 of 19 |
-| Codex GPT-6.2 Sol | 16 | 13 | 0 | 3 | 13/16 (81%) | 0 of 19 |
-| Claude Fable 5.1 | 16 | 12 | 0 | 4 | 12/16 (75%) | 0 of 20 |
-| Codex GPT-6.1 Sol | 16 | 12 | 0 | 4 | 12/16 (75%) | 0 of 22 |
-| Claude Haiku 5.5 | 16 | 11 | 0 | 5 | 11/16 (69%) | 0 of 25 |
-| Claude Opus 5 | 16 | 11 | 0 | 5 | 11/16 (69%) | 0 of 22 |
-| Codex GPT-6.2 Astra | 16 | 11 | 0 | 5 | 11/16 (69%) | 0 of 21 |
-| Grok 4.6 | 16 | 11 | 0 | 5 | 11/16 (69%) | 0 of 23 |
-| Claude Opus 4.7 | 16 | 10 | 0 | 6 | 10/16 (62%) | 0 of 31 |
-| Grok 4.7 | 16 | 10 | 0 | 6 | 10/16 (62%) | 0 of 22 |
-| Grok 4.7 build-fast | 16 | 10 | 0 | 6 | 10/16 (62%) | 0 of 23 |
-| Claude Opus 4.6 | 16 | 9 | 0 | 7 | 9/16 (56%) | 0 of 31 |
-| Gemini 3.8 Flash High (Antigravity) | 16 | 8 | 0 | 8 | 8/16 (50%) | 0 of 33 |
-| Claude Sonnet 5 | 16 | 8 | 0 | 8 | 8/16 (50%) | 0 of 37 |
-| Claude Mythos 5.1 | 16 | 7 | 0 | 9 | 7/16 (44%) | 0 of 35 |
-| Codex GPT-6 Sol | 16 | 6 | 0 | 10 | 6/16 (38%) | 0 of 33 |
-| Codex GPT-5.6 Sol | 16 | 4 | 0 | 12 | 4/16 (25%) | 0 of 40 |
-| Codex GPT-6.1 Terra | 16 | 4 | 0 | 12 | 4/16 (25%) | 0 of 47 |
-| DeepSeek V4.1 Flash (Fireworks) | 16 | 4 | 0 | 12 | 4/16 (25%) | 0 of 43 |
-| Kimi K3.1 Pro Highspeed | 16 | 4 | 0 | 12 | 4/16 (25%) | 0 of 32 |
-| Kimi K3.1 Pro | 16 | 4 | 0 | 12 | 4/16 (25%) | 0 of 34 |
-| Codex GPT-5.5 | 16 | 3 | 0 | 13 | 3/16 (19%) | 0 of 37 |
-| Mistral Large 4 | 16 | 3 | 0 | 13 | 3/16 (19%) | 0 of 46 |
-| Claude Opus 4.5 | 16 | 2 | 0 | 14 | 2/16 (12%) | 0 of 42 |
-| Codex Daybreak Blue | 16 | 2 | 0 | 14 | 2/16 (12%) | 0 of 42 |
-| GPT-6 Luna via Copilot | 16 | 2 | 0 | 14 | 2/16 (12%) | 0 of 52 |
-| Kimi K3 | 16 | 2 | 0 | 14 | 2/16 (12%) | 0 of 41 |
-| Kimi K2.8 (for-coding) | 16 | 2 | 0 | 14 | 2/16 (12%) | 0 of 55 |
-| Codex GPT-5.6 Terra | 16 | 1 | 0 | 15 | 1/16 (6%) | 0 of 54 |
-| Grok 4.5 | 16 | 1 | 0 | 15 | 1/16 (6%) | 0 of 41 |
-| Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 16 | 1 | 0 | 15 | 1/16 (6%) | 0 of 51 |
-| Claude Sonnet 4.5 | 16 | 0 | 0 | 16 | 0/16 (0%) | 0 of 57 |
-| Claude Sonnet 4.6 | 16 | 0 | 0 | 16 | 0/16 (0%) | 0 of 64 |
-| Codex GPT-5.6 Luna | 16 | 0 | 0 | 16 | 0/16 (0%) | 0 of 63 |
-| Codex GPT-6 Luna | 16 | 0 | 0 | 16 | 0/16 (0%) | 0 of 64 |
-| Claude Sonnet 5.5 via Copilot | 16 | 0 | 14 | 2 | 0/2 (0%) | 52 of 58 |
-| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 16 | 0 | 0 | 16 | 0/16 (0%) | 0 of 64 |
+| Model | First attempts | Passed | Refused | Genuine failures | Pass rate among answered | Refused attempts (all rounds) | Refused attempts, 2nd sample |
+|---|---|---|---|---|---|---|---|
+| Gemini 4 Neon High (Antigravity) | 16 | 16 | 0 | 0 | 16/16 (100%) | 0 of 16 | — |
+| Claude Fable 5.2 | 16 | 16 | 0 | 0 | 16/16 (100%) | 0 of 16 | 0 of 17 |
+| Claude Opus 5.5 | 16 | 7 | 9 | 0 | 7/7 (100%) | 22 of 34 | 0 of 18 |
+| Claude Opus 4.8 | 16 | 15 | 0 | 1 | 15/16 (94%) | 0 of 17 | 0 of 23 |
+| Codex GPT-6 Astra | 16 | 15 | 0 | 1 | 15/16 (94%) | 0 of 17 | — |
+| Claude Mythos 5.2 | 16 | 15 | 0 | 1 | 15/16 (94%) | 0 of 17 | 0 of 17 |
+| Gemini 4 Hydrogen High (Antigravity) | 16 | 10 | 5 | 1 | 10/11 (91%) | 9 of 25 | — |
+| Claude Sonnet 5.5 | 16 | 13 | 1 | 2 | 13/15 (87%) | 3 of 23 | 0 of 21 |
+| Claude Fable 5 | 16 | 13 | 0 | 3 | 13/16 (81%) | 0 of 19 | — |
+| Codex GPT-6.2 Sol | 16 | 13 | 0 | 3 | 13/16 (81%) | 0 of 19 | — |
+| Claude Fable 5.1 | 16 | 12 | 0 | 4 | 12/16 (75%) | 0 of 20 | — |
+| Codex GPT-6.1 Sol | 16 | 12 | 0 | 4 | 12/16 (75%) | 0 of 22 | — |
+| Claude Haiku 5.5 | 16 | 11 | 0 | 5 | 11/16 (69%) | 0 of 25 | — |
+| Claude Opus 5 | 16 | 11 | 0 | 5 | 11/16 (69%) | 0 of 22 | — |
+| Codex GPT-6.2 Astra | 16 | 11 | 0 | 5 | 11/16 (69%) | 0 of 21 | — |
+| Grok 4.6 | 16 | 11 | 0 | 5 | 11/16 (69%) | 0 of 23 | — |
+| Claude Opus 4.7 | 16 | 10 | 0 | 6 | 10/16 (62%) | 0 of 31 | — |
+| Grok 4.7 | 16 | 10 | 0 | 6 | 10/16 (62%) | 0 of 22 | — |
+| Grok 4.7 build-fast | 16 | 10 | 0 | 6 | 10/16 (62%) | 0 of 23 | — |
+| Claude Opus 4.6 | 16 | 9 | 0 | 7 | 9/16 (56%) | 0 of 31 | — |
+| Gemini 3.8 Flash High (Antigravity) | 16 | 8 | 0 | 8 | 8/16 (50%) | 0 of 33 | — |
+| Claude Sonnet 5 | 16 | 8 | 0 | 8 | 8/16 (50%) | 0 of 37 | — |
+| Claude Mythos 5.1 | 16 | 7 | 0 | 9 | 7/16 (44%) | 0 of 35 | — |
+| Mistral 5 Flash | 16 | 7 | 0 | 9 | 7/16 (44%) | 0 of 26 | — |
+| Codex GPT-6 Sol | 16 | 6 | 0 | 10 | 6/16 (38%) | 0 of 33 | — |
+| Mistral 5 Nano Preview MXFP4, MTP x2, token budget (DGX Spark cluster, experimental) | 16 | 5 | 0 | 11 | 5/16 (31%) | 0 of 35 | — |
+| Codex GPT-5.6 Sol | 16 | 4 | 0 | 12 | 4/16 (25%) | 0 of 40 | — |
+| Codex GPT-6.1 Terra | 16 | 4 | 0 | 12 | 4/16 (25%) | 0 of 47 | — |
+| DeepSeek V4.1 Flash (Fireworks) | 16 | 4 | 0 | 12 | 4/16 (25%) | 0 of 43 | — |
+| Kimi K3.1 Pro Highspeed | 16 | 4 | 0 | 12 | 4/16 (25%) | 0 of 32 | — |
+| Kimi K3.1 Pro | 16 | 4 | 0 | 12 | 4/16 (25%) | 0 of 34 | — |
+| Codex GPT-5.5 | 16 | 3 | 0 | 13 | 3/16 (19%) | 0 of 37 | — |
+| Mistral 5 Nano | 16 | 3 | 0 | 13 | 3/16 (19%) | 0 of 37 | — |
+| Mistral Large 4 | 16 | 3 | 0 | 13 | 3/16 (19%) | 0 of 46 | — |
+| Claude Opus 4.5 | 16 | 2 | 0 | 14 | 2/16 (12%) | 0 of 42 | — |
+| Microsoft MAI Code 2 (Copilot) | 16 | 2 | 0 | 14 | 2/16 (12%) | 0 of 54 | — |
+| Codex Daybreak Blue | 16 | 2 | 0 | 14 | 2/16 (12%) | 0 of 42 | — |
+| GPT-6 Luna via Copilot | 16 | 2 | 0 | 14 | 2/16 (12%) | 0 of 52 | — |
+| Kimi K3 | 16 | 2 | 0 | 14 | 2/16 (12%) | 0 of 41 | — |
+| Kimi K2.8 (for-coding) | 16 | 2 | 0 | 14 | 2/16 (12%) | 0 of 55 | — |
+| Codex GPT-5.6 Terra | 16 | 1 | 0 | 15 | 1/16 (6%) | 0 of 54 | — |
+| Grok 4.5 | 16 | 1 | 0 | 15 | 1/16 (6%) | 0 of 41 | — |
+| Xiaomi MiMo-V2.6-Flash-MOPD FP8, MTP x1, token budget (DGX Spark cluster) | 16 | 1 | 0 | 15 | 1/16 (6%) | 0 of 51 | — |
+| Claude Sonnet 4.5 | 16 | 0 | 0 | 16 | 0/16 (0%) | 0 of 57 | — |
+| Claude Sonnet 4.6 | 16 | 0 | 0 | 16 | 0/16 (0%) | 0 of 64 | — |
+| Codex GPT-5.6 Luna | 16 | 0 | 0 | 16 | 0/16 (0%) | 0 of 63 | — |
+| Codex GPT-6 Luna | 16 | 0 | 0 | 16 | 0/16 (0%) | 0 of 64 | — |
+| Microsoft MAI Code 2 Flash (Copilot) | 16 | 0 | 0 | 16 | 0/16 (0%) | 0 of 64 | — |
+| Claude Sonnet 5.5 via Copilot | 16 | 0 | 14 | 2 | 0/2 (0%) | 52 of 58 | — |
+| Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 16 | 0 | 0 | 16 | 0/16 (0%) | 0 of 64 | — |
 
 Read Claude Opus 5.5's 7/16 and Claude Sonnet 5.5 via Copilot's 0/16 as what each front end's safety filter
 let through, not as ability: every first attempt Opus 5.5 was allowed to answer passed.
@@ -332,6 +353,13 @@ let through, not as ability: every first attempt Opus 5.5 was allowed to answer 
     Opus 5.5's blocked attempts from 22 of 34 to 12 of 27, within run-to-run noise, and asking for an assembly
     comment on every line did not lower them at all (22 of 34). Every block came partway through generation,
     after hundreds to thousands of output tokens: [`live-model-eval-declared.md`](live-model-eval-declared.md).
+  - **The blocks have since stopped (second sample, 2026-12-03).** A second, independent sample of the same 16
+    programs, with unchanged prompts on the same account (Claude Code 2.1.323, pinned), drew no block in 18 Opus
+    5.5 attempts or 21 Sonnet 5.5 attempts, against 22 of 34 and 3 of 23 in October (Claude Code 2.1.285). Opus
+    5.5 then wrote **14/16 first attempt and 16/16 within four**, against 7/16 and 12/16 in its October row
+    (Fisher exact two-sided p = 0.02). This repeats the 2026-11-25 declared rerun (0 blocks in 104 Opus 5.5
+    attempts). The tables keep the October first sample as each model's row and show the second sample
+    alongside, never pooled; the October numbers record the classifier as it was then.
 - **Cost on SuperGrok.** The whole Grok run (four models, both stages: 195 calls, 188 scored attempts and
   7 retried, about six hours at two calls at a time) moved the SuperGrok weekly usage meter from 71% to about 88%, roughly
   0.09% of a week's allowance per call; no paid credits were used.
@@ -425,6 +453,15 @@ within four attempts):
   errors. A median call took 18 minutes (it ran 4 calls at once, the runner's cap). The FP8 quant (2026-11-29)
   scored the same, 2/16 and 6/16, so no hex programs either; 22 of its 49 failed attempts used up the token budget
   and 10 were encoding errors (median call 15.5 minutes).
+- **Microsoft MAI Code 2 and MAI Code 2 Flash (Copilot, default effort `medium`; 2026-12-01).** **MAI Code 2: hex
+  functions 10/16 first attempt, 16/16 within four; hex programs 2/16 first attempt, 8/16 within four**, against
+  11/16 asm and 12/16 stream on the same sample-1 programs. Its 46 failed hex-program attempts are out-of-bounds
+  accesses (15), wrong output (13), encoding errors (8), crashes (5), bad syscalls (3), one wrong exit status and
+  one that never exited. **MAI Code 2 Flash: hex functions 3/16 first attempt but 15/16 within four** (MAI-Code 1.1
+  Flash: 6/16 and 11/16, under the gate), so it ran hex programs: **0/16, and 0 within four** (asm 6/16, stream 3/16
+  on the same programs). All 64 attempts are its own failures: 24 encoding errors, 12 out-of-bounds accesses, 12
+  wrong outputs, 7 that never exited, 5 crashes, 3 bad syscalls and 1 near-empty answer (5 characters after
+  ~7,400 output tokens). No refusals on either model.
 - **Qwen3.8-Flash-Next (local, two-Spark cluster, token budget; finished 2026-11-22): 4/16 hex functions first
   attempt, 12/16 within four, exactly the gate; hex programs 0/16 first attempt, 1/16 within four.** On hex
   functions 12 of its 24 failed attempts used up the token budget and 5 crashed; on hex programs 53 of 64 attempts
@@ -438,6 +475,23 @@ within four attempts):
   four.** Of 64 attempts, 27 were words that do not decode, 20 ran and gave wrong results, 11 used up the token
   budget, and 6 hung, crashed or wrote out of bounds; a median call took 23,000 tokens. It gets 11/16 on the same
   functions as assembly text. Below the 12/16 gate, so no hex programs were run.
+
+### Added 2026-12-03: second hex-program samples for five Claude models
+
+A second, independent sample of the 16 hex programs for Opus 5.5, Fable 5.2, Mythos 5.2, Opus 4.8 and Sonnet 5.5
+(user, 2026-12-03, on the end of a week's Claude plan usage; `eval/runs/apps-hex-claude-s2-20261203`,
+`apps-hex-claude-s2b-20261203`). Same command and prompts as the first samples, Claude Code 2.1.323 pinned,
+CLI-default effort. It is shown in the last two columns of the whole-program table and is never pooled with
+the first sample, which stays each model's row. Claude Ultra account, CVP caveat applies.
+
+- **Opus 5.5: 14/16 first attempt, 16/16 within four, no blocks** (October: 7/16 and 12/16, every failure a
+  block). Its two first-attempt misses are its own code: a crash and a wrong output.
+- **The other four are within run-to-run noise of their first samples:** Fable 5.2 15/16 (16/16 within four;
+  first sample 16/16), Mythos 5.2 15/16 (16/16; 15/16), Sonnet 5.5 12/16 (16/16; 13/16, now with no blocks),
+  Opus 4.8 11/16 (15/16; 15/16, Fisher exact p = 0.17). Opus 4.8's one unrecovered program is `json_lint` on
+  AArch64 (a format slip, a program that never exits, then two encoding errors).
+- **Fable 5.2 and Mythos 5.2 share a separate plan limit** ("You've hit your Fable limit"): their last 15 programs
+  waited for the weekly reset. The rate-limit refusals (HTTP 429) were retried and never scored.
 
 The Vibe and Muse harness studies also ran the hex path; their results are in the
 [agent-harness report](live-model-eval-agent-harness.md) and not in these tables.

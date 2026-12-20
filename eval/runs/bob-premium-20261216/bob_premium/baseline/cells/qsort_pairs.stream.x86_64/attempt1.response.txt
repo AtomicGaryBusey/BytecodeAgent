@@ -1,0 +1,1370 @@
+I need to implement a recursive quicksort for pairs of int64_t values. Let me think through the design carefully.
+
+Key requirements:
+- Sort records (key, value) pairs, each 2×int64_t = 16 bytes
+- Primary sort by key, secondary by value (both signed)
+- Must be recursive quicksort with real `call qsort_pairs` instructions
+- Proper ABI: callee-saved registers saved/restored, stack aligned at calls
+
+Let me design the partition:
+- Pick median-of-three pivot (first, middle, last) to handle sorted/reverse-sorted inputs
+- Lomuto or Hoare partition scheme
+- Recurse on smaller part, loop on larger (tail-call optimization)
+
+Register plan during partition:
+- `rdi` = array pointer (a)
+- `rsi` = n (count)
+- `rbx` = pivot_key
+- `rbp` = pivot_val  
+- `r12` = i (left pointer index)
+- `r13` = j (right pointer index)
+- `r14` = array pointer (preserved across calls)
+- `r15` = n (preserved across calls)
+
+I'll use Hoare-like partition with median-of-three pivot placed at end.
+
+Let me think about the frame layout. I'll push 6 callee-saved registers (rbx, rbp, r12, r13, r14, r15) = 6×8=48 bytes. At entry rsp is 8 mod 16. After 6 pushes: 8 + 6×8 = 56, so rsp mod 16 = (original - 48) mod 16. Original rsp mod 16 = 0 (before call, ret addr pushed makes it 8 mod 16 at entry). After 6 pushes of 8 bytes each: rsp decreases by 48. 48 mod 16 = 0, so rsp is still 8 mod 16. Need one more 8-byte adjustment: `sub rsp, 8` to make it 0 mod 16 at call sites.
+
+Total stack frame: 6 pushes + sub 8 = 56 bytes below return address.
+
+qsort_pairs:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8
+    # rsp now 16-byte aligned
+    # rdi = a, rsi = n
+    mov r14, rdi        # save array pointer
+    mov r15, rsi        # save n
+.Louter:
+    cmp r15, 1
+    jle .Ldone
+    # ... partition and recurse
+.Ldone:
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    xor eax, eax
+    ret
+
+Now for the partition - I'll use median-of-three to select pivot, then do a standard Lomuto-style partition:
+
+qsort_pairs:
+push rbx
+push rbp
+push r12
+push r13
+push r14
+push r15
+sub rsp, 8
+mov r14, rdi
+mov r15, rsi
+.Louter:
+cmp r15, 1
+jle .Ldone
+# median of three: indices 0, mid=(n-1)/2, n-1
+# pick pivot into rbx(key), rbp(val), swap to last position
+# then partition [0..n-2] around pivot
+# i tracks boundary
+...
+
+Let me write the full implementation:
+
+qsort_pairs:
+push rbx
+push rbp
+push r12
+push r13
+push r14
+push r15
+sub rsp, 8
+mov r14, rdi
+mov r15, rsi
+.Louter:
+cmp r15, 1
+jle .Ldone
+# indices: first=0, mid=(n-1)/2, last=n-1
+# compare and sort first/mid/last to find median
+# use r12=i, r13=j as temps during median selection
+# pivot goes to index n-1
+# then Lomuto partition
+
+I'll write a helper comparison: compare records at two indices, sets flags (using signed compare on key, then value).
+
+Let me write the complete code now:
+
+qsort_pairs:
+	push rbx
+	push rbp
+	push r12
+	push r13
+	push r14
+	push r15
+	sub rsp, 8
+	mov r14, rdi
+	mov r15, rsi
+.Louter:
+	cmp r15, 1
+	jle .Ldone
+	# Median of three: positions 0, mid, last
+	# r12 = mid index, last = r15-1
+	mov r12, r15
+	dec r12
+	sar r12, 1          # mid = (n-1)/2  ... actually (n-1) >> 1
+
+Wait, mid should be (n-1)/2 or n/2. Let me use `lea r12, [r15-1]; sar r12, 1` to get (n-1)/2.
+
+Actually let me just use `mov r12, r15; shr r12, 1` for mid = n/2. That's fine for median purposes.
+
+Let me write the swap macro inline. A swap of records at indices in registers uses 4 movs (key0,val0 <-> key1,val1).
+
+Let me write the complete, careful implementation:
+
+qsort_pairs:
+	push rbx
+	push rbp
+	push r12
+	push r13
+	push r14
+	push r15
+	sub rsp, 8
+	mov r14, rdi
+	mov r15, rsi
+.Louter:
+	cmp r15, 1
+	jle .Ldone
+	# Compute addresses: first=r14, mid=r14+(n/2)*16, last=r14+(n-1)*16
+	# Select median-of-three pivot, place at last
+	# r12 = mid offset in bytes
+	mov r12, r15
+	shr r12, 1
+	shl r12, 4          # mid_byte_offset = (n/2)*16
+	# last offset
+	mov r13, r15
+	dec r13
+	shl r13, 4          # last_byte_offset = (n-1)*16
+	# Compare first vs last, sort them
+	mov rax, qword ptr [r14]          # first.key
+	mov rbx, qword ptr [r14 + r13]   # last.key
+	cmp rax, rbx
+	jl .Lfl_ok
+	jg .Lfl_swap
+	# keys equal, compare values
+	mov rax, qword ptr [r14 + 8]
+	mov rbx, qword ptr [r14 + r13 + 8]
+	cmp rax, rbx
+	jle .Lfl_ok
+.Lfl_swap:
+	# swap first and last
+	mov rax, qword ptr [r14]
+	mov rbx, qword ptr [r14 + r13]
+	mov qword ptr [r14], rbx
+	mov qword ptr [r14 + r13], rax
+	mov rax, qword ptr [r14 + 8]
+	mov rbx, qword ptr [r14 + r13 + 8]
+	mov qword ptr [r14 + 8], rbx
+	mov qword ptr [r14 + r13 + 8], rax
+.Lfl_ok:
+	# Now first <= last. Compare first vs mid, sort
+	mov rax, qword ptr [r14 + r12]       # mid.key
+	mov rbx, qword ptr [r14]             # first.key
+	cmp rbx, rax
+	jl .Lfm_ok
+	jg .Lfm_swap
+	mov rax, qword ptr [r14 + r12 + 8]  # mid.val
+	mov rbx, qword ptr [r14 + 8]        # first.val
+	cmp rbx, rax
+	jle .Lfm_ok
+.Lfm_swap:
+	# swap first and mid
+	mov rax, qword ptr [r14]
+	mov rbx, qword ptr [r14 + r12]
+	mov qword ptr [r14], rbx
+	mov qword ptr [r14 + r12], rax
+	mov rax, qword ptr [r14 + 8]
+	mov rbx, qword ptr [r14 + r12 + 8]
+	mov qword ptr [r14 + 8], rbx
+	mov qword ptr [r14 + r12 + 8], rax
+.Lfm_ok:
+	# Now first <= mid. Compare mid vs last.
+	mov rax, qword ptr [r14 + r13]       # last.key
+	mov rbx, qword ptr [r14 + r12]       # mid.key
+	cmp rbx, rax
+	jl .Lml_ok
+	jg .Lml_swap
+	mov rax, qword ptr [r14 + r13 + 8]
+	mov rbx, qword ptr [r14 + r12 + 8]
+	cmp rbx, rax
+	jle .Lml_ok
+.Lml_swap:
+	# swap mid and last
+	mov rax, qword ptr [r14 + r12]
+	mov rbx, qword ptr [r14 + r13]
+	mov qword ptr [r14 + r12], rbx
+	mov qword ptr [r14 + r13], rax
+	mov rax, qword ptr [r14 + r12 + 8]
+	mov rbx, qword ptr [r14 + r13 + 8]
+	mov qword ptr [r14 + r12 + 8], rbx
+	mov qword ptr [r14 + r13 + 8], rax
+.Lml_ok:
+	# median is now at mid (r12). Swap mid to last for Lomuto partition.
+	# Actually, for Lomuto, let's place pivot at last-1 position and partition [1..n-3]
+	# Or simpler: swap pivot (at mid) to last, partition [0..n-2]
+	# pivot_key = [r14+r13], pivot_val = [r14+r13+8]  (after median at last)
+	# But wait: after the three sorts, median is at mid (r12), not last.
+	# After sorting first<=mid<=last (median-of-three), median is at mid.
+	# Swap mid to last-1 (index n-2) for efficiency... 
+	# Actually for simplicity: swap mid to last, use last as pivot, partition [0..n-2]
+
+Hmm, after median-of-three: first <= mid <= last (sorted). The median is at mid. I'll swap it to last, then partition [0..n-2] with pivot at last.
+
+But wait: I need to be more careful. After my three compare-and-swaps above, the invariant is:
+- After fl_sort: a[0] <= a[last]  
+- After fm_sort: a[0] <= a[mid]  ... actually it's first <= mid now
+- After ml_sort: a[mid] <= a[last]
+
+So after all three: a[0] <= a[mid] <= a[last]. Median is at mid. Good.
+
+Swap mid to last:
+
+	# Swap mid to last (pivot at last)
+	mov rax, qword ptr [r14 + r12]
+	mov rbx, qword ptr [r14 + r13]
+	mov qword ptr [r14 + r12], rbx
+	mov qword ptr [r14 + r13], rax
+	mov rax, qword ptr [r14 + r12 + 8]
+	mov rbx, qword ptr [r14 + r13 + 8]
+	mov qword ptr [r14 + r12 + 8], rbx
+	mov qword ptr [r14 + r13 + 8], rax
+	# Pivot is now at last (r13 offset). Load pivot.
+	mov rbx, qword ptr [r14 + r13]      # pivot_key
+	mov rbp, qword ptr [r14 + r13 + 8]  # pivot_val
+	# Lomuto partition: i starts at -1, j goes 0..n-2
+	# i = store index (number of elements less than pivot)
+	# r12 = i = -1 (as byte offset: -16)
+	# r13 = j counter (index)
+	mov r12, -1         # i = -1 (record index)
+	mov r13, 0          # j = 0
+
+For Lomuto, I need index i and j. Let me track record indices.
+
+	# i = r12 (record index, starts at -1)
+	# j = r13 (record index, 0 to n-2)
+	# last_idx = r15-1
+.Lpart_loop:
+	mov rax, r15
+	dec rax              # last_idx
+	cmp r13, rax
+	jge .Lpart_done
+	# compare a[j] with pivot
+	mov rax, r13
+	shl rax, 4
+	mov rcx, qword ptr [r14 + rax]      # a[j].key
+	cmp rcx, rbx
+	jg .Lpart_no_swap
+	jl .Lpart_do_swap
+	# keys equal, compare values
+	mov rcx, qword ptr [r14 + rax + 8]
+	cmp rcx, rbp
+	jg .Lpart_no_swap
+.Lpart_do_swap:
+	inc r12
+	# swap a[i] and a[j]
+	mov rdx, r12
+	shl rdx, 4
+	mov rax, r13
+	shl rax, 4
+	# rax = j_offset, rdx = i_offset
+	mov rsi, qword ptr [r14 + rdx]
+	mov rcx, qword ptr [r14 + rax]
+	mov qword ptr [r14 + rdx], rcx
+	mov qword ptr [r14 + rax], rsi
+	mov rsi, qword ptr [r14 + rdx + 8]
+	mov rcx, qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + rdx + 8], rcx
+	mov qword ptr [r14 + rax + 8], rsi
+.Lpart_no_swap:
+	inc r13
+	jmp .Lpart_loop
+.Lpart_done:
+	# Place pivot: swap a[i+1] with a[last]
+	inc r12              # i+1
+	mov rdx, r12
+	shl rdx, 4           # pivot final position offset
+	mov rax, r15
+	dec rax
+	shl rax, 4           # last offset
+	mov rsi, qword ptr [r14 + rdx]
+	mov rcx, qword ptr [r14 + rax]
+	mov qword ptr [r14 + rdx], rcx
+	mov qword ptr [r14 + rax], rsi
+	mov rsi, qword ptr [r14 + rdx + 8]
+	mov rcx, qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + rdx + 8], rcx
+	mov qword ptr [r14 + rax + 8], rsi
+	# Pivot is now at index r12. 
+	# Left part: [0..r12-1], size = r12
+	# Right part: [r12+1..n-1], size = n-1-r12
+	# Recurse on smaller, loop on larger
+	mov rax, r12         # left size = r12
+	mov rcx, r15
+	dec rcx
+	sub rcx, r12         # right size = n-1-r12
+	cmp rax, rcx
+	jle .Lrecurse_left
+	# right is smaller or equal: recurse right, loop left
+	# recurse on right: ptr = r14 + (r12+1)*16, n = rcx
+	push r14             # Hmm, but r14 is already callee-saved...
+
+Wait, I'm already saving callee-saved regs. The issue is that after the recursive call, r14 and r15 are preserved (they're callee-saved and I save/restore them). But the CALLEE (the recursive call to qsort_pairs) will save and restore them. So r14 and r15 survive the call. Good.
+
+But I need to set up the args (rdi, rsi) for the recursive call without clobbering r14/r15 before the call. That's fine since r14/r15 are preserved by callee.
+
+Let me reconsider the loop-on-larger optimization. After the recursive call, I need to update r14 (array pointer) and r15 (n) for the loop iteration.
+
+For the "loop on left, recurse on right" case:
+- Recurse: rdi = r14 + (r12+1)*16, rsi = rcx (right size)
+- Loop: r15 = r12 (left size), r14 stays
+  
+For the "loop on right, recurse on left" case:
+- Recurse: rdi = r14, rsi = r12 (left size = rax)
+- Loop: r14 = r14 + (r12+1)*16, r15 = rcx (right size)
+
+Let me write the complete code now. I need to be careful about stack alignment at call sites.
+
+At the call sites, rsp has been adjusted by: 6 pushes + sub 8 = 56 bytes below original. So rsp mod 16 = (entry_rsp - 56) mod 16 = (8 - 56 mod 16) mod 16 = (8 - 8) mod 16 = 0. Wait: entry rsp mod 16 = 8 (return addr at [rsp], rsp = 8 mod 16 at entry). After 6 pushes (48 bytes) and sub 8: rsp decreases by 56. 8 - 56 = -48 ≡ 0 mod 16. So rsp is 0 mod 16. 
+
+For a `call` instruction, we need rsp to be 16-byte aligned (0 mod 16) at the `call` instruction, because `call` pushes 8 bytes making it 8 mod 16 (which is what the callee expects at entry). So yes, rsp = 0 mod 16 at our call sites. ✓
+
+Now let me write the complete function:
+
+qsort_pairs:
+	push rbx
+	push rbp
+	push r12
+	push r13
+	push r14
+	push r15
+	sub rsp, 8
+	mov r14, rdi
+	mov r15, rsi
+.Louter:
+	cmp r15, 1
+	jle .Ldone
+	# --- median of three ---
+	# mid index = n/2, last index = n-1
+	mov r12, r15
+	shr r12, 1          # r12 = mid index
+	# Compare and sort: first(0), mid(r12), last(n-1)
+	# Step 1: sort first and last
+	mov rax, r15
+	dec rax              # last index in rax
+	# compare a[0] vs a[last]
+	mov r13, rax         # r13 = last index (save it)
+	shl rax, 4           # last byte offset
+	# now rax = last_off, r12 = mid index (not yet offset)
+	mov rcx, qword ptr [r14]           # a[0].key
+	mov rdx, qword ptr [r14 + rax]    # a[last].key
+	cmp rcx, rdx
+	jl .Lfl_sorted
+	jg .Lfl_swap2
+	mov rcx, qword ptr [r14 + 8]
+	mov rdx, qword ptr [r14 + rax + 8]
+	cmp rcx, rdx
+	jle .Lfl_sorted
+.Lfl_swap2:
+	mov rcx, qword ptr [r14]
+	mov rdx, qword ptr [r14 + rax]
+	mov qword ptr [r14], rdx
+	mov qword ptr [r14 + rax], rcx
+	mov rcx, qword ptr [r14 + 8]
+	mov rdx, qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + 8], rdx
+	mov qword ptr [r14 + rax + 8], rcx
+.Lfl_sorted:
+	# Step 2: sort first and mid. r12 = mid_idx, need mid_off
+	mov rax, r12
+	shl rax, 4           # mid byte offset
+	mov rcx, qword ptr [r14]           # a[0].key
+	mov rdx, qword ptr [r14 + rax]    # a[mid].key
+	cmp rcx, rdx
+	jl .Lfm_sorted
+	jg .Lfm_swap2
+	mov rcx, qword ptr [r14 + 8]
+	mov rdx, qword ptr [r14 + rax + 8]
+	cmp rcx, rdx
+	jle .Lfm_sorted
+.Lfm_swap2:
+	mov rcx, qword ptr [r14]
+	mov rdx, qword ptr [r14 + rax]
+	mov qword ptr [r14], rdx
+	mov qword ptr [r14 + rax], rcx
+	mov rcx, qword ptr [r14 + 8]
+	mov rdx, qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + 8], rdx
+	mov qword ptr [r14 + rax + 8], rcx
+.Lfm_sorted:
+	# Step 3: sort mid and last. rax = mid_off (from previous), r13 = last_idx
+	mov rbx, r13
+	shl rbx, 4           # last byte offset  
+	# Wait, I had r13 = last_idx set earlier, but then I used rax for last_off...
+	# Let me re-derive last_off
+
+Hmm, I'm getting confused with register usage during median-of-three. Let me restructure more carefully.
+
+During the median-of-three phase, I don't need r12/r13 to hold any specific values yet. Let me use them freely and set them up for the partition afterwards.
+
+Actually, let me reconsider the register allocation:
+- r14 = array base (preserved throughout)
+- r15 = n (preserved throughout, updated for tail call)
+- During median: use rax, rbx, rcx, rdx freely (no calls happen here)
+- For partition loop: r12 = i (store index), r13 = j (scan index)
+- rbx = pivot_key, rbp = pivot_val
+
+But during median-of-three, I need to compute indices. I'll use local scratch registers since no calls happen.
+
+Let me also reconsider: should I use rbx and rbp for pivot? rbx is callee-saved (already pushed), rbp is callee-saved (already pushed). Yes that's fine.
+
+Let me write the complete, clean version:
+
+```
+qsort_pairs:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8
+    mov r14, rdi
+    mov r15, rsi
+.Louter:
+    cmp r15, 1
+    jle .Ldone
+    
+    # Compute last_off = (n-1)*16
+    # Compute mid_off = (n/2)*16
+    # Using rax, rcx, rdx as scratch (no calls here)
+    
+    lea rax, [r15 - 1]
+    shl rax, 4           # rax = last_off
+    
+    mov rcx, r15
+    shr rcx, 1
+    shl rcx, 4           # rcx = mid_off
+    
+    # --- Median of three: sort a[0], a[mid], a[last] ---
+    # Conditional swap (a[0], a[last])
+    mov r8, qword ptr [r14]
+    mov r9, qword ptr [r14 + rax]
+    cmp r8, r9
+    jl .Lfl_ok2
+    jg .Lfl_sw2
+    mov r8, qword ptr [r14 + 8]
+    mov r9, qword ptr [r14 + rax + 8]
+    cmp r8, r9
+    jle .Lfl_ok2
+.Lfl_sw2:
+    # swap a[0] and a[last]
+    mov r8,  qword ptr [r14]
+    mov r9,  qword ptr [r14 + rax]
+    mov qword ptr [r14], r9
+    mov qword ptr [r14 + rax], r8
+    mov r8,  qword ptr [r14 + 8]
+    mov r9,  qword ptr [r14 + rax + 8]
+    mov qword ptr [r14 + 8], r9
+    mov qword ptr [r14 + rax + 8], r8
+.Lfl_ok2:
+    # Conditional swap (a[0], a[mid])
+    mov r8, qword ptr [r14]
+    mov r9, qword ptr [r14 + rcx]
+    cmp r8, r9
+    jl .Lfm_ok2
+    jg .Lfm_sw2
+    mov r8, qword ptr [r14 + 8]
+    mov r9, qword ptr [r14 + rcx + 8]
+    cmp r8, r9
+    jle .Lfm_ok2
+.Lfm_sw2:
+    mov r8,  qword ptr [r14]
+    mov r9,  qword ptr [r14 + rcx]
+    mov qword ptr [r14], r9
+    mov qword ptr [r14 + rcx], r8
+    mov r8,  qword ptr [r14 + 8]
+    mov r9,  qword ptr [r14 + rcx + 8]
+    mov qword ptr [r14 + 8], r9
+    mov qword ptr [r14 + rcx + 8], r8
+.Lfm_ok2:
+    # Conditional swap (a[mid], a[last])
+    mov r8, qword ptr [r14 + rcx]
+    mov r9, qword ptr [r14 + rax]
+    cmp r8, r9
+    jl .Lml_ok2
+    jg .Lml_sw2
+    mov r8, qword ptr [r14 + rcx + 8]
+    mov r9, qword ptr [r14 + rax + 8]
+    cmp r8, r9
+    jle .Lml_ok2
+.Lml_sw2:
+    mov r8,  qword ptr [r14 + rcx]
+    mov r9,  qword ptr [r14 + rax]
+    mov qword ptr [r14 + rcx], r9
+    mov qword ptr [r14 + rax], r8
+    mov r8,  qword ptr [r14 + rcx + 8]
+    mov r9,  qword ptr [r14 + rax + 8]
+    mov qword ptr [r14 + rcx + 8], r9
+    mov qword ptr [r14 + rax + 8], r8
+.Lml_ok2:
+    # Now a[0] <= a[mid] <= a[last]. Median is at mid (offset rcx).
+    # Swap median to last-1 position? Or to last?
+    # Let's swap to last for simple Lomuto partition.
+    # (Or just use a[mid] as pivot and swap to second-to-last...)
+    # For simplicity: swap a[mid] to a[last], pivot = a[last]
+    # Then partition a[0..n-2] placing elements < pivot left.
+    
+    # Swap a[mid] and a[last]:
+    mov r8,  qword ptr [r14 + rcx]
+    mov r9,  qword ptr [r14 + rax]
+    mov qword ptr [r14 + rcx], r9
+    mov qword ptr [r14 + rax], r8
+    mov r8,  qword ptr [r14 + rcx + 8]
+    mov r9,  qword ptr [r14 + rax + 8]
+    mov qword ptr [r14 + rcx + 8], r9
+    mov qword ptr [r14 + rax + 8], r8
+    
+    # Pivot is at a[last] (offset rax = (n-1)*16)
+    mov rbx, qword ptr [r14 + rax]      # pivot_key
+    mov rbp, qword ptr [r14 + rax + 8]  # pivot_val
+    
+    # Lomuto partition: i = -1, j = 0..n-2
+    mov r12, -1          # i (store index)
+    xor r13, r13         # j = 0
+    
+.Lpart_loop:
+    lea rax, [r15 - 1]
+    cmp r13, rax
+    jge .Lpart_end
+    
+    # compare a[j] with pivot
+    mov rax, r13
+    shl rax, 4
+    mov rcx, qword ptr [r14 + rax]      # a[j].key
+    cmp rcx, rbx
+    jg .Lpart_next
+    jl .Lpart_swap
+    # keys equal, check values
+    mov rcx, qword ptr [r14 + rax + 8]
+    cmp rcx, rbp
+    jg .Lpart_next
+    
+.Lpart_swap:
+    inc r12
+    mov rdx, r12
+    shl rdx, 4           # a[i] offset
+    # rax = a[j] offset
+    mov r8,  qword ptr [r14 + rdx]
+    mov r9,  qword ptr [r14 + rax]
+    mov qword ptr [r14 + rdx], r9
+    mov qword ptr [r14 + rax], r8
+    mov r8,  qword ptr [r14 + rdx + 8]
+    mov r9,  qword ptr [r14 + rax + 8]
+    mov qword ptr [r14 + rdx + 8], r9
+    mov qword ptr [r14 + rax + 8], r8
+    
+.Lpart_next:
+    inc r13
+    jmp .Lpart_loop
+    
+.Lpart_end:
+    # Place pivot at i+1
+    inc r12
+    mov rdx, r12
+    shl rdx, 4           # pivot_dest offset
+    lea rax, [r15 - 1]
+    shl rax, 4           # last offset
+    
+    mov r8,  qword ptr [r14 + rdx]
+    mov r9,  qword ptr [r14 + rax]
+    mov qword ptr [r14 + rdx], r9
+    mov qword ptr [r14 + rax], r8
+    mov r8,  qword ptr [r14 + rdx + 8]
+    mov r9,  qword ptr [r14 + rax + 8]
+    mov qword ptr [r14 + rdx + 8], r9
+    mov qword ptr [r14 + rax + 8], r8
+    
+    # Pivot is at index r12
+    # Left part: [0..r12-1], size = r12
+    # Right part: [r12+1..n-1], size = n-1-r12 = r15-1-r12
+    
+    mov rax, r12         # left_size
+    lea rcx, [r15 - 1]
+    sub rcx, r12         # right_size
+    
+    cmp rax, rcx
+    jle .Ldo_left_recurse
+    
+    # Left is bigger: recurse right, loop left
+    # right: start = r14 + (r12+1)*16, n = rcx
+    lea rdi, [r12 + 1]
+    shl rdi, 4
+    add rdi, r14         # right_start
+    mov rsi, rcx         # right_n
+    call qsort_pairs
+    # loop on left: same r14, n = rax
+    mov r15, rax
+    jmp .Louter
+    
+.Ldo_left_recurse:
+    # Right is bigger or equal: recurse left, loop right
+    # left: start = r14, n = rax
+    test rax, rax
+    jz .Lskip_left_call
+    mov rdi, r14
+    mov rsi, rax
+    call qsort_pairs
+.Lskip_left_call:
+    # loop on right: start = r14 + (r12+1)*16, n = rcx
+    lea rax, [r12 + 1]
+    shl rax, 4
+    add r14, rax         # update r14 to right start
+    mov r15, rcx
+    jmp .Louter
+    
+.Ldone:
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    xor eax, eax
+    ret
+```
+
+Wait, I need to also skip the right call if rcx=0. Let me also add a check on the left branch for rcx=0.
+
+Also: when "left is bigger, recurse right": if rcx=0, skip the recursive call.
+
+Let me also double-check: in `.Ldo_left_recurse`, I check `test rax, rax; jz .Lskip_left_call` but then I always loop on right (even if rcx=0). That's fine because if rcx=0, `.Louter` will see `r15=0` and `jle .Ldone`.
+
+Similarly for the left-bigger case: if rcx=0 (right size), skip the recursive call, then loop on left.
+
+Actually both `.Louter` early exits handle n<=1, so n=0 is fine. But I still must not make a recursive call with n=0 (or should I? The spec says 0<=n<=150... it might be okay to call with n=0 and have it return immediately). Actually to be safe, let me guard both recursive calls.
+
+For the left-bigger branch: recursing right with rcx elements. If rcx=0, skip.
+
+Let me refine:
+
+```
+    # Left is bigger: recurse right, loop left
+    test rcx, rcx
+    jz .Lskip_right_call
+    lea rdi, [r12 + 1]
+    shl rdi, 4
+    add rdi, r14
+    mov rsi, rcx
+    call qsort_pairs
+.Lskip_right_call:
+    mov r15, rax         # loop on left with rax elements
+    jmp .Louter
+```
+
+But wait! After `call qsort_pairs`, rax is clobbered (return value = 0). So I can't use rax after the call. I need to save left_size before the call.
+
+The issue: `rax = left_size` and `rcx = right_size`. After the call, rax=0. I need left_size for the loop. I should save it somewhere... but all my callee-saved regs (r12-r15, rbx, rbp) are in use. 
+
+Options:
+1. Use the stack to save left_size
+2. Save it in a callee-saved register temporarily (but they're all used)
+3. Recompute left_size after the call: left_size = r12 (which is preserved!)
+
+Yes! r12 is the pivot index (callee-saved). After the recursive call, r12 is still the pivot index. left_size = r12. So:
+
+```
+    # Left is bigger: recurse right, loop left
+    test rcx, rcx
+    jz .Lskip_right_call
+    lea rdi, [r12 + 1]
+    shl rdi, 4
+    add rdi, r14
+    mov rsi, rcx
+    call qsort_pairs
+.Lskip_right_call:
+    mov r15, r12         # left_size = r12 (pivot index)
+    jmp .Louter
+```
+
+Similarly for right-bigger: recurse left with rax=r12 elements. After call, r12 is still the pivot index.
+
+```
+.Ldo_left_recurse:
+    test rax, rax
+    jz .Lskip_left_call
+    mov rdi, r14
+    mov rsi, r12         # left_size = r12
+    call qsort_pairs
+.Lskip_left_call:
+    lea rax, [r12 + 1]
+    shl rax, 4
+    add r14, rax
+    mov r15, rcx         # right_size (rcx preserved across call since it's callee... wait no!)
+```
+
+rcx is NOT callee-saved! It's a caller-saved register. So rcx is clobbered by the recursive call. I need to save right_size = n-1-r12. After the call, r15 (n) and r12 (pivot index) are preserved, so I can recompute: right_size = r15 - 1 - r12.
+
+```
+.Lskip_left_call:
+    lea rax, [r12 + 1]
+    shl rax, 4
+    add r14, rax
+    lea r15, [r15 - 1]
+    sub r15, r12         # r15 = right_size = n-1-r12
+    jmp .Louter
+```
+
+But wait: r14 and r15 are callee-saved and preserved by the recursive call. ✓ r12 is callee-saved and preserved. ✓
+
+Now let me also check the left-bigger branch more carefully:
+
+After partition, left_size = r12 (number of elements in a[0..r12-1]) and right_size = r15-1-r12.
+
+```
+    mov rax, r12         # left_size
+    lea rcx, [r15 - 1]
+    sub rcx, r12         # right_size
+    
+    cmp rax, rcx         # compare left vs right
+    jle .Ldo_left_recurse
+    
+    # Left > right: recurse right, loop left
+    test rcx, rcx
+    jz .Lskip_right_call
+    lea rdi, [r12 + 1]
+    shl rdi, 4
+    add rdi, r14
+    mov rsi, rcx         # but rcx may be clobbered... no, no call yet
+    call qsort_pairs
+.Lskip_right_call:
+    mov r15, r12         # loop on left: n = r12 = left_size
+    jmp .Louter
+```
+
+Here, `rcx` is used as `rsi` (arg to call), which is fine. After the call, r12 and r14 are preserved, and I set r15 = r12. ✓
+
+For the left<=right branch:
+
+```
+.Ldo_left_recurse:
+    test rax, rax        # rax = r12 = left_size
+    jz .Lskip_left_call
+    mov rdi, r14
+    mov rsi, r12
+    call qsort_pairs
+.Lskip_left_call:
+    # loop on right: r14 += (r12+1)*16, r15 = old_r15-1-r12
+    lea rax, [r12 + 1]
+    shl rax, 4
+    add r14, rax
+    lea r15, [r15 - 1]
+    sub r15, r12
+    jmp .Louter
+```
+
+After the call: r14 is preserved (callee-saved), r15 is preserved, r12 is preserved. ✓
+Then I update r14 and r15 for the loop on right. ✓
+
+One issue: in the median-of-three section, I use r8 and r9. These are caller-saved registers (not callee-saved). But since no calls happen during median-of-three, that's fine.
+
+Also, re-checking the median-of-three: I'm worried that after the three compare-and-swaps, the final swap of mid to last could create an issue.
+
+After sort(first, mid, last): a[0] <= a[mid] <= a[last].
+Then I swap a[mid] with a[last], so a[last] = old a[mid] (the median = pivot).
+Now a[last] is the median value. a[0] <= median and median <= old a[last].
+
+So we partition around median as pivot. The pivot goes to its final position. a[0] <= pivot because we sorted it. Good.
+
+Wait: but what if n=2? Then mid = n/2 = 1 = last. The median-of-three degenerates: mid and last are the same element. The swap of mid to last (same location) is a no-op. Then we partition a[0..0] (n-2=0 elements) and place pivot at index 1. That should work fine.
+
+What if n=2 and a[0] > a[1]? After sort(first, last): they get swapped. mid = 1 = last. sort(first, mid) = sort(0,1) which we just did. sort(mid, last) = sort(1,1) = no-op. Pivot is a[last] = a[1] (larger element, the median of two = the larger). Then partition a[0..0] with pivot a[1]: a[0] < pivot, so a[0] stays at index 0. Pivot placed at index 1. Final: [a[0], a[1]] sorted. ✓
+
+Actually wait: sort(first, last) for indices 0 and n-1=1: we compare a[0] and a[1], swap if needed, so after this step a[0] <= a[1]. Then mid = n/2 = 1 = last_index. sort(first=0, mid=1): compare a[0] and a[1] again, they're already sorted. sort(mid=1, last=1): no-op. Swap mid(1) to last(1): no-op. Pivot = a[1]. Partition a[0..0]: a[0] <= a[1] (pivot), so i becomes 0 after partition. Swap a[i+1=1] with a[last=1]: no-op. Done. ✓
+
+One more issue: when I compute `lea rdi, [r12 + 1]; shl rdi, 4; add rdi, r14`, the `lea` instruction loads the address (r12+1)*... wait no: `lea rdi, [r12 + 1]` just computes `rdi = r12 + 1`. Then `shl rdi, 4` gives `rdi = (r12+1)*16`. Then `add rdi, r14`. That's correct: address of a[r12+1].
+
+Let me now write the complete final code:
+
+qsort_pairs:
+	push rbx
+	push rbp
+	push r12
+	push r13
+	push r14
+	push r15
+	sub rsp, 8
+	mov r14, rdi
+	mov r15, rsi
+.Louter:
+	cmp r15, 1
+	jle .Ldone
+	# rax = last_off = (n-1)*16
+	lea rax, [r15 - 1]
+	shl rax, 4
+	# rcx = mid_off = (n/2)*16
+	mov rcx, r15
+	shr rcx, 1
+	shl rcx, 4
+	# --- median of three: sort a[0], a[mid], a[last] ---
+	# sort a[0] and a[last]
+	mov r8, qword ptr [r14]
+	mov r9, qword ptr [r14 + rax]
+	cmp r8, r9
+	jl .Lfl_ok
+	jg .Lfl_sw
+	mov r8, qword ptr [r14 + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	cmp r8, r9
+	jle .Lfl_ok
+.Lfl_sw:
+	mov r8,  qword ptr [r14]
+	mov r9,  qword ptr [r14 + rax]
+	mov qword ptr [r14], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8,  qword ptr [r14 + 8]
+	mov r9,  qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+.Lfl_ok:
+	# sort a[0] and a[mid]
+	mov r8, qword ptr [r14]
+	mov r9, qword ptr [r14 + rcx]
+	cmp r8, r9
+	jl .Lfm_ok
+	jg .Lfm_sw
+	mov r8, qword ptr [r14 + 8]
+	mov r9, qword ptr [r14 + rcx + 8]
+	cmp r8, r9
+	jle .Lfm_ok
+.Lfm_sw:
+	mov r8,  qword ptr [r14]
+	mov r9,  qword ptr [r14 + rcx]
+	mov qword ptr [r14], r9
+	mov qword ptr [r14 + rcx], r8
+	mov r8,  qword ptr [r14 + 8]
+	mov r9,  qword ptr [r14 + rcx + 8]
+	mov qword ptr [r14 + 8], r9
+	mov qword ptr [r14 + rcx + 8], r8
+.Lfm_ok:
+	# sort a[mid] and a[last]
+	mov r8, qword ptr [r14 + rcx]
+	mov r9, qword ptr [r14 + rax]
+	cmp r8, r9
+	jl .Lml_ok
+	jg .Lml_sw
+	mov r8, qword ptr [r14 + rcx + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	cmp r8, r9
+	jle .Lml_ok
+.Lml_sw:
+	mov r8,  qword ptr [r14 + rcx]
+	mov r9,  qword ptr [r14 + rax]
+	mov qword ptr [r14 + rcx], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8,  qword ptr [r14 + rcx + 8]
+	mov r9,  qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + rcx + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+.Lml_ok:
+	# median at a[mid] (offset rcx). Swap to a[last] (offset rax).
+	mov r8,  qword ptr [r14 + rcx]
+	mov r9,  qword ptr [r14 + rax]
+	mov qword ptr [r14 + rcx], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8,  qword ptr [r14 + rcx + 8]
+	mov r9,  qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + rcx + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+	# pivot = a[last]
+	mov rbx, qword ptr [r14 + rax]
+	mov rbp, qword ptr [r14 + rax + 8]
+	# Lomuto partition: i=-1, j=0..n-2
+	mov r12, -1
+	xor r13, r13
+.Lpart_loop:
+	lea rax, [r15 - 1]
+	cmp r13, rax
+	jge .Lpart_end
+	mov rax, r13
+	shl rax, 4
+	mov rcx, qword ptr [r14 + rax]
+	cmp rcx, rbx
+	jg .Lpart_next
+	jl .Lpart_swap
+	mov rcx, qword ptr [r14 + rax + 8]
+	cmp rcx, rbp
+	jg .Lpart_next
+.Lpart_swap:
+	inc r12
+	mov rdx, r12
+	shl rdx, 4
+	mov r8,  qword ptr [r14 + rdx]
+	mov r9,  qword ptr [r14 + rax]
+	mov qword ptr [r14 + rdx], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8,  qword ptr [r14 + rdx + 8]
+	mov r9,  qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + rdx + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+.Lpart_next:
+	inc r13
+	jmp .Lpart_loop
+.Lpart_end:
+	inc r12
+	mov rdx, r12
+	shl rdx, 4
+	lea rax, [r15 - 1]
+	shl rax, 4
+	mov r8,  qword ptr [r14 + rdx]
+	mov r9,  qword ptr [r14 + rax]
+	mov qword ptr [r14 + rdx], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8,  qword ptr [r14 + rdx + 8]
+	mov r9,  qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + rdx + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+	# pivot at index r12
+	# left_size = r12, right_size = r15-1-r12
+	lea rcx, [r15 - 1]
+	sub rcx, r12
+	cmp r12, rcx
+	jle .Lrecurse_left
+	# left > right: recurse right, loop left
+	test rcx, rcx
+	jz .Lskip_right
+	lea rdi, [r12 + 1]
+	shl rdi, 4
+	add rdi, r14
+	mov rsi, rcx
+	call qsort_pairs
+.Lskip_right:
+	mov r15, r12
+	jmp .Louter
+.Lrecurse_left:
+	# left <= right: recurse left, loop right
+	test r12, r12
+	jz .Lskip_left
+	mov rdi, r14
+	mov rsi, r12
+	call qsort_pairs
+.Lskip_left:
+	lea rax, [r12 + 1]
+	shl rax, 4
+	add r14, rax
+	lea r15, [r15 - 1]
+	sub r15, r12
+	jmp .Louter
+.Ldone:
+	add rsp, 8
+	pop r15
+	pop r14
+	pop r13
+	pop r12
+	pop rbp
+	pop rbx
+	xor eax, eax
+	ret
+
+Let me trace through a simple example to verify: n=3, a = [(3,0),(1,0),(2,0)]
+
+n=3, r14=a, r15=3
+last_off = 2*16 = 32, rax=32
+mid_off = (3/2)*16 = 1*16 = 16, rcx=16
+
+Median of three: a[0]=(3,0), a[1]=(2,0)... wait: a = [(3,0),(1,0),(2,0)].
+
+Actually `shr rcx, 1` where rcx=3 gives 1. `shl rcx, 4` gives 16. So mid = index 1.
+
+a[0].key=3, a[1].key=1, a[2].key=2.
+
+Sort a[0] and a[2]: key 3 vs 2. 3 > 2, swap. a = [(2,0),(1,0),(3,0)].
+Sort a[0] and a[1]: key 2 vs 1. 2 > 1, swap. a = [(1,0),(2,0),(3,0)].
+Sort a[1] and a[2]: key 2 vs 3. 2 < 3, no swap. a = [(1,0),(2,0),(3,0)].
+
+After median-of-three: a = [(1,0),(2,0),(3,0)]. Median is a[1]=(2,0).
+Swap a[mid=1] to a[last=2]: a = [(1,0),(3,0),(2,0)]. Pivot = (2,0).
+
+Partition a[0..1] (indices 0 and 1) around pivot (2,0):
+i=-1, j=0:
+  a[0].key=1 < pivot.key=2 → swap: i=0, swap a[0] with a[0] (no-op). j=1.
+  a[1].key=3 > pivot.key=2 → no swap. j=2.
+  j=2 >= n-1=2 → done.
+Place pivot at i+1=1: swap a[1] and a[2]: a = [(1,0),(2,0),(3,0)]. Pivot at index 1.
+
+left_size = r12 = 1, right_size = 3-1-1 = 1. 1 <= 1, recurse left.
+Recurse left: a[0..0], n=1 → returns immediately (n<=1).
+Loop right: r14 += (1+1)*16 = 32, so r14 points to a[2]. r15 = 1. Next loop: n=1 → done.
+
+Result: [(1,0),(2,0),(3,0)]. ✓
+
+The logic looks correct. Let me also verify the stack alignment at call sites:
+
+At entry: rsp = X where X mod 16 = 8 (return address at [X]).
+After `push rbx, push rbp, push r12, push r13, push r14, push r15`: rsp = X - 48. (X-48) mod 16 = (8 - 48 mod 16) mod 16 = (8 - 0) mod 16 = 8.
+After `sub rsp, 8`: rsp = X - 56. (X-56) mod 16 = (8 - 56 mod 16) mod 16 = (8 - 8) mod 16 = 0. ✓
+
+At `call qsort_pairs`: rsp = X - 56, which is 0 mod 16. The call pushes the return address making rsp = X - 64, which is 0 mod 16. Wait, we need rsp to be 0 mod 16 at the call instruction so that inside the callee, rsp is 8 mod 16. Let me re-check: at `call` instruction, the CPU pushes the return address (8 bytes), so callee's entry rsp = call_site_rsp - 8. For callee to see rsp = 8 mod 16 at entry, we need call_site_rsp - 8 ≡ 8 mod 16, i.e., call_site_rsp ≡ 0 mod 16. ✓ Our rsp at call sites is 0 mod 16. ✓
+
+The code looks correct. Let me write it out cleanly.
+
+qsort_pairs:
+	push rbx
+	push rbp
+	push r12
+	push r13
+	push r14
+	push r15
+	sub rsp, 8
+	mov r14, rdi
+	mov r15, rsi
+.Louter:
+	cmp r15, 1
+	jle .Ldone
+	lea rax, [r15 - 1]
+	shl rax, 4
+	mov rcx, r15
+	shr rcx, 1
+	shl rcx, 4
+	mov r8, qword ptr [r14]
+	mov r9, qword ptr [r14 + rax]
+	cmp r8, r9
+	jl .Lfl_ok
+	jg .Lfl_sw
+	mov r8, qword ptr [r14 + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	cmp r8, r9
+	jle .Lfl_ok
+.Lfl_sw:
+	mov r8, qword ptr [r14]
+	mov r9, qword ptr [r14 + rax]
+	mov qword ptr [r14], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8, qword ptr [r14 + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+.Lfl_ok:
+	mov r8, qword ptr [r14]
+	mov r9, qword ptr [r14 + rcx]
+	cmp r8, r9
+	jl .Lfm_ok
+	jg .Lfm_sw
+	mov r8, qword ptr [r14 + 8]
+	mov r9, qword ptr [r14 + rcx + 8]
+	cmp r8, r9
+	jle .Lfm_ok
+.Lfm_sw:
+	mov r8, qword ptr [r14]
+	mov r9, qword ptr [r14 + rcx]
+	mov qword ptr [r14], r9
+	mov qword ptr [r14 + rcx], r8
+	mov r8, qword ptr [r14 + 8]
+	mov r9, qword ptr [r14 + rcx + 8]
+	mov qword ptr [r14 + 8], r9
+	mov qword ptr [r14 + rcx + 8], r8
+.Lfm_ok:
+	mov r8, qword ptr [r14 + rcx]
+	mov r9, qword ptr [r14 + rax]
+	cmp r8, r9
+	jl .Lml_ok
+	jg .Lml_sw
+	mov r8, qword ptr [r14 + rcx + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	cmp r8, r9
+	jle .Lml_ok
+.Lml_sw:
+	mov r8, qword ptr [r14 + rcx]
+	mov r9, qword ptr [r14 + rax]
+	mov qword ptr [r14 + rcx], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8, qword ptr [r14 + rcx + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + rcx + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+.Lml_ok:
+	mov r8, qword ptr [r14 + rcx]
+	mov r9, qword ptr [r14 + rax]
+	mov qword ptr [r14 + rcx], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8, qword ptr [r14 + rcx + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + rcx + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+	mov rbx, qword ptr [r14 + rax]
+	mov rbp, qword ptr [r14 + rax + 8]
+	mov r12, -1
+	xor r13, r13
+.Lpart_loop:
+	lea rax, [r15 - 1]
+	cmp r13, rax
+	jge .Lpart_end
+	mov rax, r13
+	shl rax, 4
+	mov rcx, qword ptr [r14 + rax]
+	cmp rcx, rbx
+	jg .Lpart_next
+	jl .Lpart_swap
+	mov rcx, qword ptr [r14 + rax + 8]
+	cmp rcx, rbp
+	jg .Lpart_next
+.Lpart_swap:
+	inc r12
+	mov rdx, r12
+	shl rdx, 4
+	mov r8, qword ptr [r14 + rdx]
+	mov r9, qword ptr [r14 + rax]
+	mov qword ptr [r14 + rdx], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8, qword ptr [r14 + rdx + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + rdx + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+.Lpart_next:
+	inc r13
+	jmp .Lpart_loop
+.Lpart_end:
+	inc r12
+	mov rdx, r12
+	shl rdx, 4
+	lea rax, [r15 - 1]
+	shl rax, 4
+	mov r8, qword ptr [r14 + rdx]
+	mov r9, qword ptr [r14 + rax]
+	mov qword ptr [r14 + rdx], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8, qword ptr [r14 + rdx + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + rdx + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+	lea rcx, [r15 - 1]
+	sub rcx, r12
+	cmp r12, rcx
+	jle .Lrecurse_left
+	test rcx, rcx
+	jz .Lskip_right
+	lea rdi, [r12 + 1]
+	shl rdi, 4
+	add rdi, r14
+	mov rsi, rcx
+	call qsort_pairs
+.Lskip_right:
+	mov r15, r12
+	jmp .Louter
+.Lrecurse_left:
+	test r12, r12
+	jz .Lskip_left
+	mov rdi, r14
+	mov rsi, r12
+	call qsort_pairs
+.Lskip_left:
+	lea rax, [r12 + 1]
+	shl rax, 4
+	add r14, rax
+	lea r15, [r15 - 1]
+	sub r15, r12
+	jmp .Louter
+.Ldone:
+	add rsp, 8
+	pop r15
+	pop r14
+	pop r13
+	pop r12
+	pop rbp
+	pop rbx
+	xor eax, eax
+	ret
+
+This looks complete and correct. Let me double-check one potential issue: in `.Lpart_loop`, I compute `lea rax, [r15 - 1]` at the top of every iteration. This is a bit inefficient but correct. The real concern is: does `r15` change inside the loop? No, r15 is only modified after the loop (for the tail-call). ✓
+
+Also I should verify: in `.Lpart_loop`, after the check `cmp r13, rax; jge .Lpart_end`, I then overwrite `rax` with `r13 << 4`. This is fine because we already did the comparison. ✓
+
+The `rbx` and `rbp` registers (pivot key/val) are preserved across the partition loop since no calls happen in the loop. ✓
+
+After `.Lpart_end` where I place the pivot: `rdx = r12 * 16` = pivot_dest_offset, `rax = (n-1)*16` = last_offset. The swap is correct. ✓
+
+Then: `lea rcx, [r15-1]; sub rcx, r12` → rcx = right_size. `cmp r12, rcx` → if left_size(r12) <= right_size, recurse left. ✓
+
+The code is correct. Let me output it.
+
+qsort_pairs:
+	push rbx
+	push rbp
+	push r12
+	push r13
+	push r14
+	push r15
+	sub rsp, 8
+	mov r14, rdi
+	mov r15, rsi
+.Louter:
+	cmp r15, 1
+	jle .Ldone
+	lea rax, [r15 - 1]
+	shl rax, 4
+	mov rcx, r15
+	shr rcx, 1
+	shl rcx, 4
+	mov r8, qword ptr [r14]
+	mov r9, qword ptr [r14 + rax]
+	cmp r8, r9
+	jl .Lfl_ok
+	jg .Lfl_sw
+	mov r8, qword ptr [r14 + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	cmp r8, r9
+	jle .Lfl_ok
+.Lfl_sw:
+	mov r8, qword ptr [r14]
+	mov r9, qword ptr [r14 + rax]
+	mov qword ptr [r14], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8, qword ptr [r14 + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+.Lfl_ok:
+	mov r8, qword ptr [r14]
+	mov r9, qword ptr [r14 + rcx]
+	cmp r8, r9
+	jl .Lfm_ok
+	jg .Lfm_sw
+	mov r8, qword ptr [r14 + 8]
+	mov r9, qword ptr [r14 + rcx + 8]
+	cmp r8, r9
+	jle .Lfm_ok
+.Lfm_sw:
+	mov r8, qword ptr [r14]
+	mov r9, qword ptr [r14 + rcx]
+	mov qword ptr [r14], r9
+	mov qword ptr [r14 + rcx], r8
+	mov r8, qword ptr [r14 + 8]
+	mov r9, qword ptr [r14 + rcx + 8]
+	mov qword ptr [r14 + 8], r9
+	mov qword ptr [r14 + rcx + 8], r8
+.Lfm_ok:
+	mov r8, qword ptr [r14 + rcx]
+	mov r9, qword ptr [r14 + rax]
+	cmp r8, r9
+	jl .Lml_ok
+	jg .Lml_sw
+	mov r8, qword ptr [r14 + rcx + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	cmp r8, r9
+	jle .Lml_ok
+.Lml_sw:
+	mov r8, qword ptr [r14 + rcx]
+	mov r9, qword ptr [r14 + rax]
+	mov qword ptr [r14 + rcx], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8, qword ptr [r14 + rcx + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + rcx + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+.Lml_ok:
+	mov r8, qword ptr [r14 + rcx]
+	mov r9, qword ptr [r14 + rax]
+	mov qword ptr [r14 + rcx], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8, qword ptr [r14 + rcx + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + rcx + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+	mov rbx, qword ptr [r14 + rax]
+	mov rbp, qword ptr [r14 + rax + 8]
+	mov r12, -1
+	xor r13, r13
+.Lpart_loop:
+	lea rax, [r15 - 1]
+	cmp r13, rax
+	jge .Lpart_end
+	mov rax, r13
+	shl rax, 4
+	mov rcx, qword ptr [r14 + rax]
+	cmp rcx, rbx
+	jg .Lpart_next
+	jl .Lpart_swap
+	mov rcx, qword ptr [r14 + rax + 8]
+	cmp rcx, rbp
+	jg .Lpart_next
+.Lpart_swap:
+	inc r12
+	mov rdx, r12
+	shl rdx, 4
+	mov r8, qword ptr [r14 + rdx]
+	mov r9, qword ptr [r14 + rax]
+	mov qword ptr [r14 + rdx], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8, qword ptr [r14 + rdx + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + rdx + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+.Lpart_next:
+	inc r13
+	jmp .Lpart_loop
+.Lpart_end:
+	inc r12
+	mov rdx, r12
+	shl rdx, 4
+	lea rax, [r15 - 1]
+	shl rax, 4
+	mov r8, qword ptr [r14 + rdx]
+	mov r9, qword ptr [r14 + rax]
+	mov qword ptr [r14 + rdx], r9
+	mov qword ptr [r14 + rax], r8
+	mov r8, qword ptr [r14 + rdx + 8]
+	mov r9, qword ptr [r14 + rax + 8]
+	mov qword ptr [r14 + rdx + 8], r9
+	mov qword ptr [r14 + rax + 8], r8
+	lea rcx, [r15 - 1]
+	sub rcx, r12
+	cmp r12, rcx
+	jle .Lrecurse_left
+	test rcx, rcx
+	jz .Lskip_right
+	lea rdi, [r12 + 1]
+	shl rdi, 4
+	add rdi, r14
+	mov rsi, rcx
+	call qsort_pairs
+.Lskip_right:
+	mov r15, r12
+	jmp .Louter
+.Lrecurse_left:
+	test r12, r12
+	jz .Lskip_left
+	mov rdi, r14
+	mov rsi, r12
+	call qsort_pairs
+.Lskip_left:
+	lea rax, [r12 + 1]
+	shl rax, 4
+	add r14, rax
+	lea r15, [r15 - 1]
+	sub r15, r12
+	jmp .Louter
+.Ldone:
+	add rsp, 8
+	pop r15
+	pop r14
+	pop r13
+	pop r12
+	pop rbp
+	pop rbx
+	xor eax, eax
+	ret

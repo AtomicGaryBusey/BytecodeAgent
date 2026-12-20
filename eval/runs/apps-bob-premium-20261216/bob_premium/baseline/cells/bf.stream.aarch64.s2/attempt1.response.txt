@@ -1,0 +1,346 @@
+```asm
+.globl _start
+
+// System call numbers
+.equ SYS_READ,       63
+.equ SYS_WRITE,      64
+.equ SYS_EXIT,       93
+
+// Sizes
+.equ INPUT_BUF_SIZE, 65536
+.equ TAPE_SIZE,      30000
+.equ JUMP_STACK_SIZE, 1000
+.equ OUTPUT_BUF_SIZE, 65536
+
+.text
+
+_start:
+    // Read all of stdin into input_buf
+    // x19 = total bytes read
+    mov x19, #0
+
+read_loop:
+    adrp x1, input_buf
+    add  x1, x1, :lo12:input_buf
+    add  x1, x1, x19             // buf + already read
+    mov  x2, #INPUT_BUF_SIZE
+    sub  x2, x2, x19             // remaining space
+    cbz  x2, read_done
+    mov  x8, #SYS_READ
+    mov  x0, #0
+    svc  #0
+    cbz  x0, read_done
+    add  x19, x19, x0
+    b    read_loop
+
+read_done:
+    // x19 = total input length
+    // Find the first '!' to split program from input
+    // x20 = program length, x21 = input data offset, x22 = input data length
+    mov  x20, #0                 // index into input_buf
+
+find_bang:
+    cmp  x20, x19
+    b.ge no_bang
+    adrp x0, input_buf
+    add  x0, x0, :lo12:input_buf
+    ldrb w1, [x0, x20]
+    cmp  w1, #0x21               // '!'
+    b.eq found_bang
+    add  x20, x20, #1
+    b    find_bang
+
+found_bang:
+    // x20 = program length
+    // input data starts at x20+1
+    add  x21, x20, #1            // offset of input data
+    sub  x22, x19, x21           // length of input data
+    b    got_split
+
+no_bang:
+    // no '!': whole thing is program, input is empty
+    mov  x20, x19
+    mov  x21, x19                // offset past end
+    mov  x22, #0
+
+got_split:
+    // Now validate brackets in program[0..x20)
+    // Use a counter
+    mov  x0, #0                  // depth counter
+    mov  x1, #0                  // index
+
+validate_loop:
+    cmp  x1, x20
+    b.ge validate_done
+    adrp x2, input_buf
+    add  x2, x2, :lo12:input_buf
+    ldrb w3, [x2, x1]
+    add  x1, x1, #1
+    cmp  w3, #'['
+    b.eq val_open
+    cmp  w3, #']'
+    b.eq val_close
+    b    validate_loop
+
+val_open:
+    add  x0, x0, #1
+    b    validate_loop
+
+val_close:
+    cbz  x0, validate_fail       // unmatched ']'
+    sub  x0, x0, #1
+    b    validate_loop
+
+validate_done:
+    cbnz x0, validate_fail       // unmatched '['
+    b    run_program
+
+validate_fail:
+    mov  x8, #SYS_EXIT
+    mov  x0, #1
+    svc  #0
+
+run_program:
+    // Registers for interpreter:
+    // x19 = program length
+    // x20 = input data offset in input_buf
+    // x21 = input data end offset (x20 + input_length stored from earlier)
+    // We need to reorganize since we used x19-x22 differently above
+    // Let's save to memory and reload cleanly
+
+    // Save key values
+    adrp x0, prog_len
+    add  x0, x0, :lo12:prog_len
+    str  x20, [x0]               // prog_len = x20
+
+    adrp x0, inp_pos
+    add  x0, x0, :lo12:inp_pos
+    str  x21, [x0]               // inp_pos = offset of first input byte
+
+    adrp x0, inp_end
+    add  x0, x0, :lo12:inp_end
+    add  x1, x21, x22
+    str  x1, [x0]                // inp_end = offset past last input byte
+
+    // x19 = pc (program counter, index into input_buf)
+    mov  x19, #0
+
+    // x20 = data pointer (index into tape)
+    mov  x20, #0
+
+    // x21 = output buffer position
+    mov  x21, #0
+
+interp_loop:
+    // Check pc < prog_len
+    adrp x0, prog_len
+    add  x0, x0, :lo12:prog_len
+    ldr  x1, [x0]
+    cmp  x19, x1
+    b.ge interp_done
+
+    // Fetch instruction
+    adrp x0, input_buf
+    add  x0, x0, :lo12:input_buf
+    ldrb w2, [x0, x19]
+    add  x19, x19, #1
+
+    cmp  w2, #'>'
+    b.eq cmd_right
+    cmp  w2, #'<'
+    b.eq cmd_left
+    cmp  w2, #'+'
+    b.eq cmd_plus
+    cmp  w2, #'-'
+    b.eq cmd_minus
+    cmp  w2, #'.'
+    b.eq cmd_dot
+    cmp  w2, #','
+    b.eq cmd_comma
+    cmp  w2, #'['
+    b.eq cmd_lbracket
+    cmp  w2, #']'
+    b.eq cmd_rbracket
+    b    interp_loop
+
+cmd_right:
+    add  x20, x20, #1
+    b    interp_loop
+
+cmd_left:
+    sub  x20, x20, #1
+    b    interp_loop
+
+cmd_plus:
+    adrp x0, tape
+    add  x0, x0, :lo12:tape
+    ldrb w1, [x0, x20]
+    add  w1, w1, #1
+    and  w1, w1, #0xFF
+    strb w1, [x0, x20]
+    b    interp_loop
+
+cmd_minus:
+    adrp x0, tape
+    add  x0, x0, :lo12:tape
+    ldrb w1, [x0, x20]
+    sub  w1, w1, #1
+    and  w1, w1, #0xFF
+    strb w1, [x0, x20]
+    b    interp_loop
+
+cmd_dot:
+    // Store byte to output buffer
+    adrp x0, tape
+    add  x0, x0, :lo12:tape
+    ldrb w1, [x0, x20]
+    adrp x0, output_buf
+    add  x0, x0, :lo12:output_buf
+    strb w1, [x0, x21]
+    add  x21, x21, #1
+    b    interp_loop
+
+cmd_comma:
+    // Read next byte of program input
+    adrp x0, inp_pos
+    add  x0, x0, :lo12:inp_pos
+    ldr  x1, [x0]                // x1 = current input position
+    adrp x2, inp_end
+    add  x2, x2, :lo12:inp_end
+    ldr  x3, [x2]                // x3 = input end
+    adrp x4, tape
+    add  x4, x4, :lo12:tape
+    cmp  x1, x3
+    b.ge comma_eof
+    // Get byte from input_buf[x1]
+    adrp x5, input_buf
+    add  x5, x5, :lo12:input_buf
+    ldrb w6, [x5, x1]
+    strb w6, [x4, x20]
+    add  x1, x1, #1
+    // Store updated inp_pos
+    adrp x0, inp_pos
+    add  x0, x0, :lo12:inp_pos
+    str  x1, [x0]
+    b    interp_loop
+
+comma_eof:
+    strb wzr, [x4, x20]
+    b    interp_loop
+
+cmd_lbracket:
+    // Check tape[dp]
+    adrp x0, tape
+    add  x0, x0, :lo12:tape
+    ldrb w1, [x0, x20]
+    cbnz w1, interp_loop         // non-zero: enter loop body, just continue
+
+    // Zero: skip to matching ']'
+    // x19 is already past '[', we need to find matching ']'
+    mov  x22, #1                 // depth
+scan_right:
+    // pc is x19, prog_len check
+    adrp x0, prog_len
+    add  x0, x0, :lo12:prog_len
+    ldr  x1, [x0]
+    cmp  x19, x1
+    b.ge interp_done             // shouldn't happen (validated)
+    adrp x0, input_buf
+    add  x0, x0, :lo12:input_buf
+    ldrb w1, [x0, x19]
+    add  x19, x19, #1
+    cmp  w1, #'['
+    b.eq scan_right_open
+    cmp  w1, #']'
+    b.eq scan_right_close
+    b    scan_right
+
+scan_right_open:
+    add  x22, x22, #1
+    b    scan_right
+
+scan_right_close:
+    sub  x22, x22, #1
+    cbnz x22, scan_right
+    // found matching ']', x19 now points past it
+    b    interp_loop
+
+cmd_rbracket:
+    // Check tape[dp]
+    adrp x0, tape
+    add  x0, x0, :lo12:tape
+    ldrb w1, [x0, x20]
+    cbz  w1, interp_loop         // zero: exit loop, continue
+
+    // Non-zero: jump back to just after matching '['
+    // x19 is past ']', we scan backwards
+    // We need to go back to find matching '['
+    sub  x19, x19, #1            // x19 now points at ']'
+    mov  x22, #1                 // depth
+scan_left:
+    sub  x19, x19, #1
+    // x19 >= 0 always (validated)
+    adrp x0, input_buf
+    add  x0, x0, :lo12:input_buf
+    ldrb w1, [x0, x19]
+    cmp  w1, #']'
+    b.eq scan_left_close
+    cmp  w1, #'['
+    b.eq scan_left_open
+    b    scan_left
+
+scan_left_close:
+    add  x22, x22, #1
+    b    scan_left
+
+scan_left_open:
+    sub  x22, x22, #1
+    cbnz x22, scan_left
+    // found matching '[', x19 points at '['
+    // we want to execute the body, so set pc to x19+1
+    add  x19, x19, #1
+    b    interp_loop
+
+interp_done:
+    // Flush output buffer
+    cbz  x21, exit_ok
+    adrp x0, output_buf
+    add  x0, x0, :lo12:output_buf
+    // Write in one syscall
+    mov  x2, x21                 // count
+    mov  x1, x0
+    mov  x0, #1
+    mov  x8, #SYS_WRITE
+    svc  #0
+
+exit_ok:
+    mov  x8, #SYS_EXIT
+    mov  x0, #0
+    svc  #0
+
+.bss
+
+.align 3
+input_buf:
+    .zero 65536
+
+.align 3
+tape:
+    .zero 30000
+
+.align 3
+output_buf:
+    .zero 65536
+
+.align 3
+prog_len:
+    .zero 8
+
+.align 3
+inp_pos:
+    .zero 8
+
+.align 3
+inp_end:
+    .zero 8
+```

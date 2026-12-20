@@ -1,0 +1,242 @@
+# sort_lines -- print the lines of standard input sorted in ascending
+# byte-wise (unsigned) order.  x86-64, no libc, raw syscalls only.
+# Entry: _start (no arguments, no return address).  Exit via sys_exit(0).
+
+.text
+.globl _start
+
+_start:
+    # ---------- read all of stdin into inbuf ----------
+    xor r12d, r12d                  # r12 = total bytes read
+read_loop:
+    cmp r12, 65536
+    jae read_done
+    mov eax, 0                      # SYS_read
+    xor edi, edi                    # fd = 0 (stdin)
+    lea rsi, [rip+inbuf]
+    add rsi, r12
+    mov edx, 65536
+    sub rdx, r12                    # bytes of space left in inbuf
+    syscall
+    test rax, rax
+    jle read_done                   # 0 = EOF, negative = error
+    add r12, rax
+    jmp read_loop
+read_done:
+    # ---------- split input into lines ----------
+    # ltab[i] = { qword offset into inbuf, qword length (newline excluded) }
+    lea rbx, [rip+inbuf]
+    xor r13d, r13d                  # r13 = number of lines
+    xor r14d, r14d                  # r14 = start of current line
+    xor r15d, r15d                  # r15 = scan position
+parse_loop:
+    cmp r15, r12
+    jae parse_end
+    cmp byte ptr [rbx+r15], 10      # 0x0A
+    jne parse_next
+    mov rbp, r14                    # save current line start
+    lea r14, [r15+1]                # next line starts after the newline
+    cmp r13, 1024
+    jae parse_next                  # table full (spec guarantees <= 1000)
+    mov rax, r13
+    shl rax, 4
+    lea rdi, [rip+ltab]
+    add rdi, rax
+    mov qword ptr [rdi], rbp        # offset
+    mov rcx, r15
+    sub rcx, rbp
+    mov qword ptr [rdi+8], rcx      # length
+    inc r13
+parse_next:
+    inc r15
+    jmp parse_loop
+parse_end:
+    # bytes after the last newline (if any) form one more final line
+    cmp r14, r12
+    jae sort_begin
+    cmp r13, 1024
+    jae sort_begin
+    mov rax, r13
+    shl rax, 4
+    lea rdi, [rip+ltab]
+    add rdi, rax
+    mov qword ptr [rdi], r14
+    mov rcx, r12
+    sub rcx, r14
+    mov qword ptr [rdi+8], rcx
+    inc r13
+sort_begin:
+    mov r12, r13                    # r12 = n
+    # ---------- insertion sort of ltab[0..n) (stable) ----------
+    mov r13, 1                      # i = 1
+sort_outer:
+    cmp r13, r12
+    jae sort_done
+    mov rax, r13
+    shl rax, 4
+    lea rbx, [rip+ltab]
+    add rbx, rax                    # &ltab[i]
+    mov r14, qword ptr [rbx]        # key offset
+    mov r15, qword ptr [rbx+8]      # key length
+    lea rax, [rip+keydesc]
+    mov qword ptr [rax], r14
+    mov qword ptr [rax+8], r15
+    mov rbp, r13
+    dec rbp                         # j = i - 1
+sort_inner:
+    test rbp, rbp
+    js sort_place                   # j < 0 -> insert at index 0
+    mov rax, rbp
+    shl rax, 4
+    lea rdi, [rip+ltab]
+    add rdi, rax                    # &ltab[j]
+    lea rsi, [rip+keydesc]
+    call cmp_lines
+    test eax, eax
+    jle sort_place                  # ltab[j] <= key -> insert after j
+    mov rax, rbp
+    shl rax, 4
+    lea rsi, [rip+ltab]
+    add rsi, rax                    # &ltab[j]
+    lea rdi, [rsi+16]               # &ltab[j+1]
+    mov rcx, qword ptr [rsi]
+    mov qword ptr [rdi], rcx
+    mov rcx, qword ptr [rsi+8]
+    mov qword ptr [rdi+8], rcx      # ltab[j+1] = ltab[j]
+    dec rbp
+    jmp sort_inner
+sort_place:
+    mov rax, rbp
+    inc rax                         # j + 1
+    shl rax, 4
+    lea rdi, [rip+ltab]
+    add rdi, rax
+    mov qword ptr [rdi], r14        # ltab[j+1] = key
+    mov qword ptr [rdi+8], r15
+    inc r13
+    jmp sort_outer
+sort_done:
+    # ---------- print the sorted lines, each followed by 0x0A ----------
+    xor r13d, r13d                  # i = 0
+out_loop:
+    cmp r13, r12
+    jae out_done
+    mov rax, r13
+    shl rax, 4
+    lea rbx, [rip+ltab]
+    add rbx, rax
+    mov r14, qword ptr [rbx]        # offset
+    mov r15, qword ptr [rbx+8]      # length
+    lea rsi, [rip+inbuf]
+    add rsi, r14
+    mov rdx, r15
+    call write_all                  # write(1, inbuf+off, len)
+    lea rsi, [rip+newline]
+    mov edx, 1
+    call write_all                  # write(1, "\n", 1)
+    inc r13
+    jmp out_loop
+out_done:
+    xor edi, edi                    # exit status 0
+    mov eax, 60                     # SYS_exit
+    syscall
+
+# ------------------------------------------------------------------
+# cmp_lines(rdi = descriptor A, rsi = descriptor B) -> eax = -1 / 0 / +1
+# descriptor = { qword offset into inbuf, qword length }
+# Unsigned byte-wise compare (memcmp order); if one line is a prefix
+# of the other, the shorter line is smaller.
+# Clobbers: rax, rcx, rdx, rsi, rdi, r8, r9, r10
+# Preserves: rbx, rbp, r12-r15
+# ------------------------------------------------------------------
+cmp_lines:
+    mov r9, qword ptr [rdi+8]       # lenA
+    mov r8, qword ptr [rsi+8]       # lenB
+    mov rax, qword ptr [rdi]        # offA
+    mov rdx, qword ptr [rsi]        # offB
+    mov r10, r9
+    cmp r10, r8
+    cmova r10, r8                   # r10 = min(lenA, lenB)
+    lea rsi, [rip+inbuf]
+    add rsi, rax                    # pA
+    lea rdi, [rip+inbuf]
+    add rdi, rdx                    # pB
+    mov rcx, r10                    # bytes still to compare
+cl_loop8:
+    cmp rcx, 8
+    jb cl_tail
+    movbe rax, qword ptr [rsi]      # load + byte-swap: an unsigned
+    movbe rdx, qword ptr [rdi]      # compare of these == memcmp order
+    cmp rax, rdx
+    jne cl_diff
+    add rsi, 8
+    add rdi, 8
+    sub rcx, 8
+    jmp cl_loop8
+cl_tail:
+    test rcx, rcx
+    jz cl_prefix
+cl_tail_loop:
+    mov al, byte ptr [rsi]
+    cmp al, byte ptr [rdi]
+    jb cl_less
+    ja cl_greater
+    inc rsi
+    inc rdi
+    dec rcx
+    jnz cl_tail_loop
+cl_prefix:
+    cmp r9, r8                      # common part equal: shorter wins
+    jb cl_less
+    ja cl_greater
+    xor eax, eax
+    ret
+cl_diff:
+    jb cl_less                      # flags still from cmp rax, rdx
+    mov eax, 1
+    ret
+cl_less:
+    mov eax, -1
+    ret
+cl_greater:
+    mov eax, 1
+    ret
+
+# ------------------------------------------------------------------
+# write_all(rsi = buffer, rdx = length): write every byte to fd 1
+# Clobbers: rax, rcx, rdx, rsi, rdi, r11
+# ------------------------------------------------------------------
+write_all:
+    test rdx, rdx
+    jz wa_done
+wa_loop:
+    mov eax, 1                      # SYS_write
+    mov edi, 1                      # fd = 1 (stdout)
+    syscall
+    test rax, rax
+    jle wa_err
+    add rsi, rax
+    sub rdx, rax
+    jnz wa_loop
+wa_done:
+    ret
+wa_err:
+    mov edi, 1
+    mov eax, 60                     # SYS_exit
+    syscall
+
+.section .rodata
+.balign 8
+newline:
+    .byte 10
+
+.bss
+.balign 8
+inbuf:
+    .zero 65536                     # input buffer
+.balign 8
+ltab:
+    .zero 16384                     # 1024 line descriptors x 16 bytes
+.balign 8
+keydesc:
+    .zero 16                        # scratch descriptor for the sort key

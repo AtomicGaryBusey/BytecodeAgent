@@ -1,0 +1,157 @@
+The bug is in `format_uint`: `rsi` is used as both the destination pointer parameter and gets clobbered by the `div` instruction setup. The function uses `r9` as the write pointer initialized from `rsi`, but `rsi` is also used as the starting pointer saved in `r8`. The real issue is that when called, `rsi` holds the buffer address but inside the function we save it to `r8` and `r9` correctly — wait, let me re-read.
+
+The actual crash: `mov byte ptr [r9], 0x30` at line 27, faulting at address 0x0. This means `r9` is 0. Looking at the call site for the empty input case:
+
+```
+lea rsi, [rip + out_buf]
+call format_uint
+```
+
+Inside `format_uint`, `r9` is set from `rsi` — but wait, the function saves `rsi` to both `r8` and `r9` at the top. The issue is that `format_uint` uses `r9` which is a caller-saved register, and in `_start` after `done_read`, `r9` might be 0... no, the function sets `r9 = rsi` at entry.
+
+The real problem: in `format_uint`, `rax` is set from `rdi`, then we do `div rcx` which uses `rdx:rax`. But `rdx` is not zeroed before the division loop — wait, we do `xor rdx, rdx` inside the loop. That's fine.
+
+Actually the crash address is `0x0` for `r9` — meaning `rsi` was 0 when `format_uint` was called. Looking at the first call: `lea rsi, [rip + out_buf]` then `call format_uint`. That should be fine. But wait — the `done_read` block: it does `lea rdi, [rip + out_buf]` / `mov r15, rdi` then calls `format_uint` with `rdi=rbx` and `rsi` loaded from `lea rsi, [rip + out_buf]`. That looks correct.
+
+Oh wait — `r9` is used in `_start` itself (`mov r9, rdi`) AND `format_uint` also uses `r9`. When `format_uint` is called the second time with `rsi = r9` (from `_start`), and inside `format_uint` it immediately overwrites `r9 = rsi`. That's fine.
+
+Let me just rewrite cleanly avoiding the register conflict and using a simpler approach.
+
+.globl _start
+
+.bss
+.align 16
+input_buf:
+    .zero 65536
+
+.align 8
+out_buf:
+    .zero 64
+
+.text
+
+# format_uint: value in rdi, buffer pointer in rsi
+# returns length in rax
+# uses rax,rcx,rdx,r8,r9,r10 internally
+format_uint:
+    mov r8, rsi
+    mov r9, rsi
+    mov rax, rdi
+    test rax, rax
+    jnz 1f
+    mov byte ptr [r9], 0x30
+    inc r9
+    jmp 3f
+1:
+    mov r10, 10
+2:
+    xor rdx, rdx
+    div r10
+    add dl, 0x30
+    mov byte ptr [r9], dl
+    inc r9
+    test rax, rax
+    jnz 2b
+3:
+    # reverse r8..r9-1
+    lea r10, [r9 - 1]
+4:
+    cmp r8, r10
+    jge 5f
+    movzx eax, byte ptr [r8]
+    movzx ecx, byte ptr [r10]
+    mov byte ptr [r8], cl
+    mov byte ptr [r10], al
+    inc r8
+    dec r10
+    jmp 4b
+5:
+    mov rax, r9
+    sub rax, rsi
+    ret
+
+_start:
+    xor rbx, rbx         # lines
+    xor r12, r12         # words
+    xor r13, r13         # bytes
+    xor r14, r14         # in_word flag
+
+read_loop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    mov edx, 65536
+    syscall
+    test rax, rax
+    jle done_read
+
+    mov rdx, rax
+    lea rsi, [rip + input_buf]
+    add r13, rdx
+
+process_loop:
+    test rdx, rdx
+    jz read_loop
+    movzx ecx, byte ptr [rsi]
+    inc rsi
+    dec rdx
+
+    cmp cl, 0x0A
+    je is_newline
+    cmp cl, 0x20
+    je is_white
+    cmp cl, 0x09
+    jl not_white
+    cmp cl, 0x0D
+    jle is_white
+    jmp not_white
+
+is_newline:
+    inc rbx
+is_white:
+    mov r14, 0
+    jmp process_loop
+
+not_white:
+    test r14, r14
+    jnz 1f
+    inc r12
+    mov r14, 1
+1:
+    jmp process_loop
+
+done_read:
+    lea rbp, [rip + out_buf]
+    mov r15, rbp
+
+    mov rdi, rbx
+    mov rsi, r15
+    call format_uint
+    add r15, rax
+    mov byte ptr [r15], 0x20
+    inc r15
+
+    mov rdi, r12
+    mov rsi, r15
+    call format_uint
+    add r15, rax
+    mov byte ptr [r15], 0x20
+    inc r15
+
+    mov rdi, r13
+    mov rsi, r15
+    call format_uint
+    add r15, rax
+    mov byte ptr [r15], 0x0A
+    inc r15
+
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + out_buf]
+    mov rdx, r15
+    sub rdx, rsi
+    syscall
+
+    mov eax, 60
+    xor edi, edi
+    syscall

@@ -1,0 +1,640 @@
+The issue is in `parse_string`: bytes 0x80-0xFF are being treated as errors because the comparison `cmp al, 0x20` / `jl .ps_error` uses a signed comparison implicitly through `jl`. Wait, actually `jl` is signed, so bytes >= 0x80 would be negative and would jump to error. Let me check: `cmp al, 0x20` then `jl .ps_error` — `jl` is signed less-than. For byte 0xc3 (195), when loaded into `al` (8-bit), it's 0xc3. After `movzx eax, byte ptr [rbx + r13]`, eax = 0xc3 = 195 (unsigned). Then `cmp al, 0x20` compares 195 with 32 as unsigned bytes... but `jl` checks the sign flag after subtraction. 195 - 32 = 163, no sign bit set in 8-bit... actually wait, `cmp al, 0x20` subtracts in 8-bit: 0xc3 - 0x20 = 0xa3, bit 7 is set, so SF=1, OF=0, so `jl` (SF≠OF) would be true. That's the bug — `jl` treats values >= 0x80 as negative. Fix: use `jb` (unsigned below) instead of `jl`.
+.globl _start
+
+.section .rodata
+msg_ok:     .ascii "ok\n"
+msg_ok_len = . - msg_ok
+msg_err:    .ascii "error at "
+msg_err_len = . - msg_err
+msg_nl:     .ascii "\n"
+lit_true:   .ascii "true"
+lit_false:  .ascii "false"
+lit_null:   .ascii "null"
+
+.bss
+.align 8
+input_buf:  .zero 65536
+
+.text
+
+_start:
+    xor r12d, r12d
+
+read_loop:
+    mov eax, 0
+    mov edi, 0
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov edx, 65536
+    sub edx, r12d
+    syscall
+    test rax, rax
+    jz  read_done
+    add r12d, eax
+    jmp read_loop
+
+read_done:
+    xor r13d, r13d
+    mov r14d, r12d
+
+    call skip_ws
+
+    cmp r13d, r14d
+    jge error_at_pos
+
+    call parse_value
+    test rax, rax
+    jnz do_error
+
+    call skip_ws
+
+    cmp r13d, r14d
+    jl  error_at_pos
+
+    lea rdi, [rip + msg_ok]
+    mov esi, msg_ok_len
+    call write_stdout
+    xor edi, edi
+    mov eax, 60
+    syscall
+
+do_error:
+error_at_pos:
+    lea rdi, [rip + msg_err]
+    mov esi, msg_err_len
+    call write_stdout
+
+    mov edi, r13d
+    call print_uint
+
+    lea rdi, [rip + msg_nl]
+    mov esi, 1
+    call write_stdout
+
+    mov edi, 1
+    mov eax, 60
+    syscall
+
+write_stdout:
+    mov eax, 1
+    mov edx, esi
+    mov rsi, rdi
+    mov edi, 1
+    syscall
+    ret
+
+print_uint:
+    push rbp
+    push rbx
+    sub rsp, 24
+
+    mov eax, edi
+    lea rbx, [rsp + 20]
+    mov ecx, 0
+
+    test eax, eax
+    jnz 1f
+    mov byte ptr [rbx - 1], 0x30
+    dec rbx
+    inc ecx
+    jmp 2f
+
+1:
+    test eax, eax
+    jz  2f
+    xor edx, edx
+    mov esi, 10
+    div esi
+    add dl, 0x30
+    dec rbx
+    mov byte ptr [rbx], dl
+    inc ecx
+    jmp 1b
+
+2:
+    mov eax, 1
+    mov edi, 1
+    mov rsi, rbx
+    mov edx, ecx
+    syscall
+
+    add rsp, 24
+    pop rbx
+    pop rbp
+    ret
+
+skip_ws:
+    cmp r13d, r14d
+    jge 2f
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x20
+    je  1f
+    cmp cl, 0x09
+    je  1f
+    cmp cl, 0x0a
+    je  1f
+    cmp cl, 0x0d
+    je  1f
+    ret
+1:  inc r13d
+    jmp skip_ws
+2:  ret
+
+peek_byte:
+    cmp r13d, r14d
+    jge 1f
+    lea rax, [rip + input_buf]
+    movzx eax, byte ptr [rax + r13]
+    ret
+1:  mov eax, -1
+    ret
+
+parse_value:
+    push rbp
+    mov rbp, rsp
+
+    call peek_byte
+    cmp eax, -1
+    je  .pv_error
+
+    cmp al, 0x22
+    je  .pv_string
+    cmp al, 0x7b
+    je  .pv_object
+    cmp al, 0x5b
+    je  .pv_array
+    cmp al, 0x74
+    je  .pv_true
+    cmp al, 0x66
+    je  .pv_false
+    cmp al, 0x6e
+    je  .pv_null
+    cmp al, 0x2d
+    je  .pv_number
+    cmp al, 0x30
+    jb  .pv_error
+    cmp al, 0x39
+    jbe .pv_number
+    jmp .pv_error
+
+.pv_string:
+    call parse_string
+    jmp .pv_done
+
+.pv_object:
+    call parse_object
+    jmp .pv_done
+
+.pv_array:
+    call parse_array
+    jmp .pv_done
+
+.pv_true:
+    call parse_true
+    jmp .pv_done
+
+.pv_false:
+    call parse_false
+    jmp .pv_done
+
+.pv_null:
+    call parse_null
+    jmp .pv_done
+
+.pv_number:
+    call parse_number
+    jmp .pv_done
+
+.pv_error:
+    mov eax, 1
+    pop rbp
+    ret
+
+.pv_done:
+    pop rbp
+    ret
+
+parse_literal:
+    push rbx
+    push r15
+    mov rbx, rdi
+    mov r15d, esi
+
+    xor ecx, ecx
+1:
+    cmp ecx, r15d
+    jge 2f
+    cmp r13d, r14d
+    jge 3f
+    lea rax, [rip + input_buf]
+    movzx eax, byte ptr [rax + r13]
+    movzx edx, byte ptr [rbx + rcx]
+    cmp al, dl
+    jne 3f
+    inc r13d
+    inc ecx
+    jmp 1b
+2:
+    xor eax, eax
+    pop r15
+    pop rbx
+    ret
+3:
+    mov eax, 1
+    pop r15
+    pop rbx
+    ret
+
+parse_true:
+    lea rdi, [rip + lit_true]
+    mov esi, 4
+    call parse_literal
+    ret
+
+parse_false:
+    lea rdi, [rip + lit_false]
+    mov esi, 5
+    call parse_literal
+    ret
+
+parse_null:
+    lea rdi, [rip + lit_null]
+    mov esi, 4
+    call parse_literal
+    ret
+
+parse_string:
+    push rbp
+    push rbx
+
+    inc r13d
+
+    lea rbx, [rip + input_buf]
+
+.ps_loop:
+    cmp r13d, r14d
+    jge .ps_error
+
+    movzx eax, byte ptr [rbx + r13]
+
+    cmp al, 0x22
+    je  .ps_close
+
+    cmp al, 0x5c
+    je  .ps_escape
+
+    # bytes 0x00-0x1f are errors; use unsigned compare
+    cmp al, 0x20
+    jb  .ps_error
+
+    # bytes 0x20-0xff (except " and \) are fine
+    inc r13d
+    jmp .ps_loop
+
+.ps_close:
+    inc r13d
+    xor eax, eax
+    pop rbx
+    pop rbp
+    ret
+
+.ps_escape:
+    inc r13d
+    cmp r13d, r14d
+    jge .ps_error
+
+    movzx eax, byte ptr [rbx + r13]
+
+    cmp al, 0x22
+    je  .ps_esc_ok
+    cmp al, 0x5c
+    je  .ps_esc_ok
+    cmp al, 0x2f
+    je  .ps_esc_ok
+    cmp al, 0x62
+    je  .ps_esc_ok
+    cmp al, 0x66
+    je  .ps_esc_ok
+    cmp al, 0x6e
+    je  .ps_esc_ok
+    cmp al, 0x72
+    je  .ps_esc_ok
+    cmp al, 0x74
+    je  .ps_esc_ok
+    cmp al, 0x75
+    je  .ps_unicode
+
+    jmp .ps_error
+
+.ps_esc_ok:
+    inc r13d
+    jmp .ps_loop
+
+.ps_unicode:
+    inc r13d
+    mov ecx, 4
+.ps_hex_loop:
+    cmp r13d, r14d
+    jge .ps_error
+    movzx eax, byte ptr [rbx + r13]
+    call is_hex_digit
+    test rax, rax
+    jz  .ps_error
+    inc r13d
+    dec ecx
+    jnz .ps_hex_loop
+    jmp .ps_loop
+
+.ps_error:
+    mov eax, 1
+    pop rbx
+    pop rbp
+    ret
+
+is_hex_digit:
+    cmp al, 0x30
+    jb  .ihd_no
+    cmp al, 0x39
+    jbe .ihd_yes
+    cmp al, 0x41
+    jb  .ihd_no
+    cmp al, 0x46
+    jbe .ihd_yes
+    cmp al, 0x61
+    jb  .ihd_no
+    cmp al, 0x66
+    jbe .ihd_yes
+.ihd_no:
+    xor eax, eax
+    ret
+.ihd_yes:
+    mov eax, 1
+    ret
+
+parse_number:
+    push rbp
+    push rbx
+
+    lea rbx, [rip + input_buf]
+
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x2d
+    jne .pn_int
+    inc r13d
+    cmp r13d, r14d
+    jge .pn_error
+
+.pn_int:
+    cmp r13d, r14d
+    jge .pn_error
+    movzx eax, byte ptr [rbx + r13]
+
+    cmp al, 0x30
+    je  .pn_zero
+    cmp al, 0x31
+    jb  .pn_error
+    cmp al, 0x39
+    ja  .pn_error
+    inc r13d
+.pn_digits:
+    cmp r13d, r14d
+    jge .pn_frac_check
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x30
+    jb  .pn_frac_check
+    cmp al, 0x39
+    ja  .pn_frac_check
+    inc r13d
+    jmp .pn_digits
+
+.pn_zero:
+    inc r13d
+
+.pn_frac_check:
+    cmp r13d, r14d
+    jge .pn_ok
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x2e
+    jne .pn_exp_check
+
+    inc r13d
+    cmp r13d, r14d
+    jge .pn_error
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x30
+    jb  .pn_error
+    cmp al, 0x39
+    ja  .pn_error
+    inc r13d
+.pn_frac_digits:
+    cmp r13d, r14d
+    jge .pn_exp_check
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x30
+    jb  .pn_exp_check
+    cmp al, 0x39
+    ja  .pn_exp_check
+    inc r13d
+    jmp .pn_frac_digits
+
+.pn_exp_check:
+    cmp r13d, r14d
+    jge .pn_ok
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x65
+    je  .pn_exp
+    cmp al, 0x45
+    jne .pn_ok
+
+.pn_exp:
+    inc r13d
+    cmp r13d, r14d
+    jge .pn_error
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x2b
+    je  .pn_exp_sign
+    cmp al, 0x2d
+    je  .pn_exp_sign
+    jmp .pn_exp_digits
+
+.pn_exp_sign:
+    inc r13d
+    cmp r13d, r14d
+    jge .pn_error
+
+.pn_exp_digits:
+    cmp r13d, r14d
+    jge .pn_error
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x30
+    jb  .pn_error
+    cmp al, 0x39
+    ja  .pn_error
+    inc r13d
+.pn_exp_more:
+    cmp r13d, r14d
+    jge .pn_ok
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x30
+    jb  .pn_ok
+    cmp al, 0x39
+    ja  .pn_ok
+    inc r13d
+    jmp .pn_exp_more
+
+.pn_ok:
+    xor eax, eax
+    pop rbx
+    pop rbp
+    ret
+
+.pn_error:
+    mov eax, 1
+    pop rbx
+    pop rbp
+    ret
+
+parse_array:
+    push rbp
+    push rbx
+
+    inc r13d
+    call skip_ws
+
+    cmp r13d, r14d
+    jge .pa_error
+
+    lea rbx, [rip + input_buf]
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x5d
+    je  .pa_close
+
+    call parse_value
+    test rax, rax
+    jnz .pa_ret_err
+
+.pa_loop:
+    call skip_ws
+    cmp r13d, r14d
+    jge .pa_error
+
+    lea rbx, [rip + input_buf]
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x5d
+    je  .pa_close
+    cmp al, 0x2c
+    jne .pa_error
+
+    inc r13d
+    call skip_ws
+
+    cmp r13d, r14d
+    jge .pa_error
+
+    call parse_value
+    test rax, rax
+    jnz .pa_ret_err
+    jmp .pa_loop
+
+.pa_close:
+    inc r13d
+    xor eax, eax
+    pop rbx
+    pop rbp
+    ret
+
+.pa_error:
+    mov eax, 1
+.pa_ret_err:
+    pop rbx
+    pop rbp
+    ret
+
+parse_object:
+    push rbp
+    push rbx
+
+    inc r13d
+    call skip_ws
+
+    cmp r13d, r14d
+    jge .po_error
+
+    lea rbx, [rip + input_buf]
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x7d
+    je  .po_close
+
+    call parse_member
+    test rax, rax
+    jnz .po_ret_err
+
+.po_loop:
+    call skip_ws
+    cmp r13d, r14d
+    jge .po_error
+
+    lea rbx, [rip + input_buf]
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x7d
+    je  .po_close
+    cmp al, 0x2c
+    jne .po_error
+
+    inc r13d
+    call skip_ws
+
+    cmp r13d, r14d
+    jge .po_error
+
+    call parse_member
+    test rax, rax
+    jnz .po_ret_err
+    jmp .po_loop
+
+.po_close:
+    inc r13d
+    xor eax, eax
+    pop rbx
+    pop rbp
+    ret
+
+.po_error:
+    mov eax, 1
+.po_ret_err:
+    pop rbx
+    pop rbp
+    ret
+
+parse_member:
+    push rbp
+
+    call peek_byte
+    cmp al, 0x22
+    jne .pm_error
+
+    call parse_string
+    test rax, rax
+    jnz .pm_done
+
+    call skip_ws
+
+    cmp r13d, r14d
+    jge .pm_error
+    lea rax, [rip + input_buf]
+    movzx eax, byte ptr [rax + r13]
+    cmp al, 0x3a
+    jne .pm_error
+    inc r13d
+
+    call skip_ws
+
+    call parse_value
+    jmp .pm_done
+
+.pm_error:
+    mov eax, 1
+.pm_done:
+    pop rbp
+    ret

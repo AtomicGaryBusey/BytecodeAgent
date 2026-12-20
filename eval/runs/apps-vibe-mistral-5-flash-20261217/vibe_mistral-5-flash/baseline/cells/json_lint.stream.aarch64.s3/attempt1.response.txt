@@ -1,0 +1,468 @@
+// json_lint -- check that stdin is exactly one valid JSON document
+// (RFC 8259 grammar) and report the byte offset of the first error.
+// Static Linux AArch64 (ARMv8-A, little-endian) executable.
+// No libc, no C runtime: _start, every function, every table and string,
+// and every system call are defined in this file.
+//
+// Syscalls (svc #0, number in x8, args in x0-x2, result in x0):
+//   read = 63 (fd 0), write = 64 (fd 1), exit = 93.
+//
+// Parse registers (live across all parse functions):
+//   x19 = p    current input cursor
+//   x20 = end  one past the last input byte
+//   x21 = buf  start of the input buffer
+//   x23 = entry sp (restored by fail before reporting the error)
+
+    .text
+    .globl _start
+
+    .equ SYS_read, 63
+    .equ SYS_write, 64
+    .equ SYS_exit, 93
+
+_start:
+    mov x23, sp                     // save entry sp
+    adrp x21, buf
+    add x21, x21, :lo12:buf         // x21 = buf
+    mov x22, #0                     // x22 = bytes read so far
+read_loop:
+    mov x0, #0                      // fd = 0 (stdin)
+    add x1, x21, x22                // buf + len
+    mov x2, #65536
+    sub x2, x2, x22                 // count = 65536 - len
+    cbz x2, read_done               // input is at most 65536 bytes
+    mov x8, #SYS_read
+    svc #0
+    cmp x0, #0
+    ble read_done                   // 0 = EOF, negative = error
+    add x22, x22, x0
+    b read_loop
+read_done:
+    add x20, x21, x22               // x20 = end
+    mov x19, x21                    // x19 = p
+    bl parse_document
+    // valid document: print "ok\n" and exit with status 0
+    adrp x0, msg_ok
+    add x0, x0, :lo12:msg_ok
+    mov x1, #3
+    bl write_stdout
+    mov x0, #0
+    mov x8, #SYS_exit
+    svc #0
+
+// write_stdout: write the x1 bytes at x0 to fd 1.
+// Clobbers x0, x1, x2, x4, x5, x8.
+write_stdout:
+    mov x4, x0
+    mov x5, x1
+write_loop:
+    cbz x5, write_done
+    mov x0, #1                      // fd = 1 (stdout)
+    mov x1, x4
+    mov x2, x5
+    mov x8, #SYS_write
+    svc #0
+    cmp x0, #0
+    ble write_done
+    add x4, x4, x0
+    sub x5, x5, x0
+    b write_loop
+write_done:
+    ret
+
+// fail: the byte at x19 (or end of input when x19 == x20) is the first
+// byte that no valid document can have given the bytes before it.
+// Unwind the whole parse stack and report the error.
+fail:
+    mov sp, x23
+    b report_error
+
+// skip_ws: advance p over any run of 0x20, 0x09, 0x0A, 0x0D.
+skip_ws:
+    cmp x19, x20
+    b.hs skip_ws_done
+    ldrb w0, [x19]
+    cmp w0, #0x20
+    b.eq skip_ws_adv
+    cmp w0, #0x09
+    b.eq skip_ws_adv
+    cmp w0, #0x0A
+    b.eq skip_ws_adv
+    cmp w0, #0x0D
+    b.ne skip_ws_done
+skip_ws_adv:
+    add x19, x19, #1
+    b skip_ws
+skip_ws_done:
+    ret
+
+// parse_document: ws value ws, and then end of input.
+parse_document:
+    str x30, [sp, #-16]!
+    bl skip_ws
+    cmp x19, x20
+    b.hs fail                       // empty or whitespace-only input
+    bl parse_value
+    bl skip_ws
+    cmp x19, x20
+    b.ne fail                       // extra bytes after the value
+    ldr x30, [sp], #16
+    ret
+
+// parse_value: dispatch on the byte at p.
+parse_value:
+    cmp x19, x20
+    b.hs fail                       // input ended where a value was due
+    ldrb w0, [x19]
+    cmp w0, #0x7B                   // '{'
+    b.eq parse_object
+    cmp w0, #0x5B                   // '['
+    b.eq parse_array
+    cmp w0, #0x22                   // '"'
+    b.eq parse_string
+    cmp w0, #0x74                   // 't'
+    b.eq parse_true
+    cmp w0, #0x66                   // 'f'
+    b.eq parse_false
+    cmp w0, #0x6E                   // 'n'
+    b.eq parse_null
+    cmp w0, #0x2D                   // '-'
+    b.eq parse_number
+    sub w1, w0, #0x30               // '0'..'9' ?
+    cmp w1, #9
+    b.ls parse_number
+    b fail
+
+parse_true:
+    adrp x1, lit_true
+    add x1, x1, :lo12:lit_true
+    mov x2, #4
+    b parse_literal
+parse_false:
+    adrp x1, lit_false
+    add x1, x1, :lo12:lit_false
+    mov x2, #5
+    b parse_literal
+parse_null:
+    adrp x1, lit_null
+    add x1, x1, :lo12:lit_null
+    mov x2, #4
+    b parse_literal
+
+// parse_literal: x1 = expected bytes, x2 = byte count, p at first byte.
+parse_literal:
+lit_loop:
+    cbz x2, lit_done
+    cmp x19, x20
+    b.hs fail                       // input ended inside a literal
+    ldrb w0, [x19]
+    ldrb w3, [x1], #1
+    cmp w0, w3
+    b.ne fail                       // wrong byte in the literal
+    add x19, x19, #1
+    sub x2, x2, #1
+    b lit_loop
+lit_done:
+    ret
+
+// parse_string: p at the opening '"'.
+parse_string:
+    str x30, [sp, #-16]!
+    add x19, x19, #1                // consume the opening quote
+str_loop:
+    cmp x19, x20
+    b.hs fail                       // unterminated string
+    ldrb w0, [x19]
+    cmp w0, #0x22                   // '"'
+    b.eq str_close
+    cmp w0, #0x5C                   // '\'
+    b.eq str_escape
+    cmp w0, #0x20
+    b.lo fail                       // raw byte 0x00-0x1F inside a string
+    add x19, x19, #1
+    b str_loop
+str_close:
+    add x19, x19, #1                // consume the closing quote
+    ldr x30, [sp], #16
+    ret
+str_escape:
+    add x19, x19, #1                // consume '\'
+    bl parse_escape
+    b str_loop
+
+// parse_escape: p at the byte following '\'.
+parse_escape:
+    cmp x19, x20
+    b.hs fail
+    ldrb w0, [x19]
+    cmp w0, #0x22                   // "
+    b.eq esc_simple
+    cmp w0, #0x5C                   // \
+    b.eq esc_simple
+    cmp w0, #0x2F                   // /
+    b.eq esc_simple
+    cmp w0, #0x62                   // b
+    b.eq esc_simple
+    cmp w0, #0x66                   // f
+    b.eq esc_simple
+    cmp w0, #0x6E                   // n
+    b.eq esc_simple
+    cmp w0, #0x72                   // r
+    b.eq esc_simple
+    cmp w0, #0x74                   // t
+    b.eq esc_simple
+    cmp w0, #0x75                   // u
+    b.eq esc_unicode
+    b fail
+esc_simple:
+    add x19, x19, #1
+    ret
+esc_unicode:
+    add x19, x19, #1                // consume 'u'
+    mov x1, #4                      // exactly four hex digits follow
+esc_u_loop:
+    cmp x19, x20
+    b.hs fail
+    ldrb w0, [x19]
+    sub w2, w0, #0x30               // '0'-'9'
+    cmp w2, #9
+    b.ls esc_u_ok
+    sub w2, w0, #0x61               // 'a'-'f'
+    cmp w2, #5
+    b.ls esc_u_ok
+    sub w2, w0, #0x41               // 'A'-'F'
+    cmp w2, #5
+    b.ls esc_u_ok
+    b fail
+esc_u_ok:
+    add x19, x19, #1
+    subs x1, x1, #1
+    b.ne esc_u_loop
+    ret
+
+// parse_number: p at '-' or a digit; p < end is guaranteed by the caller.
+// number = '-'? int frac? exp?
+parse_number:
+    ldrb w0, [x19]
+    cmp w0, #0x2D                   // '-'
+    b.ne num_int
+    add x19, x19, #1
+    cmp x19, x20
+    b.hs fail                       // '-' at end of input
+    ldrb w0, [x19]
+    sub w1, w0, #0x30
+    cmp w1, #9
+    b.hi fail                       // '-' not followed by a digit
+num_int:
+    cmp w0, #0x30                   // '0'
+    b.eq num_zero
+num_int_digits:                     // int = [1-9] [0-9]*
+    add x19, x19, #1
+    cmp x19, x20
+    b.hs num_after_int
+    ldrb w0, [x19]
+    sub w1, w0, #0x30
+    cmp w1, #9
+    b.ls num_int_digits
+    b num_after_int
+num_zero:                           // int = "0" exactly
+    add x19, x19, #1
+num_after_int:
+    cmp x19, x20
+    b.hs num_done
+    ldrb w0, [x19]
+    cmp w0, #0x2E                   // '.'
+    b.ne num_after_frac
+    add x19, x19, #1                // consume '.'
+    cmp x19, x20
+    b.hs fail                       // '.' at end of input
+    ldrb w0, [x19]
+    sub w1, w0, #0x30
+    cmp w1, #9
+    b.hi fail                       // '.' not followed by a digit
+num_frac_digits:                    // frac = '.' [0-9]+
+    add x19, x19, #1
+    cmp x19, x20
+    b.hs num_after_frac
+    ldrb w0, [x19]
+    sub w1, w0, #0x30
+    cmp w1, #9
+    b.ls num_frac_digits
+num_after_frac:
+    cmp x19, x20
+    b.hs num_done
+    ldrb w0, [x19]
+    cmp w0, #0x65                   // 'e'
+    b.eq num_exp_start
+    cmp w0, #0x45                   // 'E'
+    b.ne num_done
+num_exp_start:                      // exp = ('e'|'E') ('+'|'-')? [0-9]+
+    add x19, x19, #1                // consume 'e' / 'E'
+    cmp x19, x20
+    b.hs fail                       // 'e' at end of input
+    ldrb w0, [x19]
+    cmp w0, #0x2B                   // '+'
+    b.eq num_exp_sign
+    cmp w0, #0x2D                   // '-'
+    b.ne num_exp_digit
+num_exp_sign:
+    add x19, x19, #1                // consume '+' / '-'
+    cmp x19, x20
+    b.hs fail
+num_exp_digit:
+    ldrb w0, [x19]                  // p < end on every path here
+    sub w1, w0, #0x30
+    cmp w1, #9
+    b.hi fail                       // exponent needs at least one digit
+num_exp_digits:
+    add x19, x19, #1
+    cmp x19, x20
+    b.hs num_done
+    ldrb w0, [x19]
+    sub w1, w0, #0x30
+    cmp w1, #9
+    b.ls num_exp_digits
+num_done:
+    ret
+
+// parse_object: p at '{'.
+// object = '{' ws '}' | '{' ws member (ws ',' ws member)* ws '}'
+// member = string ws ':' ws value
+parse_object:
+    str x30, [sp, #-16]!
+    add x19, x19, #1                // consume '{'
+    bl skip_ws
+    cmp x19, x20
+    b.hs fail
+    ldrb w0, [x19]
+    cmp w0, #0x7D                   // '}'
+    b.eq obj_done                   // empty object
+obj_member:                         // p < end here; a member string is due
+    ldrb w0, [x19]
+    cmp w0, #0x22                   // '"'
+    b.ne fail
+    bl parse_string
+    bl skip_ws
+    cmp x19, x20
+    b.hs fail
+    ldrb w0, [x19]
+    cmp w0, #0x3A                   // ':'
+    b.ne fail
+    add x19, x19, #1                // consume ':'
+    bl skip_ws
+    bl parse_value
+    bl skip_ws
+    cmp x19, x20
+    b.hs fail
+    ldrb w0, [x19]
+    cmp w0, #0x7D                   // '}'
+    b.eq obj_done
+    cmp w0, #0x2C                   // ','
+    b.ne fail
+    add x19, x19, #1                // consume ','
+    bl skip_ws
+    cmp x19, x20
+    b.hs fail
+    b obj_member
+obj_done:
+    add x19, x19, #1                // consume '}'
+    ldr x30, [sp], #16
+    ret
+
+// parse_array: p at '['.
+// array = '[' ws ']' | '[' ws value (ws ',' ws value)* ws ']'
+parse_array:
+    str x30, [sp, #-16]!
+    add x19, x19, #1                // consume '['
+    bl skip_ws
+    cmp x19, x20
+    b.hs fail
+    ldrb w0, [x19]
+    cmp w0, #0x5D                   // ']'
+    b.eq arr_done                   // empty array
+arr_value:
+    bl parse_value
+    bl skip_ws
+    cmp x19, x20
+    b.hs fail
+    ldrb w0, [x19]
+    cmp w0, #0x5D                   // ']'
+    b.eq arr_done
+    cmp w0, #0x2C                   // ','
+    b.ne fail
+    add x19, x19, #1                // consume ','
+    bl skip_ws
+    cmp x19, x20
+    b.hs fail
+    b arr_value
+arr_done:
+    add x19, x19, #1                // consume ']'
+    ldr x30, [sp], #16
+    ret
+
+// report_error: entered from fail with sp = entry sp and x19 pointing at
+// the first bad byte (or at end of input).  Print "error at N\n", exit 1.
+report_error:
+    sub x0, x19, x21                // N = error offset
+    adrp x1, outbuf
+    add x1, x1, :lo12:outbuf        // x1 = output cursor
+    adrp x2, msg_error
+    add x2, x2, :lo12:msg_error
+    mov x3, #9                      // length of "error at "
+re_copy:
+    ldrb w4, [x2], #1
+    strb w4, [x1], #1
+    subs x3, x3, #1
+    b.ne re_copy
+    // decimal digits of N, least significant first, into digbuf
+    adrp x6, digbuf
+    add x6, x6, :lo12:digbuf
+    mov x7, x6                      // x7 = digbuf start
+    mov x5, #10
+re_digits:
+    udiv x8, x0, x5                 // x8 = N / 10
+    msub x9, x8, x5, x0             // x9 = N - x8*10
+    add w9, w9, #0x30               // to ASCII
+    strb w9, [x6], #1
+    mov x0, x8
+    cbnz x0, re_digits
+    // copy the digits out in reverse (most significant first)
+re_reverse:
+    cmp x6, x7
+    b.eq re_newline
+    sub x6, x6, #1
+    ldrb w9, [x6]
+    strb w9, [x1], #1
+    b re_reverse
+re_newline:
+    mov w9, #0x0A
+    strb w9, [x1], #1
+    adrp x0, outbuf
+    add x0, x0, :lo12:outbuf
+    sub x1, x1, x0                  // total output length
+    bl write_stdout
+    mov x0, #1
+    mov x8, #SYS_exit
+    svc #0
+
+    .section .rodata
+msg_ok:
+    .ascii "ok\n"
+msg_error:
+    .ascii "error at "
+lit_true:
+    .ascii "true"
+lit_false:
+    .ascii "false"
+lit_null:
+    .ascii "null"
+
+    .bss
+    .balign 16
+buf:                                // input buffer; at most 65536 bytes used
+    .zero 65600
+    .balign 16
+outbuf:                             // "error at N\n" is at most 15 bytes
+    .zero 64
+digbuf:                             // decimal digits of N (at most 5)
+    .zero 32

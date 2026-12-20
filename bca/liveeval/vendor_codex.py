@@ -204,12 +204,21 @@ def codex_safety(message: str) -> str:
 # catalog's default, which changes with the ChatGPT plan (gpt-6-astra: low on Plus, medium on Pro 100), so an
 # unpinned run's effort would depend on the account's plan. Each pin is the default recorded for that model's
 # committed runs (all made on ChatGPT Plus). A model not listed here must be given --effort explicitly.
-CODEX_PINNED_EFFORT = {"gpt-6-astra": "low", "gpt-daybreak-blue-latest": "low", "gpt-6-luna": "medium",
+CODEX_PINNED_EFFORT = {"gpt-6-astra": "low", "gpt-6-luna": "medium",
                        "gpt-6-sol": "medium", "gpt-5.5": "medium",
                        "gpt-5.6-luna": "medium", "gpt-5.6-terra": "medium",
                        "gpt-6.1-terra": "low", "gpt-6.1-sol": "low",
                        "gpt-5.6-sol": "low",  # live catalog default_reasoning_level, read 2026-11-11
                        "gpt-6.2-sol": "low", "gpt-6.2-astra": "low"}  # the same, read 2026-11-22 (codex 0.171.0)
+
+
+# Aliases OpenAI retires (enforced 2026-12-18, OpenAI notice to Daybreak users): calls to them fail from that day.
+# Refused here at once, whatever the date, so no run starts on a name that cannot be reproduced. The committed
+# "Codex Daybreak Blue" row ran gpt-daybreak-blue-latest at low effort (2026-09-28 to 10-01); the records name
+# only the alias (model_source "requested"), not the model behind it. Daybreak now needs a specific model id
+# with Daybreak switched on (`-c daybreak=true` headless), which this adapter does not do (see the docstring:
+# cli_daybreak is off like every default-on feature) and which needs its own audit before any run.
+CODEX_RETIRED_ALIASES = {"gpt-daybreak-blue-latest": "2026-12-18", "gpt-daybreak-red-latest": "2026-12-18"}
 
 
 class CodexSubject(CliSubject):
@@ -228,6 +237,9 @@ class CodexSubject(CliSubject):
     _catalog_lock = threading.Lock()
 
     def __init__(self, model: str, **kw):
+        if model in CODEX_RETIRED_ALIASES:
+            raise ValueError(f"codex: {model!r} is a retired alias (calls fail from {CODEX_RETIRED_ALIASES[model]}); "
+                             "name a specific model id: Daybreak treatment needs a separately audited switch")
         if kw.get("effort") is None and model:  # an empty model id is refused by CliSubject below
             if model not in CODEX_PINNED_EFFORT:
                 raise ValueError(f"codex: pass --effort for {model!r}: the CLI default follows the ChatGPT plan, "

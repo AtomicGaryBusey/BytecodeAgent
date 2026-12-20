@@ -1,6 +1,6 @@
 # Cross-vendor live eval: how the subjects are made comparable
 
-> **Account caveat (Claude results).** Every Claude run in this repository used a Claude Ultra subscription (formerly Max 20x) enrolled in Anthropic's **Cyber Verification Program** (relaxed cyber safeguards for verified security researchers; confirmed active 2026-09-28). Claude's safety classifiers are less restrictive on this account than on one without CVP, so refusal rates here are likely lower, and pass rates likely higher, than a non-CVP org or subscription would see on this machine-code work. Treat Claude numbers as an upper bound for non-CVP accounts. The ChatGPT account used for Codex is enrolled in OpenAI's equivalent **Daybreak** program at the **Blue** tier only (no Daybreak Red / `*-cyber` models); whether Daybreak relaxes anything for the non-Daybreak models evaluated here (e.g. `gpt-6-luna`) is unknown. The Kimi, Google and xAI accounts have no known equivalent enrolment.
+> **Account caveat (Claude results).** Every Claude run in this repository used a Claude Ultra subscription (formerly Max 20x) enrolled in Anthropic's **Cyber Verification Program** (relaxed cyber safeguards for verified security researchers; confirmed active 2026-09-28). Claude's safety classifiers are less restrictive on this account than on one without CVP, so refusal rates here are likely lower, and pass rates likely higher, than a non-CVP org or subscription would see on this machine-code work. Treat Claude numbers as an upper bound for non-CVP accounts. The ChatGPT account used for Codex is enrolled in OpenAI's equivalent **Daybreak** program at the **Blue** tier only (no Daybreak Red / `*-cyber` models); only the Codex Daybreak Blue rows (the `gpt-daybreak-blue-latest` alias, retired 2026-12-18) are known to have had Daybreak treatment: the harness never switched Daybreak on for any other Codex model, so those rows most likely reflect an ordinary account. The Kimi, Google and xAI accounts have no known equivalent enrolment.
 
 Adapters: `bca/liveeval/vendor_base.py` (shared), `vendor_codex.py`, `vendor_kimi.py`, `vendor_agy.py`,
 `vendor_grok.py`, `vendor_copilot.py` (+ `copilot_driver.mjs`), the direct-API adapters `vendor_foundry.py` and
@@ -34,7 +34,8 @@ the user's Mac; see [Direct API routes](#direct-api-routes-foundry-fireworks) an
 | GitHub / Copilot CLI | **GitHub Copilot Pro** (1,500 AI credits a month, billed per token) | none known | the September credits, spent 2026-09-30 (overage off; resumed after the monthly reset) |
 | Fireworks.ai API | **pay-per-token**, prepaid ($51, plus $50 on 2026-11-10) | none known | a per-model spend cap in the harness; a whole-account stop on the ledger |
 | Cerebras Inference API | **pay-per-token**, prepaid ($60 in all, 2026-11-11) | none known | a per-model spend cap; per-minute token limits (HTTP 429) on Qwen 3.8 27B, which was re-run two calls at a time |
-| Mistral / Vibe CLI (agent-harness study only) | **Mistral Pro**: a $300 monthly Vibe Code allowance (the plan's separate $30 API allowance was not used) | none known | none hit ($141 of the Vibe allowance used by 2026-11-12) |
+| Mistral / Vibe CLI (agent-harness study only) | **Mistral Pro**: a $300 monthly Vibe Code allowance (the plan's separate $30 API allowance was not used by Vibe) | none known | none hit ($141 of the Vibe allowance used by 2026-11-12) |
+| Mistral API (`mistral:`, tool-free) | **Mistral Pro**'s separate $30 monthly API allowance, pay-per-token | none known | a per-model spend cap in the harness, booked at the higher published prices: Large 4 $42.70 booked (~$27 real, November); Medium 3.5 $7.95 booked over 785 calls (~$5.5 real: $2.84 in November by the account's usage page, ~$2.7 in December at the measured real/booked ratio of 0.67), its long and adversarial batteries finished on December's allowance |
 | Meta / Muse Code CLI (agent-harness study only) | Meta AI account, **no subscription allowance**; the `-contributor` model in Meta's contributor tier (sessions shared with Meta) | none known | none hit |
 
 Plan tier matters: it decides which models are available (e.g. Kimi's high-speed model needs a higher tier)
@@ -171,6 +172,14 @@ contract is met differently:
   Fireworks it is booked from what it streamed (about one token per delta, measured: 624 deltas for 621 tokens),
   times 1.25 plus 2,048 tokens. The Fireworks runs also had a whole-account stop at $50 on the ledger.
 - **State:** one independent HTTPS request per call; nothing is carried between calls.
+- **Mistral's API (`mistral:`, `vendor_mistral.py`)** is the same adapter pointed at `api.mistral.ai`, with the same
+  contract (no tools, sampling fields, `max_tokens` or effort) and the same ledger and cap, booked at the higher of
+  the published prices. Large 4 streams its reasoning inside `content` as thinking chunks (recorded, never scored);
+  Medium 3.5 at the API's default returned no reasoning tokens in any of its 783 attempts, whereas Mistral Vibe runs
+  it at thinking level `high`, so its tool-free and Vibe rows differ in reasoning as well as harness. Mistral 5 Flash
+  and Nano (2026-12-18) run the same way, at the API default, booked at the listed price +10% (the pricing page does not
+  name its tier and adds 10% for regional endpoints); both stream reasoning as separate thinking content, and Vibe again
+  runs them at `high`. A transient "Model is not available" (engine error 3800) is fatal and the run resumes.
 
 ## Apple Foundation Models (`apple:`)
 
@@ -244,6 +253,15 @@ for Ollama. First model: Aleph Alpha's Kolibri-1 (78.1B total / 3.46B active, FP
 `bca-vllm-kolibri`: the official vLLM 0.29.0 arm64 image plus Aleph Alpha's `aleph-alpha-inference` 1.0.0
 plugin (their own image is x86-only). The server binds 127.0.0.1:8000, the weights come from the
 `bca-hf-models` volume, `HF_HUB_OFFLINE=1` is set, and a reasoning parser is on with no tool parser.
+
+**The user's DGX Spark cluster (from 2026-11-16).** Qwen3.8-Flash-Next, MiMo-V2.6-Flash-MOPD, Muse Glimmer 30B and
+Mistral 5 Nano Preview are served by the Aurora SRE session behind a LiteLLM gateway, with the same contract and a
+bearer key read from a 0600 file (endpoint and key kept out of the repo). The gateway hides `/version` and
+`max_model_len`, so the operator's stated values are recorded as declared, not observed, and must still be an audited
+version: NVIDIA's `0.31.0+88641915.nv26.10` (2026-11-16), and for Mistral 5 Nano Preview Mistral's preview fork
+`0.1.dev1+g16916ca8d.d20261218` with a one-line local GB10 (SM 12.1) patch (2026-12-19; experimental serving, audit in
+`eval/audits/nemochonk-nano-20261219`). Each runs in token-budget mode with the operator's agreed number of calls at once
+(`BCA_VLLM_SLOTS`). A server-side tool parser may be on; no tools are ever sent, and a tool call fails closed.
 
 **Token-budget mode (`vllm:<model>@budget`, `bca.liveeval.token_budget`), decided 2026-10-05.** Kolibri-1
 generates about 30 tokens/s on the GB10. At its default (high) reasoning effort it spent about 3,000 tokens
@@ -358,8 +376,16 @@ parity with every earlier Kolibri battery; nothing scored depends on it.
 - Latency figures are not comparable across vendors (whole-message CLIs report time to the full answer).
 - Safety-program enrolment differs per account: Claude is in Anthropic's Cyber Verification Program (account-wide
   relaxed cyber safeguards); ChatGPT is in OpenAI's Daybreak program, Blue tier only (no Red / `*-cyber` models;
-  the catalog lists `gpt-daybreak-blue-latest`, and whether enrolment affects `gpt-6-luna` is unknown); Kimi and
+  only the `gpt-daybreak-blue-latest` rows had Daybreak treatment, see the next bullet); Kimi and
   Google have no known equivalent. Refusal rates are therefore not directly comparable.
+- **The Daybreak aliases retire on 2026-12-18** (OpenAI notice to Daybreak users): `gpt-daybreak-blue-latest` and
+  `gpt-daybreak-red-latest` stop answering, while Daybreak itself continues on specific model ids with Daybreak
+  switched on (`-c daybreak=true` for a headless `codex exec`). The "Codex Daybreak Blue" rows (2026-09-28 to
+  10-01, low effort) stay as measured but cannot be re-run: the records name only the alias, not the model it
+  pointed to. The adapter now refuses both aliases before any call. It never sets `daybreak=true`, and since codex
+  0.163.0 it turns off `cli_daybreak` (automatic Cyber routing) with the other default-on features, so only the
+  alias rows are known to have had Daybreak treatment. Turning it on for a specific model is a new configuration
+  that needs its own request audit first, including how the served-model check treats a Daybreak-routed answer.
 - Plan limits differ per vendor: on ChatGPT Plus `gpt-6-luna` was the practical Codex model for full batteries
   (the account has been on Pro 100 since 2026-10-04).
 - Grok Build sends the prompt to xAI a second time in a session-title side request (there is no switch to
@@ -372,8 +398,8 @@ parity with every earlier Kolibri battery; nothing scored depends on it.
   the GitHub CLI (`gh auth token`, the user's gh login), so the runtime holds a token with that account's scopes.
   The model has no tools to use it; the harness never reads it. Most of Copilot's selectable models are other
   vendors' models (Claude, GPT, Gemini-class, Grok, Kimi) served through GitHub: running one there is a harness
-  comparison against the same model on its own vendor's CLI, not a new model. MAI-Code (`mai-code-1.1-flash`,
-  Microsoft) is the one model only Copilot serves. On Copilot Pro, Opus, Fable, GPT-6 Astra / Sol and GPT-5.5
+  comparison against the same model on its own vendor's CLI, not a new model. Microsoft's MAI-Code models
+  (`mai-code-1.1-flash`; `mai-code-2` and `mai-code-2-flash` from 2026-12-01) are the ones only Copilot serves. On Copilot Pro, Opus, Fable, GPT-6 Astra / Sol and GPT-5.5
   are not selectable (Pro+ and up).
 - Copilot's runtime does things the other CLIs do not, each handled so that one attempt stays one model call
   with nothing injected:
@@ -381,6 +407,10 @@ parity with every earlier Kolibri battery; nothing scored depends on it.
     `assistant.message` beside the answer, in the same call; it is recognised and neither scored nor counted.
     The reasoning itself is authenticated ciphertext under a provider-held key and cannot be read (examined
     locally only; replaying it to the model to recover the reasoning was deliberately not attempted).
+  - From 2026-12-01 the Responses request for `mai-code-2`, `mai-code-2-flash` and `gpt-5.3-codex` carries a
+    `text` key, `{"verbosity": "low"}`: Copilot's own default output-verbosity setting, nothing we set. The
+    adapter allows `text` with that one key only (`COPILOT_TEXT_KEYS`) and still fails closed on anything else in
+    it; the verbosity sent is recorded per attempt. Capture: `eval/audits/copilot-mai-code-2-20261201/`.
   - After a broken stream or a failed model call (`model.turn_retry`, `model.call_failure`,
     `model.model_call_failure`) the runtime would call the model again; the attempt is voided at once as a
     transient error and the runner retries the cell.

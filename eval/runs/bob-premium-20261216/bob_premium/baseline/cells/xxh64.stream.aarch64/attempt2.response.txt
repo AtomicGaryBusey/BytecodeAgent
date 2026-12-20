@@ -1,0 +1,298 @@
+Looking at the failures, let me trace through the algorithm carefully.
+
+For `xxh64("", 0, 0)`: expected `0xEF46DB3751D8E999`.
+
+Small path: `h = seed + P5 = 0 + 0x27D4EB2F165667C5`
+Then `h += n` → `h = 0x27D4EB2F165667C5`
+
+Let me verify P5 constant:
+P5 = 0x27D4EB2F165667C5
+
+Then finalize:
+- `h ^= h >> 33`: `0x27D4EB2F165667C5 ^ (0x27D4EB2F165667C5 >> 33)`
+  - `>> 33` = `0x13EA758`
+  - `0x27D4EB2F165667C5 ^ 0x000000013EA758B` = ...
+
+Let me check the previous code's P constant loads more carefully.
+
+P1 = 0x9E3779B185EBCA87:
+- bits[15:0]  = 0xCA87
+- bits[31:16] = 0x85EB
+- bits[47:32] = 0x79B1  ← should be 0x79B1? 0x9E3779B1... yes
+- bits[63:48] = 0x9E37
+
+Wait: 0x9E3779B185EBCA87
+- [15:0]  = CA87 ✓
+- [31:16] = 85EB ✓  
+- [47:32] = 79B1 ✓
+- [63:48] = 9E37 ✓
+
+The small path sets `x27 = x19` and `x28 = x20` BEFORE `h += n`, but those are set correctly. The issue might be in the large path where `x27` and `x28` aren't set before `.Lafter_init` in the small path... actually they are set in `.Lsmall`.
+
+Wait - in the large path, after `.Lstripe_done`, we jump to `.Lafter_init` but `x27` and `x28` are already updated (pointing past processed stripes, with remaining count). That looks correct.
+
+Let me re-examine: the `ldr x9` for unaligned bytes - the problem says p is only byte-aligned. For 8-byte and 4-byte loads from potentially unaligned addresses, we need to do byte-by-byte loads and assemble manually.
+
+That's the bug! The loads `ldr x9, [x27]` and `ldr w9, [x27]` require alignment on some systems, but more importantly the spec says "p is only byte-aligned" and reads must be `read64`/`read32` as little-endian loads. On AArch64 Linux, unaligned loads are actually supported in hardware by default, so that shouldn't cause failures.
+
+Let me re-examine the small path for n=0, seed=0: `h = seed + P5`, then `h += n = 0`. The result going into finalize should be P5. Let me manually compute the expected output vs what P5 value we load.
+
+P5 = 0x27D4EB2F165667C5 — checking the previous code's load: `mov x26, #0x67C5; movk x26, #0x1656, lsl #16; movk x26, #0xEB2F, lsl #32; movk x26, #0x27D4, lsl #48`. That gives `0x27D4EB2F165667C5`. ✓
+
+The issue must be in the `mov x9, x9` no-op after `ldrb` — actually that's fine. Let me look at the `ldr w9` for the 4-byte case — `ldr w9` zero-extends automatically, the `mov x9, x9` is a no-op but harmless.
+
+After more careful analysis, I think the issue might be with how `x28` is initialized in the large path — it's set to `x20` (full n) but should track remaining bytes. Actually it IS initialized correctly and decremented by 32 each stripe. Let me check: after the loop, `x28` has the remainder. That's correct.
+
+The real issue: in the large path, `x27` and `x28` are used for the stripe loop, then fall through to `.Lafter_init`. But `x0` gets set in `.Lstripe_done` before `.Lafter_init`. Then at `.Lafter_init`, `h += n` uses `x20`. That all seems right.
+
+Let me just rewrite more carefully with verified constants and logic:
+xxh64:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    // P1 = 0x9E3779B185EBCA87
+    mov     x22, #0xCA87
+    movk    x22, #0x85EB, lsl #16
+    movk    x22, #0x79B1, lsl #32
+    movk    x22, #0x9E37, lsl #48
+    // P2 = 0xC2B2AE3D27D4EB4F
+    mov     x23, #0xEB4F
+    movk    x23, #0x27D4, lsl #16
+    movk    x23, #0xAE3D, lsl #32
+    movk    x23, #0xC2B2, lsl #48
+    // P3 = 0x165667B19E3779F9
+    mov     x24, #0x79F9
+    movk    x24, #0x9E37, lsl #16
+    movk    x24, #0x6767, lsl #32
+    movk    x24, #0x1656, lsl #48
+    // P4 = 0x85EBCA77C2B2AE63
+    mov     x25, #0xAE63
+    movk    x25, #0xC2B2, lsl #16
+    movk    x25, #0xCA77, lsl #32
+    movk    x25, #0x85EB, lsl #48
+    // P5 = 0x27D4EB2F165667C5
+    mov     x26, #0x67C5
+    movk    x26, #0x1656, lsl #16
+    movk    x26, #0xEB2F, lsl #32
+    movk    x26, #0x27D4, lsl #48
+    cmp     x20, #32
+    b.lt    .Lsmall
+    // v1 = seed + P1 + P2  (x3)
+    add     x3, x21, x22
+    add     x3, x3, x23
+    // v2 = seed + P2  (x4)
+    add     x4, x21, x23
+    // v3 = seed  (x5)
+    mov     x5, x21
+    // v4 = seed - P1  (x6)
+    sub     x6, x21, x22
+    mov     x27, x19
+    mov     x28, x20
+.Lstripe_loop:
+    cmp     x28, #32
+    b.lt    .Lstripe_done
+    ldrb    w9, [x27]
+    ldrb    w10, [x27, #1]
+    orr     x9, x9, x10, lsl #8
+    ldrb    w10, [x27, #2]
+    orr     x9, x9, x10, lsl #16
+    ldrb    w10, [x27, #3]
+    orr     x9, x9, x10, lsl #24
+    ldrb    w10, [x27, #4]
+    orr     x9, x9, x10, lsl #32
+    ldrb    w10, [x27, #5]
+    orr     x9, x9, x10, lsl #40
+    ldrb    w10, [x27, #6]
+    orr     x9, x9, x10, lsl #48
+    ldrb    w10, [x27, #7]
+    orr     x9, x9, x10, lsl #56
+    mul     x9, x9, x23
+    add     x3, x3, x9
+    ror     x3, x3, #33
+    mul     x3, x3, x22
+    ldrb    w9, [x27, #8]
+    ldrb    w10, [x27, #9]
+    orr     x9, x9, x10, lsl #8
+    ldrb    w10, [x27, #10]
+    orr     x9, x9, x10, lsl #16
+    ldrb    w10, [x27, #11]
+    orr     x9, x9, x10, lsl #24
+    ldrb    w10, [x27, #12]
+    orr     x9, x9, x10, lsl #32
+    ldrb    w10, [x27, #13]
+    orr     x9, x9, x10, lsl #40
+    ldrb    w10, [x27, #14]
+    orr     x9, x9, x10, lsl #48
+    ldrb    w10, [x27, #15]
+    orr     x9, x9, x10, lsl #56
+    mul     x9, x9, x23
+    add     x4, x4, x9
+    ror     x4, x4, #33
+    mul     x4, x4, x22
+    ldrb    w9, [x27, #16]
+    ldrb    w10, [x27, #17]
+    orr     x9, x9, x10, lsl #8
+    ldrb    w10, [x27, #18]
+    orr     x9, x9, x10, lsl #16
+    ldrb    w10, [x27, #19]
+    orr     x9, x9, x10, lsl #24
+    ldrb    w10, [x27, #20]
+    orr     x9, x9, x10, lsl #32
+    ldrb    w10, [x27, #21]
+    orr     x9, x9, x10, lsl #40
+    ldrb    w10, [x27, #22]
+    orr     x9, x9, x10, lsl #48
+    ldrb    w10, [x27, #23]
+    orr     x9, x9, x10, lsl #56
+    mul     x9, x9, x23
+    add     x5, x5, x9
+    ror     x5, x5, #33
+    mul     x5, x5, x22
+    ldrb    w9, [x27, #24]
+    ldrb    w10, [x27, #25]
+    orr     x9, x9, x10, lsl #8
+    ldrb    w10, [x27, #26]
+    orr     x9, x9, x10, lsl #16
+    ldrb    w10, [x27, #27]
+    orr     x9, x9, x10, lsl #24
+    ldrb    w10, [x27, #28]
+    orr     x9, x9, x10, lsl #32
+    ldrb    w10, [x27, #29]
+    orr     x9, x9, x10, lsl #40
+    ldrb    w10, [x27, #30]
+    orr     x9, x9, x10, lsl #48
+    ldrb    w10, [x27, #31]
+    orr     x9, x9, x10, lsl #56
+    mul     x9, x9, x23
+    add     x6, x6, x9
+    ror     x6, x6, #33
+    mul     x6, x6, x22
+    add     x27, x27, #32
+    sub     x28, x28, #32
+    b       .Lstripe_loop
+.Lstripe_done:
+    ror     x0, x3, #63
+    ror     x9, x4, #57
+    add     x0, x0, x9
+    ror     x9, x5, #52
+    add     x0, x0, x9
+    ror     x9, x6, #46
+    add     x0, x0, x9
+    // merge(h, v1)
+    mul     x9, x3, x23
+    ror     x9, x9, #33
+    mul     x9, x9, x22
+    eor     x0, x0, x9
+    mul     x0, x0, x22
+    add     x0, x0, x25
+    // merge(h, v2)
+    mul     x9, x4, x23
+    ror     x9, x9, #33
+    mul     x9, x9, x22
+    eor     x0, x0, x9
+    mul     x0, x0, x22
+    add     x0, x0, x25
+    // merge(h, v3)
+    mul     x9, x5, x23
+    ror     x9, x9, #33
+    mul     x9, x9, x22
+    eor     x0, x0, x9
+    mul     x0, x0, x22
+    add     x0, x0, x25
+    // merge(h, v4)
+    mul     x9, x6, x23
+    ror     x9, x9, #33
+    mul     x9, x9, x22
+    eor     x0, x0, x9
+    mul     x0, x0, x22
+    add     x0, x0, x25
+    b       .Lafter_init
+.Lsmall:
+    add     x0, x21, x26
+    mov     x27, x19
+    mov     x28, x20
+.Lafter_init:
+    add     x0, x0, x20
+.Lloop8:
+    cmp     x28, #8
+    b.lt    .Lend8
+    ldrb    w9, [x27]
+    ldrb    w10, [x27, #1]
+    orr     x9, x9, x10, lsl #8
+    ldrb    w10, [x27, #2]
+    orr     x9, x9, x10, lsl #16
+    ldrb    w10, [x27, #3]
+    orr     x9, x9, x10, lsl #24
+    ldrb    w10, [x27, #4]
+    orr     x9, x9, x10, lsl #32
+    ldrb    w10, [x27, #5]
+    orr     x9, x9, x10, lsl #40
+    ldrb    w10, [x27, #6]
+    orr     x9, x9, x10, lsl #48
+    ldrb    w10, [x27, #7]
+    orr     x9, x9, x10, lsl #56
+    mul     x9, x9, x23
+    ror     x9, x9, #33
+    mul     x9, x9, x22
+    eor     x0, x0, x9
+    ror     x0, x0, #37
+    mul     x0, x0, x22
+    add     x0, x0, x25
+    add     x27, x27, #8
+    sub     x28, x28, #8
+    b       .Lloop8
+.Lend8:
+    cmp     x28, #4
+    b.lt    .Lend4
+    ldrb    w9, [x27]
+    ldrb    w10, [x27, #1]
+    orr     w9, w9, w10, lsl #8
+    ldrb    w10, [x27, #2]
+    orr     w9, w9, w10, lsl #16
+    ldrb    w10, [x27, #3]
+    orr     w9, w9, w10, lsl #24
+    // zero-extend to 64-bit
+    mov     x9, x9
+    mul     x9, x9, x22
+    eor     x0, x0, x9
+    ror     x0, x0, #41
+    mul     x0, x0, x23
+    add     x0, x0, x24
+    add     x27, x27, #4
+    sub     x28, x28, #4
+.Lend4:
+.Lloop1:
+    cbz     x28, .Lfinalize
+    ldrb    w9, [x27]
+    // zero-extend already, but clear upper to be safe
+    and     x9, x9, #0xFF
+    mul     x9, x9, x26
+    eor     x0, x0, x9
+    ror     x0, x0, #53
+    mul     x0, x0, x22
+    add     x27, x27, #1
+    sub     x28, x28, #1
+    b       .Lloop1
+.Lfinalize:
+    lsr     x9, x0, #33
+    eor     x0, x0, x9
+    mul     x0, x0, x23
+    lsr     x9, x0, #29
+    eor     x0, x0, x9
+    mul     x0, x0, x24
+    lsr     x9, x0, #32
+    eor     x0, x0, x9
+    ldp     x19, x20, [sp, #16]
+    ldp     x21, x22, [sp, #32]
+    ldp     x23, x24, [sp, #48]
+    ldp     x25, x26, [sp, #64]
+    ldp     x27, x28, [sp, #80]
+    ldp     x29, x30, [sp], #96
+    ret

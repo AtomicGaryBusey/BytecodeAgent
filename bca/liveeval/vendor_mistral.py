@@ -14,7 +14,9 @@ auth, prices and the spend cap differ:
   "text"} answer (`_delta` separates them: reasoning is recorded, never scored); Medium 3.5 sent plain strings and
   no reasoning on the test prompt. Rate limits (headers): 2,000 requests a minute; 15M tokens a minute for Large 4,
   1M for Medium 3.5. GET /v1/models lists mistral-large-4 (alias mistral-large-latest) and mistral-medium-3-5
-  (= mistral-medium-2604, the model Vibe calls mistral-vibe-cli-latest).
+  (= mistral-medium-2604, the model Vibe calls mistral-vibe-cli-latest). 2026-12-18: GET /v1/models lists
+  mistral-5-flash and mistral-5-nano (aliases mistral-5-0-*); both run at the API default and stream reasoning as
+  separate thinking content. A transient {'message': 'Model is not available', 'code': 3800} is fatal; re-run resumes.
 - Auth: MISTRAL_API_KEY, or the first line of BCA_MISTRAL_KEY_FILE (default ~/.config/bca/mistral.key, which must
   not be readable by group or others). The key is never logged. This is the user's Mistral API key; their
   Ring-0-Judge agent draws on the same account's API allowance, so nothing runs without an agreed cap.
@@ -46,8 +48,14 @@ CAP_USD = float(os.environ.get("BCA_MISTRAL_CAP_USD", "0"))
 MODELS = {
     "mistral-large-4": {"price": (1.36, 0.14, 4.18), "max_out": 65_536},
     # Medium 3.5 is not on Mistral's pricing page (2026-11-15); 1.50 / 7.50 is the aggregators' figure, no cached rate
-    # Deprecated 2026-10-31 per its model card (replacement: Large 4); the API still serves it. Not run tool-free.
+    # Deprecated 2026-10-31 per its model card (replacement: Large 4); the API still serves it. Run tool-free
+    # (functions only) 2026-11-25 to 12-01: at the API default it returned no reasoning tokens.
     "mistral-medium-3-5": {"price": (1.50, 1.50, 7.50), "max_out": 65_536},
+    # Mistral 5 (2026-12-18): docs.mistral.ai/inference/pricing lists Flash 0.21 / 0.025 / 0.60 and Nano 0.105 /
+    # 0.0125 / 0.30; the page does not say which tier tab that is and adds +10% for regional endpoints, so the listed
+    # price +10% is booked. GET /v1/models lists both ids (aliases mistral-5-0-flash / -nano). API default effort.
+    "mistral-5-flash": {"price": (0.231, 0.0275, 0.66), "max_out": 65_536},
+    "mistral-5-nano": {"price": (0.1155, 0.01375, 0.33), "max_out": 65_536},
 }
 
 

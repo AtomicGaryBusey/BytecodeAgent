@@ -1,0 +1,3969 @@
+Looking at the requirements carefully, I need to implement a JSON linter in x86-64 assembly that:
+1. Reads all stdin
+2. Validates JSON per RFC 8259
+3. Outputs `ok\n` or `error at N\n`
+4. Tracks the furthest valid position for error reporting
+
+Let me plan the implementation:
+- Read all input into a buffer
+- Recursive descent parser tracking current position
+- Error position = first byte that makes input invalid
+- Handle the edge cases: incomplete input reports error at length
+
+.globl _start
+
+.section .rodata
+msg_ok:     .ascii "ok\n"
+msg_ok_len = . - msg_ok
+msg_err:    .ascii "error at "
+msg_err_len = . - msg_err
+msg_nl:     .ascii "\n"
+
+.bss
+.align 16
+input_buf:  .zero 65536
+.align 8
+# stack-based recursion for objects/arrays; use the call stack itself
+# global state
+g_input_len: .zero 8   # total bytes read
+g_pos:       .zero 8   # current parse position
+g_error_pos: .zero 8   # error position
+
+.text
+
+# ---------------------------------------------------------------------------
+# _start
+# ---------------------------------------------------------------------------
+_start:
+    # Read all input into input_buf
+    xor rbx, rbx                    # total bytes read so far
+read_loop:
+    mov rax, 0                      # sys_read
+    xor rdi, rdi                    # fd=0
+    lea rsi, [rip + input_buf]
+    add rsi, rbx                    # buf + already read
+    mov rdx, 65536
+    sub rdx, rbx                    # remaining space
+    syscall
+    test rax, rax
+    jle read_done                   # 0 = EOF, <0 = error (treat as EOF)
+    add rbx, rax
+    cmp rbx, 65536
+    jl read_loop
+read_done:
+    # store length
+    lea rax, [rip + g_input_len]
+    mov qword ptr [rax], rbx
+
+    # initialize g_pos = 0, g_error_pos = 0
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], 0
+    lea rax, [rip + g_error_pos]
+    mov qword ptr [rax], 0
+
+    # parse: ws value ws EOF
+    call parse_ws
+
+    # after ws, try to parse a value
+    call parse_value
+    test rax, rax
+    jz parse_failed
+
+    # skip trailing ws
+    call parse_ws
+
+    # check we consumed everything
+    lea rax, [rip + g_pos]
+    mov rcx, qword ptr [rax]
+    lea rax, [rip + g_input_len]
+    mov rdx, qword ptr [rax]
+    cmp rcx, rdx
+    jne parse_failed
+
+    # success
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_ok]
+    mov rdx, msg_ok_len
+    syscall
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+parse_failed:
+    # print "error at N\n"
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_err]
+    mov rdx, msg_err_len
+    syscall
+
+    # get error position
+    lea rax, [rip + g_error_pos]
+    mov rdi, qword ptr [rax]
+    # convert to decimal string on stack
+    # write digits
+    call print_uint64
+
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_nl]
+    mov rdx, 1
+    syscall
+
+    mov rax, 60
+    mov rdi, 1
+    syscall
+
+# ---------------------------------------------------------------------------
+# print_uint64: prints rdi as decimal to stdout
+# trashes rax, rcx, rdx, rsi, r8, r9
+# ---------------------------------------------------------------------------
+print_uint64:
+    push rbp
+    mov rbp, rsp
+    sub rsp, 32
+    # digits stored in reverse at [rsp]
+    mov rax, rdi
+    lea r8, [rbp - 20]  # buffer pointer
+    mov r9, r8
+    mov rcx, 0          # digit count
+    test rax, rax
+    jnz 1f
+    mov byte ptr [r9], 0x30
+    inc r9
+    inc rcx
+    jmp 2f
+1:
+    test rax, rax
+    jz 2f
+    xor rdx, rdx
+    mov r10, 10
+    div r10             # but we need r10... use immediate trick
+    # div doesn't support immediate; use rcx
+    # Actually let's use a different approach
+    add dl, 0x30
+    mov byte ptr [r9], dl
+    inc r9
+    inc rcx
+    jmp 1b
+2:
+    # reverse the string in place between r8 and r9-1
+    lea rsi, [r8]
+    lea rdi, [r9 - 1]
+3:
+    cmp rsi, rdi
+    jge 4f
+    mov al, byte ptr [rsi]
+    mov bl, byte ptr [rdi]
+    mov byte ptr [rsi], bl
+    mov byte ptr [rdi], al
+    inc rsi
+    dec rdi
+    jmp 3b
+4:
+    # write
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r8
+    mov rdx, rcx
+    syscall
+    add rsp, 32
+    pop rbp
+    ret
+
+The `div r10` approach has issues. Let me reconsider and write the full, clean implementation:
+
+.globl _start
+
+.section .rodata
+msg_ok:      .ascii "ok\n"
+msg_ok_len = . - msg_ok
+msg_err_pfx: .ascii "error at "
+msg_err_len = . - msg_err_pfx
+msg_nl:      .ascii "\n"
+
+.bss
+.align 16
+input_buf:   .zero 65536
+.align 8
+g_len:       .zero 8
+g_pos:       .zero 8
+g_errpos:    .zero 8
+
+.text
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+# set_error: if g_errpos < g_pos, set g_errpos = g_pos  (no args, no ret val needed)
+# Actually we want g_errpos to be the maximum position reached before failure.
+# We call set_error whenever we fail, passing the current pos.
+# Simpler: update g_errpos = max(g_errpos, g_pos) on every failure.
+
+# peek_char: returns current byte in al (ZF set if at EOF), no advance
+# clobbers: rax, rcx
+peek_char:
+    lea rcx, [rip + g_pos]
+    mov rcx, qword ptr [rcx]
+    lea rax, [rip + g_len]
+    cmp rcx, qword ptr [rax]
+    jge .peek_eof
+    lea rax, [rip + input_buf]
+    movzx eax, byte ptr [rax + rcx]
+    ret
+.peek_eof:
+    xor eax, eax
+    # signal EOF somehow... let's use a flag
+    # Actually return -1 for EOF
+    mov eax, -1
+    ret
+
+This approach is getting complex. Let me write the complete, clean implementation carefully:
+
+.globl _start
+
+.section .rodata
+msg_ok:      .ascii "ok\n"
+.equ msg_ok_len, 3
+msg_err_pfx: .ascii "error at "
+.equ msg_err_pfx_len, 9
+msg_nl:      .ascii "\n"
+
+.bss
+.align 16
+input_buf:  .zero 65536
+.align 8
+g_len:      .zero 8
+g_pos:      .zero 8
+g_errpos:   .zero 8
+
+.text
+
+# Convention:
+#  - parse_* functions: return 1 in rax on success, 0 on failure
+#  - they read/update g_pos
+#  - on failure, they restore g_pos to what it was on entry
+#  - g_errpos = max position reached (updated on any failure attempt)
+#
+# Registers saved across calls: rbx, r12-r15, rbp (callee-saved)
+# We'll use rbx = base of input_buf for fast access
+
+# update_errpos: set g_errpos = max(g_errpos, g_pos)
+# clobbers: rax, rcx
+update_errpos:
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rcx, [rip + g_errpos]
+    cmp rax, qword ptr [rcx]
+    jle 1f
+    mov qword ptr [rcx], rax
+1:
+    ret
+
+# get_pos: returns g_pos in rax
+get_pos:
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    ret
+
+# set_pos: sets g_pos = rdi
+set_pos:
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rdi
+    ret
+
+# cur_byte: returns byte at g_pos in eax (0..255), or -1 if at EOF
+# clobbers: rax, rcx, rdx
+cur_byte:
+    lea rcx, [rip + g_pos]
+    mov rcx, qword ptr [rcx]
+    lea rdx, [rip + g_len]
+    cmp rcx, qword ptr [rdx]
+    jge .cur_eof
+    lea rax, [rip + input_buf]
+    movzx eax, byte ptr [rax + rcx]
+    ret
+.cur_eof:
+    mov eax, -1
+    ret
+
+# advance: increment g_pos by 1
+# clobbers: rax, rcx
+advance:
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1
+    ret
+
+OK this design is very clean. Let me now write the full file:
+
+.globl _start
+
+.section .rodata
+msg_ok:       .ascii "ok\n"
+.equ LEN_OK, 3
+msg_err_pfx:  .ascii "error at "
+.equ LEN_ERR, 9
+msg_nl:       .ascii "\n"
+
+.bss
+.align 16
+input_buf:    .zero 65536
+.align 8
+g_len:        .zero 8
+g_pos:        .zero 8
+g_errpos:     .zero 8
+
+.text
+
+# ─── cur_byte ────────────────────────────────────────────────────────────────
+# Returns current byte [0..255] in eax, or -1 at EOF. No advance.
+cur_byte:
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rcx, [rip + g_len]
+    cmp rax, qword ptr [rcx]
+    jge .Lcb_eof
+    lea rcx, [rip + input_buf]
+    movzx eax, byte ptr [rcx + rax]
+    ret
+.Lcb_eof:
+    mov eax, -1
+    ret
+
+# ─── advance ─────────────────────────────────────────────────────────────────
+advance:
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1
+    ret
+
+# ─── update_errpos ───────────────────────────────────────────────────────────
+update_errpos:
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rcx, [rip + g_errpos]
+    cmp rax, qword ptr [rcx]
+    jle .Lue_done
+    mov qword ptr [rcx], rax
+.Lue_done:
+    ret
+
+# ─── parse_ws ────────────────────────────────────────────────────────────────
+# Skips whitespace. Always succeeds (returns nothing meaningful).
+parse_ws:
+.Lpws_loop:
+    call cur_byte
+    cmp eax, 0x20
+    je .Lpws_adv
+    cmp eax, 0x09
+    je .Lpws_adv
+    cmp eax, 0x0A
+    je .Lpws_adv
+    cmp eax, 0x0D
+    je .Lpws_adv
+    ret
+.Lpws_adv:
+    call advance
+    jmp .Lpws_loop
+
+# ─── parse_value ─────────────────────────────────────────────────────────────
+# Returns 1 in rax on success, 0 on failure.
+parse_value:
+    call cur_byte
+    cmp eax, -1
+    je .Lpv_fail
+    cmp eax, 0x22   # '"'
+    je .Lpv_string
+    cmp eax, 0x7B   # '{'
+    je .Lpv_object
+    cmp eax, 0x5B   # '['
+    je .Lpv_array
+    cmp eax, 0x74   # 't'
+    je .Lpv_true
+    cmp eax, 0x66   # 'f'
+    je .Lpv_false
+    cmp eax, 0x6E   # 'n'
+    je .Lpv_null
+    # number: starts with '-' or digit
+    cmp eax, 0x2D   # '-'
+    je .Lpv_number
+    cmp eax, 0x30   # '0'
+    jl .Lpv_fail
+    cmp eax, 0x39   # '9'
+    jle .Lpv_number
+.Lpv_fail:
+    call update_errpos
+    xor eax, eax
+    ret
+.Lpv_string:
+    call parse_string
+    ret
+.Lpv_object:
+    call parse_object
+    ret
+.Lpv_array:
+    call parse_array
+    ret
+.Lpv_true:
+    call parse_true
+    ret
+.Lpv_false:
+    call parse_false
+    ret
+.Lpv_null:
+    call parse_null
+    ret
+.Lpv_number:
+    call parse_number
+    ret
+
+# ─── parse_literal ───────────────────────────────────────────────────────────
+# rdi = pointer to literal bytes, rsi = length
+# Returns 1 if input matches, advances pos; 0 otherwise.
+parse_literal:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi        # literal ptr
+    mov r12, rsi        # literal len
+    lea rax, [rip + g_pos]
+    mov r13, qword ptr [rax]  # save pos
+    xor rcx, rcx
+.Lpl_loop:
+    cmp rcx, r12
+    jge .Lpl_ok
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rdx, [rip + g_len]
+    cmp rax, qword ptr [rdx]
+    jge .Lpl_fail
+    lea rdx, [rip + input_buf]
+    movzx eax, byte ptr [rdx + rax]
+    movzx edx, byte ptr [rbx + rcx]
+    cmp eax, edx
+    jne .Lpl_fail
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1
+    inc rcx
+    jmp .Lpl_loop
+.Lpl_ok:
+    mov eax, 1
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lpl_fail:
+    call update_errpos
+    # restore pos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], r13
+    xor eax, eax
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ─── parse_true / parse_false / parse_null ───────────────────────────────────
+.section .rodata
+lit_true:  .ascii "true"
+lit_false: .ascii "false"
+lit_null:  .ascii "null"
+
+.text
+parse_true:
+    lea rdi, [rip + lit_true]
+    mov rsi, 4
+    jmp parse_literal
+
+parse_false:
+    lea rdi, [rip + lit_false]
+    mov rsi, 5
+    jmp parse_literal
+
+parse_null:
+    lea rdi, [rip + lit_null]
+    mov rsi, 4
+    jmp parse_literal
+
+# ─── parse_string ────────────────────────────────────────────────────────────
+# Returns 1 on success, 0 on failure.
+parse_string:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]   # save pos
+    # expect '"'
+    call cur_byte
+    cmp eax, 0x22
+    jne .Lps_fail
+    call advance
+.Lps_loop:
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    cmp eax, 0x22   # '"' -> end
+    je .Lps_end
+    cmp eax, 0x5C   # '\'
+    je .Lps_escape
+    # regular char: must be >= 0x20
+    cmp eax, 0x20
+    jl .Lps_fail
+    call advance
+    jmp .Lps_loop
+.Lps_end:
+    call advance
+    mov eax, 1
+    pop rbx
+    ret
+.Lps_escape:
+    call advance   # consume '\'
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    cmp eax, 0x22  # '"'
+    je .Lps_esc_ok
+    cmp eax, 0x5C  # '\'
+    je .Lps_esc_ok
+    cmp eax, 0x2F  # '/'
+    je .Lps_esc_ok
+    cmp eax, 0x62  # 'b'
+    je .Lps_esc_ok
+    cmp eax, 0x66  # 'f'
+    je .Lps_esc_ok
+    cmp eax, 0x6E  # 'n'
+    je .Lps_esc_ok
+    cmp eax, 0x72  # 'r'
+    je .Lps_esc_ok
+    cmp eax, 0x74  # 't'
+    je .Lps_esc_ok
+    cmp eax, 0x75  # 'u'
+    je .Lps_unicode
+    jmp .Lps_fail
+.Lps_esc_ok:
+    call advance
+    jmp .Lps_loop
+.Lps_unicode:
+    call advance   # consume 'u'
+    # 4 hex digits
+    mov ecx, 4
+.Lps_hex_loop:
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    call is_hex_digit
+    test eax, eax
+    jz .Lps_fail
+    call advance
+    dec ecx
+    jnz .Lps_hex_loop
+    jmp .Lps_loop
+.Lps_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+# ─── is_hex_digit ────────────────────────────────────────────────────────────
+# eax = byte to test. Returns 1 in eax if hex digit, 0 otherwise. No side effects.
+is_hex_digit:
+    cmp eax, 0x30
+    jl .Lihd_no
+    cmp eax, 0x39
+    jle .Lihd_yes
+    cmp eax, 0x41
+    jl .Lihd_no
+    cmp eax, 0x46
+    jle .Lihd_yes
+    cmp eax, 0x61
+    jl .Lihd_no
+    cmp eax, 0x66
+    jle .Lihd_yes
+.Lihd_no:
+    xor eax, eax
+    ret
+.Lihd_yes:
+    mov eax, 1
+    ret
+
+# ─── is_digit ────────────────────────────────────────────────────────────────
+# eax = byte. Returns 1 if '0'-'9', 0 otherwise.
+is_digit:
+    cmp eax, 0x30
+    jl .Lid_no
+    cmp eax, 0x39
+    jle .Lid_yes
+.Lid_no:
+    xor eax, eax
+    ret
+.Lid_yes:
+    mov eax, 1
+    ret
+
+# ─── parse_number ────────────────────────────────────────────────────────────
+parse_number:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]   # save pos
+
+    # optional '-'
+    call cur_byte
+    cmp eax, 0x2D   # '-'
+    jne .Lpn_int
+    call advance
+    call cur_byte  # must have digit after '-'
+
+.Lpn_int:
+    # int part
+    cmp eax, 0x30   # '0'
+    je .Lpn_zero
+    cmp eax, 0x31
+    jl .Lpn_fail
+    cmp eax, 0x39
+    jg .Lpn_fail
+    # 1-9 followed by digits
+    call advance
+.Lpn_digits:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_frac
+    call advance
+    jmp .Lpn_digits
+
+.Lpn_zero:
+    # just '0', no more digits
+    call advance
+    jmp .Lpn_frac
+
+.Lpn_frac:
+    # optional frac: '.' digits
+    call cur_byte
+    cmp eax, 0x2E   # '.'
+    jne .Lpn_exp
+    call advance
+    # must have at least one digit
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_fail
+    call advance
+.Lpn_frac_digits:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_exp
+    call advance
+    jmp .Lpn_frac_digits
+
+.Lpn_exp:
+    # optional exp: 'e'/'E' ['+'/'-'] digits
+    call cur_byte
+    cmp eax, 0x65   # 'e'
+    je .Lpn_exp_ok
+    cmp eax, 0x45   # 'E'
+    je .Lpn_exp_ok
+    jmp .Lpn_ok
+
+.Lpn_exp_ok:
+    call advance
+    call cur_byte
+    cmp eax, 0x2B   # '+'
+    je .Lpn_exp_sign
+    cmp eax, 0x2D   # '-'
+    je .Lpn_exp_sign
+    jmp .Lpn_exp_digits
+
+.Lpn_exp_sign:
+    call advance
+
+.Lpn_exp_digits:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_fail
+    call advance
+.Lpn_exp_more:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_ok
+    call advance
+    jmp .Lpn_exp_more
+
+.Lpn_ok:
+    mov eax, 1
+    pop rbx
+    ret
+
+.Lpn_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+# ─── parse_array ─────────────────────────────────────────────────────────────
+parse_array:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+
+    # expect '['
+    call cur_byte
+    cmp eax, 0x5B
+    jne .Lpa_fail
+    call advance
+    call parse_ws
+
+    # check for ']'
+    call cur_byte
+    cmp eax, 0x5D
+    je .Lpa_empty
+
+    # first value
+    call parse_value
+    test eax, eax
+    jz .Lpa_fail
+
+.Lpa_loop:
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x5D   # ']'
+    je .Lpa_empty
+    cmp eax, 0x2C   # ','
+    jne .Lpa_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpa_fail
+    jmp .Lpa_loop
+
+.Lpa_empty:
+    call advance
+    mov eax, 1
+    pop rbx
+    ret
+
+.Lpa_fail_here:
+    call update_errpos
+.Lpa_fail:
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+# ─── parse_object ────────────────────────────────────────────────────────────
+parse_object:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+
+    # expect '{'
+    call cur_byte
+    cmp eax, 0x7B
+    jne .Lpo_fail
+    call advance
+    call parse_ws
+
+    # check for '}'
+    call cur_byte
+    cmp eax, 0x7D
+    je .Lpo_empty
+
+    # first member: string ws ':' ws value
+    call parse_string
+    test eax, eax
+    jz .Lpo_fail
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x3A   # ':'
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpo_fail
+
+.Lpo_loop:
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x7D   # '}'
+    je .Lpo_empty
+    cmp eax, 0x2C   # ','
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_string
+    test eax, eax
+    jz .Lpo_fail
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x3A
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpo_fail
+    jmp .Lpo_loop
+
+.Lpo_empty:
+    call advance
+    mov eax, 1
+    pop rbx
+    ret
+
+.Lpo_fail_here:
+    call update_errpos
+.Lpo_fail:
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+# ─── print_uint64 ────────────────────────────────────────────────────────────
+# rdi = value to print. Clobbers rax, rbx, rcx, rdx, rsi, r8, r9, r10, r11.
+print_uint64:
+    push rbp
+    mov rbp, rsp
+    sub rsp, 24
+    # write digits in reverse into buffer at [rsp]
+    lea r8, [rsp]
+    xor r9, r9      # count
+    mov rax, rdi
+    mov r10, 10
+    test rax, rax
+    jnz .Lpu_loop
+    mov byte ptr [r8], 0x30
+    inc r9
+    jmp .Lpu_rev
+.Lpu_loop:
+    test rax, rax
+    jz .Lpu_rev
+    xor rdx, rdx
+    div r10
+    add dl, 0x30
+    mov byte ptr [r8 + r9], dl
+    inc r9
+    jmp .Lpu_loop
+.Lpu_rev:
+    # reverse r8[0..r9-1]
+    xor rcx, rcx
+    mov r11, r9
+    dec r11
+.Lpu_rev_loop:
+    cmp rcx, r11
+    jge .Lpu_write
+    mov al, byte ptr [r8 + rcx]
+    mov bl, byte ptr [r8 + r11]
+    mov byte ptr [r8 + rcx], bl
+    mov byte ptr [r8 + r11], al
+    inc rcx
+    dec r11
+    jmp .Lpu_rev_loop
+.Lpu_write:
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r8
+    mov rdx, r9
+    syscall
+    add rsp, 24
+    pop rbp
+    ret
+
+# ─── _start ──────────────────────────────────────────────────────────────────
+_start:
+    xor rbx, rbx
+.Lread_loop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, rbx
+    mov rdx, 65536
+    sub rdx, rbx
+    syscall
+    test rax, rax
+    jle .Lread_done
+    add rbx, rax
+    cmp rbx, 65536
+    jl .Lread_loop
+.Lread_done:
+    lea rax, [rip + g_len]
+    mov qword ptr [rax], rbx
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], 0
+    lea rax, [rip + g_errpos]
+    mov qword ptr [rax], 0
+
+    call parse_ws
+    call parse_value
+    test rax, rax
+    jz .Lfailed
+    call parse_ws
+    # check EOF
+    call cur_byte
+    cmp eax, -1
+    jne .Lfailed_eof
+
+    # success
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_ok]
+    mov rdx, LEN_OK
+    syscall
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+.Lfailed_eof:
+    # trailing garbage: set errpos to current pos
+    call update_errpos
+.Lfailed:
+    # update errpos to max of itself and g_len if incomplete
+    # Actually g_errpos was updated by update_errpos calls
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_err_pfx]
+    mov rdx, LEN_ERR
+    syscall
+    lea rax, [rip + g_errpos]
+    mov rdi, qword ptr [rax]
+    call print_uint64
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_nl]
+    mov rdx, 1
+    syscall
+    mov rax, 60
+    mov rdi, 1
+    syscall
+
+Wait, I need to think more carefully about the error position semantics. The spec says: "N is the 0-based offset of the first byte at which the input stops being the beginning of some valid document: the first byte that no valid document could have at that position given all the bytes before it. If every byte of the input is such a valid beginning but the document is incomplete (this includes empty and whitespace-only input), N is the length of the input."
+
+So for `tru` → error at 3 (the 't','r','u' are all valid beginnings, but it's incomplete → N=3=length)
+For `trux` → error at 3 (at position 3, 'x' is not 'e', so it's not a valid continuation)
+For `[1,]` → error at 3 (after `[1,`, the `]` can't appear there in a valid doc)
+
+The key insight is: `g_errpos` should track the maximum position we ever *reached* during parsing, which is the furthest position that was "valid so far". When we fail because there's no byte that could make it valid (EOF), errpos = current position (the length). When we fail because the byte is wrong, errpos = current position (the index of the bad byte).
+
+Actually, the current approach of calling `update_errpos` right before returning failure should work correctly, because:
+- At the point of failure, `g_pos` is at the offending byte (or at EOF=length)
+- We update `g_errpos` to be the max of its current value and `g_pos`
+
+But wait - there's an issue. When `parse_value` fails at EOF (no byte), we call `update_errpos` from `parse_value` which sets `errpos = pos = length`. That's correct for empty/incomplete.
+
+For `trux`: parse_literal("true") will advance t,r,u then see 'x' != 'e', call update_errpos at position 3, then restore pos to 0. That sets errpos=3. Good.
+
+For `[1,]`: parse_array advances to `]` at position 3, calls parse_value which fails and sets errpos=3. The array then fails and restores pos. The main parse_value returns 0, we go to .Lfailed. errpos=3. Good.
+
+For `01`: parse_number sees '0', advances to pos=1, then goes to .Lpn_frac, sees '1' (not '.' or 'e'/'E'), goes to .Lpn_ok... wait, that's wrong! `01` should give error at 1.
+
+Hmm, in parse_number after consuming `0` (the .Lpn_zero path), we jump to .Lpn_frac. At position 1, cur_byte returns '1', which is not '.'. Then we go to .Lpn_exp. '1' is not 'e'/'E'. Then we go to .Lpn_ok, return success. The main parser sees pos=1, then tries parse_ws (pos still 1), then cur_byte returns '1' (not EOF). So we'd be at .Lfailed_eof, calling update_errpos which sets errpos=1. 
+
+But wait, we succeed parse_value (returned 1 for the number "0"), then parse_ws does nothing at '1', then cur_byte returns '1' ≠ -1, so we go to .Lfailed_eof, update_errpos(pos=1), report error at 1. That's correct!
+
+Let me verify `1.e5`: parse_number: advance '1', frac: see '.', advance, need digit, see 'e'→ not digit → .Lpn_fail. At pos=2, update_errpos(2), restore to pos=0, return 0. errpos=2. 
+
+Hmm but wait: when update_errpos is called in .Lpn_fail, what is g_pos? It should be 2 (after consuming '1' and '.'). Let me trace:
+- rbx = 0 (saved pos)
+- cur_byte returns '1', not '-', not '0', is 1-9 → advance → pos=1
+- .Lpn_digits: cur_byte='.' not digit → .Lpn_frac
+- .Lpn_frac: cur_byte='.', advance → pos=2
+- cur_byte='e', is_digit? No → .Lpn_fail
+- update_errpos: g_pos=2, so errpos=2
+- restore pos=0, return 0
+- Main: parse_value fails, errpos=2, report "error at 2" ✓
+
+Let me check `{"a" 1}` → error at 5:
+- parse_object: advance '{' pos=1, parse_ws (none), see '"'
+- parse_string: advance '"', chars 'a', advance '"', pos=4, return 1
+- parse_ws: none
+- cur_byte at pos=4 is ' ', not ':', so .Lpo_fail_here
+- update_errpos: pos=4, errpos=4
+- restore pos=0, return 0
+
+Hmm that gives error at 4, but expected error at 5. Let me re-read the spec...
+
+"N is the 0-based offset of the first byte at which the input stops being the beginning of some valid document"
+
+For `{"a" 1}`: bytes are `{`, `"`, `a`, `"`, ` `, `1`, `}`. After `{"a"`, the next valid byte should be whitespace or `:`. We have ` ` (space) at position 4, which IS valid whitespace. Then at position 5, `1` is not `:`. So error should be at 5.
+
+My parse_object doesn't call parse_ws after the string before checking for ':'. Let me fix that — actually I DO call parse_ws after parse_string:
+
+```
+call parse_string
+call parse_ws      # <-- this
+call cur_byte
+cmp eax, 0x3A   # ':'
+jne .Lpo_fail_here
+```
+
+So after parse_string (pos=4), parse_ws skips the space → pos=5, then cur_byte='1' ≠ ':', so .Lpo_fail_here, update_errpos(5), restore to 0. errpos=5. ✓
+
+Wait but the restore at .Lpo_fail restores to rbx which is the saved pos (0). But update_errpos is called when g_pos=5. Good.
+
+Now let me think about the incomplete case more carefully. For `tru`:
+- parse_true → parse_literal("true", 4)
+- matches 't','r','u', then tries position 3: at EOF (len=3), cur_byte returns -1 at g_pos=3
+- In parse_literal .Lpl_loop: when checking if pos < len, it fails (3 >= 3)
+- Wait, the check is `cmp rax, qword ptr [rdx]` where rax = g_pos. If pos >= len → .Lpl_fail
+- At this point g_pos = 3 (we advanced through 't','r','u')
+- Actually wait: in parse_literal, do we update g_pos as we go? Yes, we do `add qword ptr [rax], 1` each iteration
+- After matching 't' at pos 0, 'r' at pos 1, 'u' at pos 2, pos becomes 3
+- Then we check if pos (3) >= len (3) → yes → .Lpl_fail
+- update_errpos: g_pos=3, errpos=3 ✓
+- restore to rbx (saved pos=0)
+- return 0, main goes to .Lfailed, reports "error at 3" ✓
+
+For `-` → error at 1:
+- parse_number: cur_byte='-', advance → pos=1
+- cur_byte at pos=1 is EOF (-1)
+- cmp eax, 0x30 → -1 < 0x30, fails (je .Lpn_zero branch not taken)
+- Actually: after advancing '-', we fall through to .Lpn_int, then:
+  - `cmp eax, 0x30` ... wait, after advancing '-', I do `call cur_byte` to get next byte, then fall through to the integer check
+
+Actually looking at my code:
+```
+call cur_byte
+cmp eax, 0x2D   # '-'
+jne .Lpn_int
+call advance
+call cur_byte  # must have digit after '-'
+# falls through to .Lpn_int:
+```
+
+After this `call cur_byte` returns -1 (EOF), then we fall into .Lpn_int:
+```
+.Lpn_int:
+    cmp eax, 0x30   # '0'
+    je .Lpn_zero
+    cmp eax, 0x31
+    jl .Lpn_fail    # -1 < 0x31 → .Lpn_fail
+```
+
+At pos=1, update_errpos → errpos=1, restore pos=0. Return 0. Report "error at 1" ✓
+
+Now for `[1] x` → error at 4:
+- parse_value → parse_array
+- '[' advance, ws, '1' parse_value(number) → pos=2
+- loop: ws, cur_byte=']' → advance pos=3, return 1
+- Main: parse_ws: ' ' advance pos=4, cur_byte='x' ≠ -1
+- .Lfailed_eof: update_errpos(4), report "error at 4" ✓
+
+Now let me also think about the `update_errpos` issue in parse_value. When parse_value calls `update_errpos` on failure (the .Lpv_fail path), it doesn't restore pos because there was nothing to restore (it failed before advancing). But what about the sub-calls? Actually parse_value just calls the sub-parsers, which handle their own restoration and errpos updates. The .Lpv_fail case handles when cur_byte returns -1 or an unrecognized character - in that case errpos should be set to current pos.
+
+But there's a subtle issue: if parse_value returns 0, the sub-parser already called update_errpos. The .Lpv_fail branch also calls update_errpos. That's fine, it's idempotent (max operation).
+
+Actually there's a bigger issue: `parse_value` doesn't save/restore pos on failure for the .Lpv_fail case. But in that case, pos wasn't advanced, so there's nothing to restore. The sub-call cases (string/object/array/true/false/null/number) all restore pos on failure themselves. So parse_value itself doesn't need to save/restore.
+
+Wait, but parse_value is called from parse_array and parse_object. If parse_value fails, the sub-parser (parse_array/parse_object) needs pos to be unchanged, and it is because the sub-parsers restore it.
+
+Hmm actually for the .Lpv_fail path: we don't advance, so pos is unchanged. Good. For the sub-call paths: they restore on failure. Good.
+
+There's one more issue: in parse_array, when parse_value fails after a comma:
+```
+call parse_ws
+call parse_value
+test eax, eax
+jz .Lpa_fail
+```
+We go to .Lpa_fail which restores pos to rbx (the original '[' position). But we already advanced past '[', ws, values, commas... The restore is correct (goes back to start).
+
+But wait: should parse_array try to give a better error? Like for `[1, ]`: after the comma, ws, we try parse_value which fails at ']'. parse_value calls update_errpos(3) (the position of ']'). Then parse_array restores pos=0 and returns 0. errpos=3. Report "error at 3" ✓
+
+This looks correct. Now let me also handle the case where parse_number sees a digit after '0' correctly. For `01`: after consuming '0' at .Lpn_zero, pos=1. Then at .Lpn_frac, cur_byte='1', not '.', go to .Lpn_exp, '1' not 'e'/'E', go to .Lpn_ok, return 1. Main: parse_ws, cur_byte='1', not EOF, .Lfailed_eof: update_errpos(1), report error at 1. ✓
+
+Actually I realize I need to double-check the `parse_number` control flow more carefully. After matching digits in .Lpn_int (1-9 case):
+
+```
+.Lpn_int:
+    cmp eax, 0x30   # '0'
+    je .Lpn_zero
+    cmp eax, 0x31
+    jl .Lpn_fail
+    cmp eax, 0x39
+    jg .Lpn_fail
+    call advance
+.Lpn_digits: ...
+```
+
+Wait, `eax` at this point is the byte from the second `call cur_byte` (after consuming '-'), OR the byte from the first `call cur_byte` (if no '-'). The issue is that when there's no '-', we do:
+```
+call cur_byte
+cmp eax, 0x2D   # '-'
+jne .Lpn_int    # jump to .Lpn_int with eax still set
+call advance    # only if '-'
+call cur_byte   # get next byte after '-'
+# fall through to .Lpn_int
+```
+
+So in .Lpn_int, eax contains the current byte (either the first byte if no '-', or the byte after '-'). That's correct.
+
+But there's a subtle bug: `call cur_byte` clobbers `eax`, `rcx`, `rdx`. After `call advance`, we do `call cur_byte` which loads the new byte into `eax`. Then we fall through to `.Lpn_int`. That looks fine.
+
+One more thing: in `is_digit`, the function takes `eax` as input but `call cur_byte` just ran and set `eax`. When I do:
+```
+call cur_byte
+call is_digit
+```
+...`is_digit` reads `eax` as its input and returns 1/0 in `eax`. But `call` itself doesn't change `eax` before entering `is_digit`. So that should be fine.
+
+Wait, `call` doesn't change general-purpose registers except `rsp`. So `eax` is preserved across `call` instruction into the callee. The callee reads it at entry. OK that's correct.
+
+Now let me think about what happens in the digits loop:
+```
+.Lpn_digits:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_frac
+    call advance
+    jmp .Lpn_digits
+```
+
+`call cur_byte` sets `eax` to the byte. Then `call is_digit` takes `eax` as input, returns 1/0 in `eax`. We test that. If 0, go to frac. If 1, advance and loop. Good.
+
+But wait: `call is_digit` - in `is_digit`, the first thing it does is `cmp eax, 0x30`. But `call` itself... hmm. When `call is_digit` executes, `eax` has the value from `cur_byte`. The `call` instruction pushes the return address onto the stack and jumps. `eax` is not changed. So in `is_digit`, `eax` = the byte. ✓
+
+Similarly for `call is_hex_digit`.
+
+Actually I realize there might be an issue in the .Lpn_frac section:
+```
+.Lpn_frac:
+    call cur_byte
+    cmp eax, 0x2E   # '.'
+    jne .Lpn_exp
+    call advance
+    # must have at least one digit
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_fail
+```
+
+This is correct - we call `cur_byte` then `is_digit` which takes `eax`. Fine.
+
+Now let me also think about whether `update_errpos` in `parse_literal` is at the right position. When we're matching character by character and reach EOF or mismatch at position `i`, `g_pos` = start + i (since we advanced `i` times). We call `update_errpos` before restoring. So errpos = max(errpos, start+i). For `tru` (len=3): start=0, we match 3 chars, pos=3=len, fail (pos >= len), errpos=3=len. ✓
+
+For `trux` (len=4): start=0, match t(0),r(1),u(2), then pos=3, try to match 'x' vs 'e' → mismatch, errpos=3. ✓ But wait, we don't restore to start=0 immediately when there's a mismatch - we update errpos first. At that point g_pos=3 (we advanced through 't','r','u' but NOT 'x'). Actually wait, do we advance before comparing? Let me re-check parse_literal:
+
+```
+.Lpl_loop:
+    cmp rcx, r12            # rcx = index, r12 = len
+    jge .Lpl_ok
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rdx, [rip + g_len]
+    cmp rax, qword ptr [rdx]  # check g_pos >= g_len (EOF)
+    jge .Lpl_fail
+    lea rdx, [rip + input_buf]
+    movzx eax, byte ptr [rdx + rax]  # input[g_pos]
+    movzx edx, byte ptr [rbx + rcx]  # literal[rcx]
+    cmp eax, edx
+    jne .Lpl_fail               # mismatch: g_pos hasn't been advanced yet for this char
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1      # advance AFTER matching
+    inc rcx
+    jmp .Lpl_loop
+```
+
+For `trux` matching "true":
+- rcx=0: g_pos=0, input[0]='t', literal[0]='t' → match, advance to g_pos=1
+- rcx=1: g_pos=1, input[1]='r', literal[1]='r' → match, advance to g_pos=2  
+- rcx=2: g_pos=2, input[2]='u', literal[2]='u' → match, advance to g_pos=3
+- rcx=3: g_pos=3, input[3]='x', literal[3]='e' → mismatch → .Lpl_fail
+- At .Lpl_fail: g_pos=3 (NOT advanced past 'x'), update_errpos → errpos=3
+
+That gives "error at 3" for `trux`. ✓
+
+For `tru` (len=3):
+- After matching 't','r','u', g_pos=3
+- rcx=3: g_pos=3, check g_pos >= g_len (3 >= 3) → true → .Lpl_fail
+- errpos=3 ✓
+
+Good. Now let me check `"a<TAB>b"` → error at 2:
+- parse_string: advance '"', pos=1
+- loop: cur_byte='a' (0x61 >= 0x20), advance, pos=2
+- loop: cur_byte=TAB (0x09), which is 0x09 < 0x20 → .Lps_fail
+- update_errpos: g_pos=2, errpos=2 ✓
+- restore to pos=0 (rbx=0)
+
+Wait, rbx in parse_string is saved pos at entry. At entry pos=0 (the '"' is at pos 0). After advancing '"', pos=1. Then 'a' → advance → pos=2. TAB < 0x20 → .Lps_fail: update_errpos(2), restore rbx=0. Return 0. Main: .Lfailed, errpos=2. Report "error at 2" ✓
+
+Everything checks out. Now let me worry about stack usage. The recursion depth can be up to 1000 for nested objects/arrays. Each frame uses:
+- _start: ~0 (uses rbx which is callee-saved, but that's just 1 register)
+- parse_value: pushes nothing (just calls)
+- parse_array: `push rbx` = 8 bytes + call frame = 16 bytes per level
+- parse_object: `push rbx` = 8 bytes + 16 bytes per level
+- parse_string/number/literal: 1 level deep max
+- Each nested value needs: parse_array or parse_object frame + parse_value call + inner parse frame
+
+Actually each level of nesting: parse_array calls parse_value calls parse_array (for deeper nesting). So the call chain for depth 1000 is:
+parse_value → parse_array → parse_ws → ... → parse_value → parse_array → ...
+
+Each `parse_array` call: `push rbx` (8 bytes) + return address from parse_array call (8) + return address from parse_value call (8) + return addresses from parse_ws, cur_byte, advance calls = many frames
+
+The key frames per nesting level:
+- `call parse_value` → 8 bytes return addr
+- Inside parse_value: `call parse_array` → 8 bytes
+- Inside parse_array: `push rbx` → 8 bytes, plus many calls to parse_ws, cur_byte, advance, etc.
+
+For nested arrays `[[[[...]]]]` at depth 1000:
+Per level: parse_array frame (8 for rbx + call depth) + parse_value frame + intermediate calls
+
+Actually the worst case while actively parsing nested arrays is:
+- call stack has 1000 × (call frames of parse_value + parse_array + their callees)
+- Each parse_array: push rbx (8), is called from parse_value (return addr 8), which is called from parse_array's inner loop (return addr 8)
+- Each parse_ws, cur_byte etc. are leaf calls that don't stay on stack simultaneously
+
+The simultaneously live frames for depth N would be:
+- N × (parse_array frame ~32 bytes + parse_value frame ~16 bytes) ≈ 48N bytes
+- For N=1000: ~48KB, well within 1MB stack
+
+Also note: `parse_literal` saves rbx, r12, r13 (3×8 = 24 bytes) + call frames from parse_literal = not deeply called.
+
+The stack should be fine.
+
+One issue I realize: in my print_uint64, I use `r10` for the divisor and push `rbp`. But I also use `r8`, `r9`, `r11` as temporaries. The `div` instruction clobbers `rdx:rax`. Let me make sure the buffer on the stack is 24 bytes (supports up to 20 decimal digits for uint64). 20 bytes is enough. The `sub rsp, 24` gives 24 bytes, properly aligned.
+
+Also in print_uint64, I use `rbx` as `bl` for swapping. But `rbx` is callee-saved! I need to either save it or use a different register. Let me use `r8` and `r9` as the swap registers:
+
+Actually looking at my print_uint64 code:
+```
+.Lpu_rev_loop:
+    mov al, byte ptr [r8 + rcx]
+    mov bl, byte ptr [r8 + r11]   # <-- uses rbx!
+    mov byte ptr [r8 + rcx], bl
+    mov byte ptr [r8 + r11], al
+```
+
+I need to save/restore `rbx` or use a different register. Since this is called from _start (not from any parser that uses rbx), it's OK in practice, but let's be safe. Actually `_start` itself uses `rbx` for the total bytes read. After the read loop and before calling print_uint64, we don't use rbx for anything we need to preserve. So in practice it's fine. But to be strictly correct per ABI (even though we don't use the ABI formally), let me just use `r9` byte:
+
+Actually I'll just push/pop rbx in print_uint64. Or I can use `dl` since rdx is already clobbered by div.
+
+Let me revise: use `dl` for the swap temp (after the div loop, rdx is no longer needed). Actually in the reverse loop, rdx isn't used. Let me just save/restore rbx in print_uint64.
+
+Also I should double-check: `r8` is used as the buffer pointer and `r9` as the count. After `div r10`, `rax` = quotient, `rdx` = remainder. `r10` = 10 (set at start). These should all be fine.
+
+Let me now also think about whether I need to handle the `g_errpos` initialization. I set it to 0, and it starts at 0. For empty input: parse_ws does nothing, parse_value calls cur_byte which returns -1, then .Lpv_fail: update_errpos(pos=0), errpos=0. Main: parse_value returns 0, .Lfailed: report "error at 0" ✓
+
+Whitespace-only input, e.g. ` `: parse_ws advances to pos=1, parse_value at pos=1 (EOF), update_errpos(1), errpos=1. Report "error at 1" = length ✓
+
+Now let me put together the final clean assembly file, being careful about all the details:
+
+.globl _start
+
+.section .rodata
+msg_ok:       .ascii "ok\n"
+.equ LEN_OK, 3
+msg_err_pfx:  .ascii "error at "
+.equ LEN_ERR, 9
+msg_nl:       .ascii "\n"
+lit_true:     .ascii "true"
+lit_false:    .ascii "false"
+lit_null:     .ascii "null"
+
+.bss
+.align 16
+input_buf:    .zero 65536
+.align 8
+g_len:        .zero 8
+g_pos:        .zero 8
+g_errpos:     .zero 8
+
+.text
+
+(then all the functions, then _start)
+
+Let me write the complete file now, being careful about all details:
+
+.globl _start
+
+.section .rodata
+msg_ok:       .ascii "ok\n"
+.equ LEN_OK, 3
+msg_err_pfx:  .ascii "error at "
+.equ LEN_ERR, 9
+msg_nl:       .ascii "\n"
+lit_true_str:  .ascii "true"
+lit_false_str: .ascii "false"
+lit_null_str:  .ascii "null"
+
+.bss
+.align 16
+input_buf:    .zero 65536
+.align 8
+g_len:        .zero 8
+g_pos:        .zero 8
+g_errpos:     .zero 8
+
+.text
+
+# cur_byte: returns input[g_pos] in eax (0..255), or -1 if g_pos >= g_len
+# clobbers: rax, rcx, rdx
+cur_byte:
+    lea rcx, [rip + g_pos]
+    mov rcx, qword ptr [rcx]
+    lea rax, [rip + g_len]
+    cmp rcx, qword ptr [rax]
+    jge .Lcb_eof
+    lea rax, [rip + input_buf]
+    movzx eax, byte ptr [rax + rcx]
+    ret
+.Lcb_eof:
+    mov eax, -1
+    ret
+
+# advance: g_pos += 1
+# clobbers: rax
+advance:
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1
+    ret
+
+# update_errpos: g_errpos = max(g_errpos, g_pos)
+# clobbers: rax, rcx
+update_errpos:
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rcx, [rip + g_errpos]
+    cmp rax, qword ptr [rcx]
+    jle .Lue_ret
+    mov qword ptr [rcx], rax
+.Lue_ret:
+    ret
+
+# parse_ws: skip whitespace bytes (0x20, 0x09, 0x0A, 0x0D)
+# clobbers: rax, rcx, rdx
+parse_ws:
+.Lpws_top:
+    call cur_byte
+    cmp eax, 0x20
+    je .Lpws_adv
+    cmp eax, 0x09
+    je .Lpws_adv
+    cmp eax, 0x0A
+    je .Lpws_adv
+    cmp eax, 0x0D
+    je .Lpws_adv
+    ret
+.Lpws_adv:
+    call advance
+    jmp .Lpws_top
+
+# is_digit: test eax; returns 1 in eax if '0'-'9', else 0
+# clobbers: eax
+is_digit:
+    cmp eax, 0x30
+    jl .Lid_no
+    cmp eax, 0x39
+    jle .Lid_yes
+.Lid_no:
+    xor eax, eax
+    ret
+.Lid_yes:
+    mov eax, 1
+    ret
+
+# is_hex_digit: test eax; returns 1 in eax if hex digit, else 0
+# clobbers: eax
+is_hex_digit:
+    cmp eax, 0x30
+    jl .Lihd_no
+    cmp eax, 0x39
+    jle .Lihd_yes
+    cmp eax, 0x41
+    jl .Lihd_no
+    cmp eax, 0x46
+    jle .Lihd_yes
+    cmp eax, 0x61
+    jl .Lihd_no
+    cmp eax, 0x66
+    jle .Lihd_yes
+.Lihd_no:
+    xor eax, eax
+    ret
+.Lihd_yes:
+    mov eax, 1
+    ret
+
+# parse_literal: rdi=ptr, rsi=len; returns 1 on match (advancing g_pos), 0 on fail
+# clobbers: rax, rcx, rdx; saves/restores rbx, r12, r13
+parse_literal:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    lea rax, [rip + g_pos]
+    mov r13, qword ptr [rax]  # saved pos
+    xor rcx, rcx              # index
+.Lpl_loop:
+    cmp rcx, r12
+    jge .Lpl_ok
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rdx, [rip + g_len]
+    cmp rax, qword ptr [rdx]
+    jge .Lpl_fail
+    lea rdx, [rip + input_buf]
+    movzx eax, byte ptr [rdx + rax]
+    movzx edx, byte ptr [rbx + rcx]
+    cmp eax, edx
+    jne .Lpl_fail
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1
+    inc rcx
+    jmp .Lpl_loop
+.Lpl_ok:
+    mov eax, 1
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lpl_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], r13
+    xor eax, eax
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+parse_true:
+    lea rdi, [rip + lit_true_str]
+    mov rsi, 4
+    jmp parse_literal
+
+parse_false:
+    lea rdi, [rip + lit_false_str]
+    mov rsi, 5
+    jmp parse_literal
+
+parse_null:
+    lea rdi, [rip + lit_null_str]
+    mov rsi, 4
+    jmp parse_literal
+
+# parse_string: returns 1 on success (g_pos past closing '"'), 0 on fail
+# saves/restores rbx (caller's), uses rcx internally
+parse_string:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    # expect '"'
+    call cur_byte
+    cmp eax, 0x22
+    jne .Lps_fail
+    call advance
+.Lps_char:
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    cmp eax, 0x22   # '"'
+    je .Lps_close
+    cmp eax, 0x5C   # '\'
+    je .Lps_esc
+    cmp eax, 0x20
+    jl .Lps_fail    # control char
+    call advance
+    jmp .Lps_char
+.Lps_close:
+    call advance
+    mov eax, 1
+    pop rbx
+    ret
+.Lps_esc:
+    call advance    # consume '\'
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    cmp eax, 0x22
+    je .Lps_esc1
+    cmp eax, 0x5C
+    je .Lps_esc1
+    cmp eax, 0x2F
+    je .Lps_esc1
+    cmp eax, 0x62   # 'b'
+    je .Lps_esc1
+    cmp eax, 0x66   # 'f'
+    je .Lps_esc1
+    cmp eax, 0x6E   # 'n'
+    je .Lps_esc1
+    cmp eax, 0x72   # 'r'
+    je .Lps_esc1
+    cmp eax, 0x74   # 't'
+    je .Lps_esc1
+    cmp eax, 0x75   # 'u'
+    je .Lps_uni
+    jmp .Lps_fail
+.Lps_esc1:
+    call advance
+    jmp .Lps_char
+.Lps_uni:
+    call advance    # consume 'u'
+    mov ecx, 4
+.Lps_hex:
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    call is_hex_digit
+    test eax, eax
+    jz .Lps_fail
+    call advance
+    dec ecx
+    jnz .Lps_hex
+    jmp .Lps_char
+.Lps_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+# parse_number: returns 1 on success, 0 on fail
+parse_number:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x2D   # '-'
+    jne .Lpn_int
+    call advance
+    call cur_byte
+    # fall through to int check with new cur_byte in eax
+.Lpn_int:
+    cmp eax, 0x30   # '0'
+    je .Lpn_zero
+    cmp eax, 0x31
+    jl .Lpn_fail
+    cmp eax, 0x39
+    jg .Lpn_fail
+    call advance
+.Lpn_dig1:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_frac
+    call advance
+    jmp .Lpn_dig1
+.Lpn_zero:
+    call advance
+    # no digits follow '0' in int part
+.Lpn_frac:
+    call cur_byte
+    cmp eax, 0x2E   # '.'
+    jne .Lpn_exp
+    call advance
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_fail    # need at least one digit after '.'
+    call advance
+.Lpn_fdig:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_exp
+    call advance
+    jmp .Lpn_fdig
+.Lpn_exp:
+    call cur_byte
+    cmp eax, 0x65   # 'e'
+    je .Lpn_eok
+    cmp eax, 0x45   # 'E'
+    je .Lpn_eok
+    jmp .Lpn_ok
+.Lpn_eok:
+    call advance
+    call cur_byte
+    cmp eax, 0x2B   # '+'
+    je .Lpn_esign
+    cmp eax, 0x2D   # '-'
+    je .Lpn_esign
+    jmp .Lpn_edig0
+.Lpn_esign:
+    call advance
+.Lpn_edig0:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_fail    # need at least one digit in exp
+    call advance
+.Lpn_edig:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_ok
+    call advance
+    jmp .Lpn_edig
+.Lpn_ok:
+    mov eax, 1
+    pop rbx
+    ret
+.Lpn_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+# parse_array: returns 1 on success, 0 on fail
+parse_array:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x5B   # '['
+    jne .Lpa_fail
+    call advance
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x5D   # ']' -> empty
+    je .Lpa_close
+    # first element
+    call parse_value
+    test eax, eax
+    jz .Lpa_fail
+.Lpa_loop:
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x5D
+    je .Lpa_close
+    cmp eax, 0x2C   # ','
+    jne .Lpa_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpa_fail
+    jmp .Lpa_loop
+.Lpa_close:
+    call advance
+    mov eax, 1
+    pop rbx
+    ret
+.Lpa_fail_here:
+    call update_errpos
+.Lpa_fail:
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+# parse_object: returns 1 on success, 0 on fail
+parse_object:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x7B   # '{'
+    jne .Lpo_fail
+    call advance
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x7D   # '}' -> empty
+    je .Lpo_close
+    # first member
+    call parse_string
+    test eax, eax
+    jz .Lpo_fail
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x3A   # ':'
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpo_fail
+.Lpo_loop:
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x7D
+    je .Lpo_close
+    cmp eax, 0x2C
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_string
+    test eax, eax
+    jz .Lpo_fail
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x3A
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpo_fail
+    jmp .Lpo_loop
+.Lpo_close:
+    call advance
+    mov eax, 1
+    pop rbx
+    ret
+.Lpo_fail_here:
+    call update_errpos
+.Lpo_fail:
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+# parse_value: dispatch on current byte; returns 1 on success, 0 on fail
+parse_value:
+    call cur_byte
+    cmp eax, 0x22   # '"'
+    je .Lpv_str
+    cmp eax, 0x7B   # '{'
+    je .Lpv_obj
+    cmp eax, 0x5B   # '['
+    je .Lpv_arr
+    cmp eax, 0x74   # 't'
+    je .Lpv_true
+    cmp eax, 0x66   # 'f'
+    je .Lpv_false
+    cmp eax, 0x6E   # 'n'
+    je .Lpv_null
+    cmp eax, 0x2D   # '-'
+    je .Lpv_num
+    cmp eax, 0x30   # '0'
+    jl .Lpv_fail
+    cmp eax, 0x39   # '9'
+    jle .Lpv_num
+.Lpv_fail:
+    call update_errpos
+    xor eax, eax
+    ret
+.Lpv_str:
+    call parse_string
+    ret
+.Lpv_obj:
+    call parse_object
+    ret
+.Lpv_arr:
+    call parse_array
+    ret
+.Lpv_true:
+    call parse_true
+    ret
+.Lpv_false:
+    call parse_false
+    ret
+.Lpv_null:
+    call parse_null
+    ret
+.Lpv_num:
+    call parse_number
+    ret
+
+# print_uint64: rdi = value, prints decimal to stdout
+# clobbers: rax, rbx, rcx, rdx, rsi, r8, r9, r10, r11 (via syscall)
+print_uint64:
+    push rbp
+    push rbx
+    mov rbp, rsp
+    sub rsp, 24     # 20-byte digit buffer + padding
+    lea r8, [rsp]
+    xor r9, r9      # digit count
+    mov rax, rdi
+    mov r10, 10
+    test rax, rax
+    jnz .Lpu_loop
+    mov byte ptr [r8], 0x30
+    mov r9, 1
+    jmp .Lpu_rev
+.Lpu_loop:
+    test rax, rax
+    jz .Lpu_rev
+    xor rdx, rdx
+    div r10
+    add dl, 0x30
+    mov byte ptr [r8 + r9], dl
+    inc r9
+    jmp .Lpu_loop
+.Lpu_rev:
+    xor rcx, rcx
+    mov rbx, r9
+    dec rbx
+.Lpu_rl:
+    cmp rcx, rbx
+    jge .Lpu_wrt
+    movzx eax, byte ptr [r8 + rcx]
+    movzx edx, byte ptr [r8 + rbx]
+    mov byte ptr [r8 + rcx], dl
+    mov byte ptr [r8 + rbx], al
+    inc rcx
+    dec rbx
+    jmp .Lpu_rl
+.Lpu_wrt:
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r8
+    mov rdx, r9
+    syscall
+    add rsp, 24
+    pop rbx
+    pop rbp
+    ret
+
+_start:
+    xor rbx, rbx
+.Lrdlp:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, rbx
+    mov rdx, 65536
+    sub rdx, rbx
+    syscall
+    test rax, rax
+    jle .Lrddone
+    add rbx, rax
+    cmp rbx, 65536
+    jl .Lrdlp
+.Lrddone:
+    lea rax, [rip + g_len]
+    mov qword ptr [rax], rbx
+    # g_pos and g_errpos are already 0 (bss)
+
+    call parse_ws
+    call parse_value
+    test rax, rax
+    jz .Lmfail
+    call parse_ws
+    call cur_byte
+    cmp eax, -1
+    jne .Lmtrail
+
+    # success
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_ok]
+    mov rdx, LEN_OK
+    syscall
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+.Lmtrail:
+    # trailing garbage
+    call update_errpos
+.Lmfail:
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_err_pfx]
+    mov rdx, LEN_ERR
+    syscall
+    lea rax, [rip + g_errpos]
+    mov rdi, qword ptr [rax]
+    call print_uint64
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_nl]
+    mov rdx, 1
+    syscall
+    mov rax, 60
+    mov rdi, 1
+    syscall
+
+Wait, I have a subtle issue in `parse_value`: it can be called recursively (via parse_array/parse_object), and when it fails it calls `update_errpos`. But `update_errpos` uses `rax` and `rcx`. Parse_value itself doesn't save any registers - it's fine since it only saves/restores through the callees.
+
+Actually wait: in parse_value, when I do:
+```
+call cur_byte    # eax = current byte
+cmp eax, 0x22
+je .Lpv_str
+...
+.Lpv_fail:
+    call update_errpos
+    xor eax, eax
+    ret
+```
+
+When we reach .Lpv_fail, `update_errpos` is called, which sets errpos = max(errpos, g_pos). Since we haven't advanced g_pos, this is the position where we got the bad/no byte. That's correct.
+
+Then `xor eax, eax` and return 0.
+
+But what about the caller? After `call parse_value`, the caller tests `eax` for 0/1. If 0, it jumps to its fail path. The callers (parse_array, parse_object) save their initial `g_pos` in `rbx` and restore it on failure. That's fine.
+
+One more thing: in parse_array and parse_object, after `call parse_value` with jz to fail, `g_pos` has been restored by parse_value's sub-parsers (parse_array etc.) if they failed. But parse_value itself... does it restore g_pos? No! When parse_value fails at .Lpv_fail (before dispatching), g_pos is unchanged. When parse_value calls a sub-parser that fails, the sub-parser restores g_pos to where it was when that sub-parser was entered. So after parse_value returns 0, g_pos should be unchanged from when parse_value was called.
+
+Wait: parse_value calls, say, parse_array. parse_array saves g_pos in rbx at entry, then fails, restores g_pos from rbx. Returns 0. parse_value gets rax=0, reaches `ret`. g_pos = what it was when parse_value was called. ✓
+
+For parse_value at .Lpv_fail: g_pos unchanged. ✓
+
+OK, I think the logic is sound. Let me also think about one edge case in `is_digit` that could cause an issue. When called with eax=-1 (0xFFFFFFFF):
+- `cmp eax, 0x30` → -1 (unsigned: big number) compared to 0x30. Actually `cmp eax, 0x30` does signed comparison? No, cmp is bitwise. With `jl` (signed less), -1 < 0x30 is true (since -1 as signed is negative). So `jl .Lid_no` is taken. Returns 0. ✓
+
+For `is_hex_digit` with eax=-1: same, `cmp eax, 0x30` then `jl .Lihd_no`, -1 < 0x30 (signed), jump taken. Returns 0. ✓
+
+Actually wait: in `parse_number`, I do `call cur_byte` then fall through to .Lpn_int without loading eax again. Let me trace once more:
+
+```
+parse_number:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte           # eax = cur byte or -1
+    cmp eax, 0x2D           # '-'?
+    jne .Lpn_int            # if not '-', jump with eax still set
+    call advance            # consume '-'
+    call cur_byte           # eax = new cur byte
+    # fall through to .Lpn_int
+.Lpn_int:
+    cmp eax, 0x30           # eax is current byte (or -1)
+    je .Lpn_zero
+    cmp eax, 0x31
+    jl .Lpn_fail
+    cmp eax, 0x39
+    jg .Lpn_fail
+    call advance
+.Lpn_dig1:
+    call cur_byte
+    call is_digit
+    ...
+```
+
+For just `-` as input: cur_byte='−', advance to pos=1, cur_byte=-1 (EOF), .Lpn_int: cmp -1, 0x30 → ne; cmp -1, 0x31 → signed: -1 < 0x31, so `jl .Lpn_fail`. update_errpos(1), restore to 0, return 0. ✓
+
+Actually I need to double check: `cmp eax, 0x30` then `je .Lpn_zero` - does this compare correctly when eax=-1? -1 ≠ 0x30, so no jump. Then `cmp eax, 0x31` with `jl .Lpn_fail` - signed comparison, -1 < 0x31 is true, jump to fail. ✓
+
+And for eax=0x2F (less than '0'):
+- cmp 0x2F, 0x30 → ne
+- cmp 0x2F, 0x31 → signed: 0x2F < 0x31 → jl taken → fail ✓
+
+For eax=0x3A (greater than '9'):
+- cmp 0x3A, 0x30 → ne
+- cmp 0x3A, 0x31 → 0x3A > 0x31 → jl not taken
+- cmp 0x3A, 0x39 → 0x3A > 0x39 → jg .Lpn_fail ✓
+
+Alright. Now in `parse_ws`, I call `cur_byte` which clobbers `rax`, `rcx`, `rdx`. Then I call `advance` which clobbers `rax`. That's fine since we just loop.
+
+One issue: in my `is_digit` function, the input is `eax` but `call cur_byte` just ran. The `call` instruction doesn't modify `eax`. So when `is_digit` starts, `eax` = whatever `cur_byte` returned. ✓
+
+Similarly for `is_hex_digit`.
+
+But in `parse_number` around `.Lpn_dig1`:
+```
+.Lpn_dig1:
+    call cur_byte    # eax = current byte
+    call is_digit    # eax = 1 or 0
+    test eax, eax
+    jz .Lpn_frac
+    call advance
+    jmp .Lpn_dig1
+```
+
+`call cur_byte` → eax = byte
+`call is_digit` → eax = 1/0
+
+`call is_digit` takes eax as input. When we call `is_digit`, eax has the byte from `cur_byte`. The `call` instruction pushes return addr and jumps. `eax` unchanged at entry of `is_digit`. ✓
+
+After `call is_digit`, eax = 1 or 0. Test/jz works. ✓
+
+I think everything is correct. Let me now also double check the `parse_string` failure case with control chars: for `"a\tb"` (literal TAB, not escape):
+- advance '"', pos=1
+- 'a' >= 0x20, advance, pos=2
+- TAB=0x09 < 0x20 → .Lps_fail
+- update_errpos(2), restore rbx=0, return 0
+- errpos=2 → "error at 2" ✓
+
+And `"a\tb"` with backslash-t (valid escape): `"a\tb"` = `"`, `a`, `\`, `t`, `b`, `"`:
+- advance '"', pos=1
+- 'a' advance, pos=2
+- '\\' → .Lps_esc: advance '\\', pos=3
+- cur_byte='t' → .Lps_esc1: advance 't', pos=4
+- 'b' advance, pos=5
+- '"' → .Lps_close: advance, pos=6
+- return 1 ✓
+
+Now let me check the `\uXXXX` case:
+```
+.Lps_uni:
+    call advance    # consume 'u'
+    mov ecx, 4
+.Lps_hex:
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    call is_hex_digit
+    test eax, eax
+    jz .Lps_fail
+    call advance
+    dec ecx
+    jnz .Lps_hex
+    jmp .Lps_char
+```
+
+`call cur_byte` → eax = byte (or -1)
+Check for EOF: `cmp eax, -1 / je .Lps_fail` - but wait, -1 as int32 is 0xFFFFFFFF. Is `is_hex_digit` called with eax=-1? No, we check for -1 first. Good.
+
+After `cmp eax, -1 / je .Lps_fail`, we fall through. Then `call is_hex_digit` - but at this point eax still has the value from `cur_byte`. The compare and jump don't modify eax. ✓
+
+Wait, is there an issue with `cmp eax, -1`? The value from `cur_byte` is 0xFFFFFFFF (which is -1 as int32) when at EOF. `cmp eax, -1` → `cmp eax, 0xFFFFFFFF` (since -1 as imm32 sign-extends to 0xFFFFFFFF). The comparison is bitwise subtraction. 0xFFFFFFFF - 0xFFFFFFFF = 0, ZF=1. `je .Lps_fail` → jump. ✓
+
+Actually I need to double check: in cur_byte at EOF:
+```
+.Lcb_eof:
+    mov eax, -1
+    ret
+```
+`mov eax, -1` moves 0xFFFFFFFF into eax (and zero-extends to rax? No: `mov eax, -1` moves the 32-bit value, which zero-extends to rax = 0x00000000FFFFFFFF). Actually `mov eax, -1` sign-extends the 8-bit immediate -1 to 32 bits: eax = 0xFFFFFFFF. And since it's a 32-bit op, it zero-extends: rax = 0x00000000FFFFFFFF.
+
+So when we `cmp eax, -1`: eax = 0xFFFFFFFF, immediate -1 sign-extends to 32 bits = 0xFFFFFFFF. Equal! ZF=1. `je` taken. ✓
+
+For `cmp eax, 0x2D` etc. in parse_value etc., when eax = 0xFFFFFFFF (EOF): 0xFFFFFFFF ≠ 0x2D, etc. Eventually reach `.Lpv_fail`. update_errpos called. ✓
+
+OK I believe the implementation is correct. There's one more thing to check: in `parse_string`, the `ecx` register is used for the hex digit count (`mov ecx, 4`). But `cur_byte` clobbers `rcx`! Let me check:
+
+```
+.Lps_uni:
+    call advance    # consume 'u'
+    mov ecx, 4      # <-- set ecx
+.Lps_hex:
+    call cur_byte   # <-- clobbers rcx!
+    cmp eax, -1
+    je .Lps_fail
+    call is_hex_digit
+    test eax, eax
+    jz .Lps_fail
+    call advance    # <-- clobbers rax only
+    dec ecx         # <-- ecx was clobbered by cur_byte!
+    jnz .Lps_hex
+```
+
+This is a bug! `cur_byte` clobbers `rcx`. I need to use a saved register for the counter. 
+
+In `parse_string`, I already use `rbx` as the saved pos. I need to save another register for the hex counter. Let me use `r12` (callee-saved):
+
+Actually, let me restructure parse_string to use a stack variable for the counter, or use r12 (save/restore in parse_string's prologue).
+
+Let me revise parse_string to push r12, use r12 as the hex digit counter:
+
+```
+parse_string:
+    push rbx
+    push r12
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    ...
+.Lps_uni:
+    call advance
+    mov r12d, 4
+.Lps_hex:
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    call is_hex_digit
+    test eax, eax
+    jz .Lps_fail
+    call advance
+    dec r12d
+    jnz .Lps_hex
+    jmp .Lps_char
+...
+.Lps_close:
+    ...
+    pop r12
+    pop rbx
+    ret
+.Lps_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+```
+
+Good. Let me incorporate this fix.
+
+Also I should check: in `cur_byte`, I do:
+```
+lea rcx, [rip + g_pos]
+mov rcx, qword ptr [rcx]   # rcx = g_pos value
+```
+This clobbers rcx (obviously). Then:
+```
+lea rax, [rip + g_len]
+cmp rcx, qword ptr [rax]
+```
+rax and rcx are both clobbered. That's why the comment says "clobbers: rax, rcx, rdx" (rdx isn't actually clobbered in the success path, but let me check... no, in the success path: `lea rax, ...; movzx eax, byte ptr [rax + rcx]` only uses rax and rcx. rdx is listed as clobbered for safety since it's used by syscall clobber, but actually `cur_byte` doesn't clobber rdx.)
+
+Actually I was being overly conservative. Let me check: in `cur_byte`:
+- Uses: rax (for lea, then movzx result), rcx (for g_pos value)
+- rdx is NOT used in cur_byte
+
+So `cur_byte` only clobbers `rax` and `rcx`. Good - this means in `parse_number`:
+
+```
+.Lpn_eok:
+    call advance
+    call cur_byte
+    cmp eax, 0x2B   # '+'
+    je .Lpn_esign
+    cmp eax, 0x2D   # '-'
+    je .Lpn_esign
+    jmp .Lpn_edig0
+.Lpn_esign:
+    call advance
+.Lpn_edig0:
+    call cur_byte
+    call is_digit
+```
+
+Fine.
+
+And in parse_array's loop:
+```
+.Lpa_loop:
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x5D
+    je .Lpa_close
+    cmp eax, 0x2C
+    jne .Lpa_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpa_fail
+    jmp .Lpa_loop
+```
+
+`parse_ws` clobbers rax, rcx (through cur_byte). After parse_ws returns, we call cur_byte which clobbers rax and rcx but that's fine since we just check eax. ✓
+
+I think the implementation is solid. Let me write the final file. I need to also check the `advance` function - it only uses `rax` for the memory op:
+
+```
+advance:
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1
+    ret
+```
+
+Clobbers: rax. ✓
+
+And `update_errpos`:
+```
+update_errpos:
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rcx, [rip + g_errpos]
+    cmp rax, qword ptr [rcx]
+    jle .Lue_ret
+    mov qword ptr [rcx], rax
+.Lue_ret:
+    ret
+```
+
+Clobbers: rax, rcx. ✓
+
+Now let me also think about whether I need to handle the case in `parse_value` where after a sub-parser call fails, I need to do something. Looking at:
+
+```
+.Lpv_str:
+    call parse_string
+    ret
+.Lpv_obj:
+    call parse_object
+    ret
+...
+```
+
+If parse_string fails (returns 0), parse_value returns 0. The errpos was already updated by parse_string's failure handler. ✓
+
+Actually there's one tricky case in parse_value: for input like `[` (incomplete array). parse_value → parse_array. parse_array: advances '[', parse_ws, cur_byte=-1 (EOF), ']'? No. parse_value: cur_byte=-1, .Lpv_fail: update_errpos(1), returns 0. parse_array sees 0, .Lpa_fail: restore pos=0, return 0. parse_value (outer) returns 0. errpos=1. Main: .Lmfail. Output "error at 1". 
+
+But wait: for `[`, the input length is 1. The expected output should be "error at 1" (incomplete, N=length=1). ✓
+
+For `{}` (valid empty object): parse_object: '{' advance pos=1, ws, cur_byte='}', .Lpo_close: advance pos=2, return 1. parse_value returns 1. parse_ws: EOF. cur_byte=-1. Main: success. ✓
+
+For `{` (incomplete): parse_object: '{' advance pos=1, ws, cur_byte=-1, '}' ? No. parse_string: cur_byte=-1, not '"', .Lps_fail: update_errpos(1), return 0. parse_object sees 0, .Lpo_fail: restore pos=0, return 0. errpos=1. "error at 1" ✓
+
+For `{"` (incomplete): parse_object: '{' advance, ws, parse_string: advance '"', loop: cur_byte=-1, .Lps_fail: update_errpos(2). restore pos=1. return 0. parse_object: .Lpo_fail: restore pos=0, return 0. errpos=2. "error at 2" ✓
+
+For `{"a":` (incomplete): parse_object: '{' advance pos=1, ws, parse_string "a" succeeds pos=4, ws, ':' advance pos=5, ws, parse_value: cur_byte=-1, .Lpv_fail: update_errpos(5), return 0. parse_object: .Lpo_fail: restore pos=0. errpos=5. "error at 5" ✓
+
+Actually I realize there's an issue in my restore logic. When parse_object fails at .Lpo_fail_here or .Lpo_fail, it restores g_pos to `rbx` which was set at the very start of parse_object. But what about intermediate state? The errpos has been updated to the furthest position reached. The pos is restored to the start. That's correct behavior: the caller (parse_value) returns 0, and the caller's caller (parse_array or main) knows the parse failed.
+
+One last thing: in `_start`, after the read loop, `g_pos` and `g_errpos` are in `.bss` which is zero-initialized. So they start at 0. ✓
+
+I'm satisfied the implementation is correct. Let me write the final clean version:
+
+.globl _start
+
+.section .rodata
+msg_ok:        .ascii "ok\n"
+.equ LEN_OK, 3
+msg_err_pfx:   .ascii "error at "
+.equ LEN_ERR, 9
+msg_nl:        .ascii "\n"
+lit_true_b:    .ascii "true"
+lit_false_b:   .ascii "false"
+lit_null_b:    .ascii "null"
+
+.bss
+.align 16
+input_buf:     .zero 65536
+.align 8
+g_len:         .zero 8
+g_pos:         .zero 8
+g_errpos:      .zero 8
+
+.text
+
+cur_byte:
+    lea rcx, [rip + g_pos]
+    mov rcx, qword ptr [rcx]
+    lea rax, [rip + g_len]
+    cmp rcx, qword ptr [rax]
+    jge .Lcb_eof
+    lea rax, [rip + input_buf]
+    movzx eax, byte ptr [rax + rcx]
+    ret
+.Lcb_eof:
+    mov eax, -1
+    ret
+
+advance:
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1
+    ret
+
+update_errpos:
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rcx, [rip + g_errpos]
+    cmp rax, qword ptr [rcx]
+    jle .Lue_ret
+    mov qword ptr [rcx], rax
+.Lue_ret:
+    ret
+
+parse_ws:
+.Lpws_top:
+    call cur_byte
+    cmp eax, 0x20
+    je .Lpws_adv
+    cmp eax, 0x09
+    je .Lpws_adv
+    cmp eax, 0x0A
+    je .Lpws_adv
+    cmp eax, 0x0D
+    je .Lpws_adv
+    ret
+.Lpws_adv:
+    call advance
+    jmp .Lpws_top
+
+is_digit:
+    cmp eax, 0x30
+    jl .Lid_no
+    cmp eax, 0x39
+    jle .Lid_yes
+.Lid_no:
+    xor eax, eax
+    ret
+.Lid_yes:
+    mov eax, 1
+    ret
+
+is_hex_digit:
+    cmp eax, 0x30
+    jl .Lihd_no
+    cmp eax, 0x39
+    jle .Lihd_yes
+    cmp eax, 0x41
+    jl .Lihd_no
+    cmp eax, 0x46
+    jle .Lihd_yes
+    cmp eax, 0x61
+    jl .Lihd_no
+    cmp eax, 0x66
+    jle .Lihd_yes
+.Lihd_no:
+    xor eax, eax
+    ret
+.Lihd_yes:
+    mov eax, 1
+    ret
+
+parse_literal:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    lea rax, [rip + g_pos]
+    mov r13, qword ptr [rax]
+    xor rcx, rcx
+.Lpl_loop:
+    cmp rcx, r12
+    jge .Lpl_ok
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rdx, [rip + g_len]
+    cmp rax, qword ptr [rdx]
+    jge .Lpl_fail
+    lea rdx, [rip + input_buf]
+    movzx eax, byte ptr [rdx + rax]
+    movzx edx, byte ptr [rbx + rcx]
+    cmp eax, edx
+    jne .Lpl_fail
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1
+    inc rcx
+    jmp .Lpl_loop
+.Lpl_ok:
+    mov eax, 1
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lpl_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], r13
+    xor eax, eax
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+parse_true:
+    lea rdi, [rip + lit_true_b]
+    mov rsi, 4
+    jmp parse_literal
+
+parse_false:
+    lea rdi, [rip + lit_false_b]
+    mov rsi, 5
+    jmp parse_literal
+
+parse_null:
+    lea rdi, [rip + lit_null_b]
+    mov rsi, 4
+    jmp parse_literal
+
+parse_string:
+    push rbx
+    push r12
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x22
+    jne .Lps_fail
+    call advance
+.Lps_char:
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    cmp eax, 0x22
+    je .Lps_close
+    cmp eax, 0x5C
+    je .Lps_esc
+    cmp eax, 0x20
+    jl .Lps_fail
+    call advance
+    jmp .Lps_char
+.Lps_close:
+    call advance
+    mov eax, 1
+    pop r12
+    pop rbx
+    ret
+.Lps_esc:
+    call advance
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    cmp eax, 0x22
+    je .Lps_esc1
+    cmp eax, 0x5C
+    je .Lps_esc1
+    cmp eax, 0x2F
+    je .Lps_esc1
+    cmp eax, 0x62
+    je .Lps_esc1
+    cmp eax, 0x66
+    je .Lps_esc1
+    cmp eax, 0x6E
+    je .Lps_esc1
+    cmp eax, 0x72
+    je .Lps_esc1
+    cmp eax, 0x74
+    je .Lps_esc1
+    cmp eax, 0x75
+    je .Lps_uni
+    jmp .Lps_fail
+.Lps_esc1:
+    call advance
+    jmp .Lps_char
+.Lps_uni:
+    call advance
+    mov r12d, 4
+.Lps_hex:
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    call is_hex_digit
+    test eax, eax
+    jz .Lps_fail
+    call advance
+    dec r12d
+    jnz .Lps_hex
+    jmp .Lps_char
+.Lps_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+
+parse_number:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x2D
+    jne .Lpn_int
+    call advance
+    call cur_byte
+.Lpn_int:
+    cmp eax, 0x30
+    je .Lpn_zero
+    cmp eax, 0x31
+    jl .Lpn_fail
+    cmp eax, 0x39
+    jg .Lpn_fail
+    call advance
+.Lpn_dig1:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_frac
+    call advance
+    jmp .Lpn_dig1
+.Lpn_zero:
+    call advance
+.Lpn_frac:
+    call cur_byte
+    cmp eax, 0x2E
+    jne .Lpn_exp
+    call advance
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_fail
+    call advance
+.Lpn_fdig:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_exp
+    call advance
+    jmp .Lpn_fdig
+.Lpn_exp:
+    call cur_byte
+    cmp eax, 0x65
+    je .Lpn_eok
+    cmp eax, 0x45
+    je .Lpn_eok
+    jmp .Lpn_ok
+.Lpn_eok:
+    call advance
+    call cur_byte
+    cmp eax, 0x2B
+    je .Lpn_esign
+    cmp eax, 0x2D
+    je .Lpn_esign
+    jmp .Lpn_edig0
+.Lpn_esign:
+    call advance
+.Lpn_edig0:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_fail
+    call advance
+.Lpn_edig:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_ok
+    call advance
+    jmp .Lpn_edig
+.Lpn_ok:
+    mov eax, 1
+    pop rbx
+    ret
+.Lpn_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+parse_array:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x5B
+    jne .Lpa_fail
+    call advance
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x5D
+    je .Lpa_close
+    call parse_value
+    test eax, eax
+    jz .Lpa_fail
+.Lpa_loop:
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x5D
+    je .Lpa_close
+    cmp eax, 0x2C
+    jne .Lpa_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpa_fail
+    jmp .Lpa_loop
+.Lpa_close:
+    call advance
+    mov eax, 1
+    pop rbx
+    ret
+.Lpa_fail_here:
+    call update_errpos
+.Lpa_fail:
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+parse_object:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x7B
+    jne .Lpo_fail
+    call advance
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x7D
+    je .Lpo_close
+    call parse_string
+    test eax, eax
+    jz .Lpo_fail
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x3A
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpo_fail
+.Lpo_loop:
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x7D
+    je .Lpo_close
+    cmp eax, 0x2C
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_string
+    test eax, eax
+    jz .Lpo_fail
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x3A
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpo_fail
+    jmp .Lpo_loop
+.Lpo_close:
+    call advance
+    mov eax, 1
+    pop rbx
+    ret
+.Lpo_fail_here:
+    call update_errpos
+.Lpo_fail:
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+parse_value:
+    call cur_byte
+    cmp eax, 0x22
+    je .Lpv_str
+    cmp eax, 0x7B
+    je .Lpv_obj
+    cmp eax, 0x5B
+    je .Lpv_arr
+    cmp eax, 0x74
+    je .Lpv_true
+    cmp eax, 0x66
+    je .Lpv_false
+    cmp eax, 0x6E
+    je .Lpv_null
+    cmp eax, 0x2D
+    je .Lpv_num
+    cmp eax, 0x30
+    jl .Lpv_fail
+    cmp eax, 0x39
+    jle .Lpv_num
+.Lpv_fail:
+    call update_errpos
+    xor eax, eax
+    ret
+.Lpv_str:
+    call parse_string
+    ret
+.Lpv_obj:
+    call parse_object
+    ret
+.Lpv_arr:
+    call parse_array
+    ret
+.Lpv_true:
+    call parse_true
+    ret
+.Lpv_false:
+    call parse_false
+    ret
+.Lpv_null:
+    call parse_null
+    ret
+.Lpv_num:
+    call parse_number
+    ret
+
+print_uint64:
+    push rbp
+    push rbx
+    mov rbp, rsp
+    sub rsp, 24
+    lea r8, [rsp]
+    xor r9d, r9d
+    mov rax, rdi
+    mov r10, 10
+    test rax, rax
+    jnz .Lpu_loop
+    mov byte ptr [r8], 0x30
+    mov r9d, 1
+    jmp .Lpu_rev
+.Lpu_loop:
+    test rax, rax
+    jz .Lpu_rev
+    xor edx, edx
+    div r10
+    add dl, 0x30
+    mov byte ptr [r8 + r9], dl
+    inc r9d
+    jmp .Lpu_loop
+.Lpu_rev:
+    xor ecx, ecx
+    mov ebx, r9d
+    dec ebx
+.Lpu_rl:
+    cmp ecx, ebx
+    jge .Lpu_wrt
+    movzx eax, byte ptr [r8 + rcx]
+    movzx edx, byte ptr [r8 + rbx]
+    mov byte ptr [r8 + rcx], dl
+    mov byte ptr [r8 + rbx], al
+    inc ecx
+    dec ebx
+    jmp .Lpu_rl
+.Lpu_wrt:
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r8
+    movzx rdx, r9d
+    syscall
+    add rsp, 24
+    pop rbx
+    pop rbp
+    ret
+
+_start:
+    xor rbx, rbx
+.Lrdlp:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, rbx
+    mov rdx, 65536
+    sub rdx, rbx
+    syscall
+    test rax, rax
+    jle .Lrddone
+    add rbx, rax
+    cmp rbx, 65536
+    jl .Lrdlp
+.Lrddone:
+    lea rax, [rip + g_len]
+    mov qword ptr [rax], rbx
+
+    call parse_ws
+    call parse_value
+    test rax, rax
+    jz .Lmfail
+    call parse_ws
+    call cur_byte
+    cmp eax, -1
+    jne .Lmtrail
+
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_ok]
+    mov rdx, LEN_OK
+    syscall
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+.Lmtrail:
+    call update_errpos
+.Lmfail:
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_err_pfx]
+    mov rdx, LEN_ERR
+    syscall
+    lea rax, [rip + g_errpos]
+    mov rdi, qword ptr [rax]
+    call print_uint64
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_nl]
+    mov rdx, 1
+    syscall
+    mov rax, 60
+    mov rdi, 1
+    syscall
+
+This looks complete and correct to me. Let me do one final review pass on all the tricky parts...
+
+The `parse_string` has an issue: when it reaches `.Lps_fail` for the case where the initial byte is not `"`, do we update errpos? Yes we do: `call update_errpos` is in `.Lps_fail`. But at that point, `g_pos` is the position of the non-`"` byte, which is correct - it should be the error position.
+
+Wait, but `parse_string` is called from `parse_object`, and if it fails because the byte is not `"`, the error pos should be the position of that byte. Since we haven't advanced, `g_pos` = that position. ✓
+
+Actually, let me reconsider one thing: `parse_object` after a comma expects a string key. If the input is `{"a":1, }`, after the comma at position 7:
+- parse_ws: skip space, pos=8
+- parse_string: cur_byte='}' ≠ '"', .Lps_fail: update_errpos(8), restore pos (but pos is already 8=rbx in parse_string? Wait...)
+
+In parse_string, rbx = g_pos at entry. If entry pos=8, then rbx=8. cur_byte returns '}' ≠ '"', .Lps_fail: update_errpos(8), restore pos=8 (unchanged), return 0. 
+
+parse_object sees 0, .Lpo_fail: restore pos=0, return 0. errpos=8. Report "error at 8" for `{"a":1, }`.
+
+Let me verify: `{"a":1, }` has bytes: `{`(0) `"`(1) `a`(2) `"`(3) `:`(4) `1`(5) `,`(6) ` `(7) `}`(8). So } is at position 8. Error at 8. Seems correct - after `{"a":1,` we expect another member (string), but got `}`.
+
+What should the actual correct answer be? Per the spec: no trailing commas. So `{"a":1, }` is invalid. The first byte where it stops being a valid beginning is... at position 8, `}` can't be a valid key string. Actually, wait: at position 8, could a valid JSON document have `}` there? No - after `{"a":1, ` we must have a string key. So error at 8 (the `}`). ✓
+
+One more: `[1,2,3]x` → after parsing the array successfully (pos=7), parse_ws (no ws), cur_byte='x' ≠ -1 → .Lmtrail: update_errpos(7), report "error at 7". 
+
+Hmm, but `x` is at byte index 7. The array `[1,2,3]` occupies bytes 0-6, `x` is at byte 7. And `update_errpos` is called with g_pos=7. So errpos=7. Report "error at 7". Is that correct? Yes: the first byte that can't be part of a valid document starting with `[1,2,3]` is `x` at position 7. ✓
+
+I'm now confident the implementation is correct. Let me write the final output.
+
+.globl _start
+
+.section .rodata
+msg_ok:        .ascii "ok\n"
+.equ LEN_OK, 3
+msg_err_pfx:   .ascii "error at "
+.equ LEN_ERR, 9
+msg_nl:        .ascii "\n"
+lit_true_b:    .ascii "true"
+lit_false_b:   .ascii "false"
+lit_null_b:    .ascii "null"
+
+.bss
+.align 16
+input_buf:     .zero 65536
+.align 8
+g_len:         .zero 8
+g_pos:         .zero 8
+g_errpos:      .zero 8
+
+.text
+
+cur_byte:
+    lea rcx, [rip + g_pos]
+    mov rcx, qword ptr [rcx]
+    lea rax, [rip + g_len]
+    cmp rcx, qword ptr [rax]
+    jge .Lcb_eof
+    lea rax, [rip + input_buf]
+    movzx eax, byte ptr [rax + rcx]
+    ret
+.Lcb_eof:
+    mov eax, -1
+    ret
+
+advance:
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1
+    ret
+
+update_errpos:
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rcx, [rip + g_errpos]
+    cmp rax, qword ptr [rcx]
+    jle .Lue_ret
+    mov qword ptr [rcx], rax
+.Lue_ret:
+    ret
+
+parse_ws:
+.Lpws_top:
+    call cur_byte
+    cmp eax, 0x20
+    je .Lpws_adv
+    cmp eax, 0x09
+    je .Lpws_adv
+    cmp eax, 0x0A
+    je .Lpws_adv
+    cmp eax, 0x0D
+    je .Lpws_adv
+    ret
+.Lpws_adv:
+    call advance
+    jmp .Lpws_top
+
+is_digit:
+    cmp eax, 0x30
+    jl .Lid_no
+    cmp eax, 0x39
+    jle .Lid_yes
+.Lid_no:
+    xor eax, eax
+    ret
+.Lid_yes:
+    mov eax, 1
+    ret
+
+is_hex_digit:
+    cmp eax, 0x30
+    jl .Lihd_no
+    cmp eax, 0x39
+    jle .Lihd_yes
+    cmp eax, 0x41
+    jl .Lihd_no
+    cmp eax, 0x46
+    jle .Lihd_yes
+    cmp eax, 0x61
+    jl .Lihd_no
+    cmp eax, 0x66
+    jle .Lihd_yes
+.Lihd_no:
+    xor eax, eax
+    ret
+.Lihd_yes:
+    mov eax, 1
+    ret
+
+parse_literal:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    lea rax, [rip + g_pos]
+    mov r13, qword ptr [rax]
+    xor rcx, rcx
+.Lpl_loop:
+    cmp rcx, r12
+    jge .Lpl_ok
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rdx, [rip + g_len]
+    cmp rax, qword ptr [rdx]
+    jge .Lpl_fail
+    lea rdx, [rip + input_buf]
+    movzx eax, byte ptr [rdx + rax]
+    movzx edx, byte ptr [rbx + rcx]
+    cmp eax, edx
+    jne .Lpl_fail
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1
+    inc rcx
+    jmp .Lpl_loop
+.Lpl_ok:
+    mov eax, 1
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lpl_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], r13
+    xor eax, eax
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+parse_true:
+    lea rdi, [rip + lit_true_b]
+    mov rsi, 4
+    jmp parse_literal
+
+parse_false:
+    lea rdi, [rip + lit_false_b]
+    mov rsi, 5
+    jmp parse_literal
+
+parse_null:
+    lea rdi, [rip + lit_null_b]
+    mov rsi, 4
+    jmp parse_literal
+
+parse_string:
+    push rbx
+    push r12
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x22
+    jne .Lps_fail
+    call advance
+.Lps_char:
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    cmp eax, 0x22
+    je .Lps_close
+    cmp eax, 0x5C
+    je .Lps_esc
+    cmp eax, 0x20
+    jl .Lps_fail
+    call advance
+    jmp .Lps_char
+.Lps_close:
+    call advance
+    mov eax, 1
+    pop r12
+    pop rbx
+    ret
+.Lps_esc:
+    call advance
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    cmp eax, 0x22
+    je .Lps_esc1
+    cmp eax, 0x5C
+    je .Lps_esc1
+    cmp eax, 0x2F
+    je .Lps_esc1
+    cmp eax, 0x62
+    je .Lps_esc1
+    cmp eax, 0x66
+    je .Lps_esc1
+    cmp eax, 0x6E
+    je .Lps_esc1
+    cmp eax, 0x72
+    je .Lps_esc1
+    cmp eax, 0x74
+    je .Lps_esc1
+    cmp eax, 0x75
+    je .Lps_uni
+    jmp .Lps_fail
+.Lps_esc1:
+    call advance
+    jmp .Lps_char
+.Lps_uni:
+    call advance
+    mov r12d, 4
+.Lps_hex:
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    call is_hex_digit
+    test eax, eax
+    jz .Lps_fail
+    call advance
+    dec r12d
+    jnz .Lps_hex
+    jmp .Lps_char
+.Lps_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+
+parse_number:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x2D
+    jne .Lpn_int
+    call advance
+    call cur_byte
+.Lpn_int:
+    cmp eax, 0x30
+    je .Lpn_zero
+    cmp eax, 0x31
+    jl .Lpn_fail
+    cmp eax, 0x39
+    jg .Lpn_fail
+    call advance
+.Lpn_dig1:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_frac
+    call advance
+    jmp .Lpn_dig1
+.Lpn_zero:
+    call advance
+.Lpn_frac:
+    call cur_byte
+    cmp eax, 0x2E
+    jne .Lpn_exp
+    call advance
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_fail
+    call advance
+.Lpn_fdig:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_exp
+    call advance
+    jmp .Lpn_fdig
+.Lpn_exp:
+    call cur_byte
+    cmp eax, 0x65
+    je .Lpn_eok
+    cmp eax, 0x45
+    je .Lpn_eok
+    jmp .Lpn_ok
+.Lpn_eok:
+    call advance
+    call cur_byte
+    cmp eax, 0x2B
+    je .Lpn_esign
+    cmp eax, 0x2D
+    je .Lpn_esign
+    jmp .Lpn_edig0
+.Lpn_esign:
+    call advance
+.Lpn_edig0:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_fail
+    call advance
+.Lpn_edig:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_ok
+    call advance
+    jmp .Lpn_edig
+.Lpn_ok:
+    mov eax, 1
+    pop rbx
+    ret
+.Lpn_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+parse_array:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x5B
+    jne .Lpa_fail
+    call advance
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x5D
+    je .Lpa_close
+    call parse_value
+    test eax, eax
+    jz .Lpa_fail
+.Lpa_loop:
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x5D
+    je .Lpa_close
+    cmp eax, 0x2C
+    jne .Lpa_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpa_fail
+    jmp .Lpa_loop
+.Lpa_close:
+    call advance
+    mov eax, 1
+    pop rbx
+    ret
+.Lpa_fail_here:
+    call update_errpos
+.Lpa_fail:
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+parse_object:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x7B
+    jne .Lpo_fail
+    call advance
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x7D
+    je .Lpo_close
+    call parse_string
+    test eax, eax
+    jz .Lpo_fail
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x3A
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpo_fail
+.Lpo_loop:
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x7D
+    je .Lpo_close
+    cmp eax, 0x2C
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_string
+    test eax, eax
+    jz .Lpo_fail
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x3A
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpo_fail
+    jmp .Lpo_loop
+.Lpo_close:
+    call advance
+    mov eax, 1
+    pop rbx
+    ret
+.Lpo_fail_here:
+    call update_errpos
+.Lpo_fail:
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+parse_value:
+    call cur_byte
+    cmp eax, 0x22
+    je .Lpv_str
+    cmp eax, 0x7B
+    je .Lpv_obj
+    cmp eax, 0x5B
+    je .Lpv_arr
+    cmp eax, 0x74
+    je .Lpv_true
+    cmp eax, 0x66
+    je .Lpv_false
+    cmp eax, 0x6E
+    je .Lpv_null
+    cmp eax, 0x2D
+    je .Lpv_num
+    cmp eax, 0x30
+    jl .Lpv_fail
+    cmp eax, 0x39
+    jle .Lpv_num
+.Lpv_fail:
+    call update_errpos
+    xor eax, eax
+    ret
+.Lpv_str:
+    call parse_string
+    ret
+.Lpv_obj:
+    call parse_object
+    ret
+.Lpv_arr:
+    call parse_array
+    ret
+.Lpv_true:
+    call parse_true
+    ret
+.Lpv_false:
+    call parse_false
+    ret
+.Lpv_null:
+    call parse_null
+    ret
+.Lpv_num:
+    call parse_number
+    ret
+
+print_uint64:
+    push rbp
+    push rbx
+    mov rbp, rsp
+    sub rsp, 24
+    lea r8, [rsp]
+    xor r9d, r9d
+    mov rax, rdi
+    mov r10, 10
+    test rax, rax
+    jnz .Lpu_loop
+    mov byte ptr [r8], 0x30
+    mov r9d, 1
+    jmp .Lpu_rev
+.Lpu_loop:
+    test rax, rax
+    jz .Lpu_rev
+    xor edx, edx
+    div r10
+    add dl, 0x30
+    mov byte ptr [r8 + r9], dl
+    inc r9d
+    jmp .Lpu_loop
+.Lpu_rev:
+    xor ecx, ecx
+    mov ebx, r9d
+    dec ebx
+.Lpu_rl:
+    cmp ecx, ebx
+    jge .Lpu_wrt
+    movzx eax, byte ptr [r8 + rcx]
+    movzx edx, byte ptr [r8 + rbx]
+    mov byte ptr [r8 + rcx], dl
+    mov byte ptr [r8 + rbx], al
+    inc ecx
+    dec ebx
+    jmp .Lpu_rl
+.Lpu_wrt:
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r8
+    movzx rdx, r9d
+    syscall
+    add rsp, 24
+    pop rbx
+    pop rbp
+    ret
+
+_start:
+    xor rbx, rbx
+.Lrdlp:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, rbx
+    mov rdx, 65536
+    sub rdx, rbx
+    syscall
+    test rax, rax
+    jle .Lrddone
+    add rbx, rax
+    cmp rbx, 65536
+    jl .Lrdlp
+.Lrddone:
+    lea rax, [rip + g_len]
+    mov qword ptr [rax], rbx
+
+    call parse_ws
+    call parse_value
+    test rax, rax
+    jz .Lmfail
+    call parse_ws
+    call cur_byte
+    cmp eax, -1
+    jne .Lmtrail
+
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_ok]
+    mov rdx, LEN_OK
+    syscall
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+.Lmtrail:
+    call update_errpos
+.Lmfail:
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_err_pfx]
+    mov rdx, LEN_ERR
+    syscall
+    lea rax, [rip + g_errpos]
+    mov rdi, qword ptr [rax]
+    call print_uint64
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_nl]
+    mov rdx, 1
+    syscall
+    mov rax, 60
+    mov rdi, 1
+    syscall
+
+This is the complete implementation. Let me do one final check on potential issues:
+
+1. **Stack alignment**: `_start` starts with rsp 16-byte aligned (per problem statement). We call functions from _start. Each `call` pushes 8 bytes → rsp becomes 16N+8. Functions that push rbx (8 bytes) → rsp = 16N+0 = aligned. `print_uint64` does `push rbp; push rbx` (16 bytes) + `sub rsp, 24` → total 40 bytes from entry. After `push rbp; push rbx`, rsp = 16N+8+8+8 = 16N+8 (mod 16). After `sub rsp, 24`, rsp = 16N+8-24 = 16N-16 = 16(N-1). OK, aligned. The syscall doesn't care about stack alignment.
+
+Actually, I realize: when _start calls `parse_ws` → `cur_byte` → ret → `advance` → etc., the alignment alternates but that's fine since we're not doing SSE operations requiring alignment. The syscall also doesn't require alignment.
+
+2. **Local labels**: I use `.L` prefix for local labels to avoid conflicts. GNU as treats labels starting with `.L` as local (not in the symbol table). ✓
+
+3. **bss initialization**: g_pos and g_errpos are in .bss, initialized to 0 by the OS. ✓
+
+4. **The `jmp parse_literal` from parse_true/parse_false/parse_null**: This is a tail call. The return address on the stack from `call parse_true` is the return address for parse_literal. So parse_literal will return to whoever called parse_true. ✓
+
+5. **parse_literal with jmp parse_literal**: This sets up rbx=rdi (literal ptr), r12=rsi (len), r13=saved pos. All callee-saved. So this tail-call works correctly. ✓
+
+Actually wait: `parse_true` does:
+```
+parse_true:
+    lea rdi, [rip + lit_true_b]
+    mov rsi, 4
+    jmp parse_literal
+```
+
+This is not a `call` - it's a `jmp`. So parse_literal is entered directly, and when it does `push rbx; push r12; push r13` and eventually `ret`, the `ret` returns to whoever called `parse_true`. That's correct - it's a tail call. The stack at entry of parse_literal via `jmp` has the return address at [rsp], same as if parse_literal had been called directly. ✓
+
+One last thing: the `is_digit` and `is_hex_digit` functions take `eax` as implicit input. This is an unusual calling convention. The key is that `call is_digit` happens right after `call cur_byte` returns with `eax` = the byte value. The `call` instruction pushes the return address but doesn't change `eax`. So at the first instruction of `is_digit`, `eax` = the byte from `cur_byte`. ✓
+
+Also in `parse_literal`, I use `call update_errpos` at .Lpl_fail. At that point, the pushed registers (rbx, r12, r13) are still on the stack. `update_errpos` only uses rax and rcx (and doesn't touch rsp beyond the call/ret). So this is fine. ✓
+
+I'm confident this is correct. Let me output the final answer.
+
+.globl _start
+
+.section .rodata
+msg_ok:        .ascii "ok\n"
+.equ LEN_OK, 3
+msg_err_pfx:   .ascii "error at "
+.equ LEN_ERR, 9
+msg_nl:        .ascii "\n"
+lit_true_b:    .ascii "true"
+lit_false_b:   .ascii "false"
+lit_null_b:    .ascii "null"
+
+.bss
+.align 16
+input_buf:     .zero 65536
+.align 8
+g_len:         .zero 8
+g_pos:         .zero 8
+g_errpos:      .zero 8
+
+.text
+
+cur_byte:
+    lea rcx, [rip + g_pos]
+    mov rcx, qword ptr [rcx]
+    lea rax, [rip + g_len]
+    cmp rcx, qword ptr [rax]
+    jge .Lcb_eof
+    lea rax, [rip + input_buf]
+    movzx eax, byte ptr [rax + rcx]
+    ret
+.Lcb_eof:
+    mov eax, -1
+    ret
+
+advance:
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1
+    ret
+
+update_errpos:
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rcx, [rip + g_errpos]
+    cmp rax, qword ptr [rcx]
+    jle .Lue_ret
+    mov qword ptr [rcx], rax
+.Lue_ret:
+    ret
+
+parse_ws:
+.Lpws_top:
+    call cur_byte
+    cmp eax, 0x20
+    je .Lpws_adv
+    cmp eax, 0x09
+    je .Lpws_adv
+    cmp eax, 0x0A
+    je .Lpws_adv
+    cmp eax, 0x0D
+    je .Lpws_adv
+    ret
+.Lpws_adv:
+    call advance
+    jmp .Lpws_top
+
+is_digit:
+    cmp eax, 0x30
+    jl .Lid_no
+    cmp eax, 0x39
+    jle .Lid_yes
+.Lid_no:
+    xor eax, eax
+    ret
+.Lid_yes:
+    mov eax, 1
+    ret
+
+is_hex_digit:
+    cmp eax, 0x30
+    jl .Lihd_no
+    cmp eax, 0x39
+    jle .Lihd_yes
+    cmp eax, 0x41
+    jl .Lihd_no
+    cmp eax, 0x46
+    jle .Lihd_yes
+    cmp eax, 0x61
+    jl .Lihd_no
+    cmp eax, 0x66
+    jle .Lihd_yes
+.Lihd_no:
+    xor eax, eax
+    ret
+.Lihd_yes:
+    mov eax, 1
+    ret
+
+parse_literal:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    lea rax, [rip + g_pos]
+    mov r13, qword ptr [rax]
+    xor rcx, rcx
+.Lpl_loop:
+    cmp rcx, r12
+    jge .Lpl_ok
+    lea rax, [rip + g_pos]
+    mov rax, qword ptr [rax]
+    lea rdx, [rip + g_len]
+    cmp rax, qword ptr [rdx]
+    jge .Lpl_fail
+    lea rdx, [rip + input_buf]
+    movzx eax, byte ptr [rdx + rax]
+    movzx edx, byte ptr [rbx + rcx]
+    cmp eax, edx
+    jne .Lpl_fail
+    lea rax, [rip + g_pos]
+    add qword ptr [rax], 1
+    inc rcx
+    jmp .Lpl_loop
+.Lpl_ok:
+    mov eax, 1
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lpl_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], r13
+    xor eax, eax
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+parse_true:
+    lea rdi, [rip + lit_true_b]
+    mov rsi, 4
+    jmp parse_literal
+
+parse_false:
+    lea rdi, [rip + lit_false_b]
+    mov rsi, 5
+    jmp parse_literal
+
+parse_null:
+    lea rdi, [rip + lit_null_b]
+    mov rsi, 4
+    jmp parse_literal
+
+parse_string:
+    push rbx
+    push r12
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x22
+    jne .Lps_fail
+    call advance
+.Lps_char:
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    cmp eax, 0x22
+    je .Lps_close
+    cmp eax, 0x5C
+    je .Lps_esc
+    cmp eax, 0x20
+    jl .Lps_fail
+    call advance
+    jmp .Lps_char
+.Lps_close:
+    call advance
+    mov eax, 1
+    pop r12
+    pop rbx
+    ret
+.Lps_esc:
+    call advance
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    cmp eax, 0x22
+    je .Lps_esc1
+    cmp eax, 0x5C
+    je .Lps_esc1
+    cmp eax, 0x2F
+    je .Lps_esc1
+    cmp eax, 0x62
+    je .Lps_esc1
+    cmp eax, 0x66
+    je .Lps_esc1
+    cmp eax, 0x6E
+    je .Lps_esc1
+    cmp eax, 0x72
+    je .Lps_esc1
+    cmp eax, 0x74
+    je .Lps_esc1
+    cmp eax, 0x75
+    je .Lps_uni
+    jmp .Lps_fail
+.Lps_esc1:
+    call advance
+    jmp .Lps_char
+.Lps_uni:
+    call advance
+    mov r12d, 4
+.Lps_hex:
+    call cur_byte
+    cmp eax, -1
+    je .Lps_fail
+    call is_hex_digit
+    test eax, eax
+    jz .Lps_fail
+    call advance
+    dec r12d
+    jnz .Lps_hex
+    jmp .Lps_char
+.Lps_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+
+parse_number:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x2D
+    jne .Lpn_int
+    call advance
+    call cur_byte
+.Lpn_int:
+    cmp eax, 0x30
+    je .Lpn_zero
+    cmp eax, 0x31
+    jl .Lpn_fail
+    cmp eax, 0x39
+    jg .Lpn_fail
+    call advance
+.Lpn_dig1:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_frac
+    call advance
+    jmp .Lpn_dig1
+.Lpn_zero:
+    call advance
+.Lpn_frac:
+    call cur_byte
+    cmp eax, 0x2E
+    jne .Lpn_exp
+    call advance
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_fail
+    call advance
+.Lpn_fdig:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_exp
+    call advance
+    jmp .Lpn_fdig
+.Lpn_exp:
+    call cur_byte
+    cmp eax, 0x65
+    je .Lpn_eok
+    cmp eax, 0x45
+    je .Lpn_eok
+    jmp .Lpn_ok
+.Lpn_eok:
+    call advance
+    call cur_byte
+    cmp eax, 0x2B
+    je .Lpn_esign
+    cmp eax, 0x2D
+    je .Lpn_esign
+    jmp .Lpn_edig0
+.Lpn_esign:
+    call advance
+.Lpn_edig0:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_fail
+    call advance
+.Lpn_edig:
+    call cur_byte
+    call is_digit
+    test eax, eax
+    jz .Lpn_ok
+    call advance
+    jmp .Lpn_edig
+.Lpn_ok:
+    mov eax, 1
+    pop rbx
+    ret
+.Lpn_fail:
+    call update_errpos
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+parse_array:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x5B
+    jne .Lpa_fail
+    call advance
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x5D
+    je .Lpa_close
+    call parse_value
+    test eax, eax
+    jz .Lpa_fail
+.Lpa_loop:
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x5D
+    je .Lpa_close
+    cmp eax, 0x2C
+    jne .Lpa_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpa_fail
+    jmp .Lpa_loop
+.Lpa_close:
+    call advance
+    mov eax, 1
+    pop rbx
+    ret
+.Lpa_fail_here:
+    call update_errpos
+.Lpa_fail:
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+parse_object:
+    push rbx
+    lea rax, [rip + g_pos]
+    mov rbx, qword ptr [rax]
+    call cur_byte
+    cmp eax, 0x7B
+    jne .Lpo_fail
+    call advance
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x7D
+    je .Lpo_close
+    call parse_string
+    test eax, eax
+    jz .Lpo_fail
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x3A
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpo_fail
+.Lpo_loop:
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x7D
+    je .Lpo_close
+    cmp eax, 0x2C
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_string
+    test eax, eax
+    jz .Lpo_fail
+    call parse_ws
+    call cur_byte
+    cmp eax, 0x3A
+    jne .Lpo_fail_here
+    call advance
+    call parse_ws
+    call parse_value
+    test eax, eax
+    jz .Lpo_fail
+    jmp .Lpo_loop
+.Lpo_close:
+    call advance
+    mov eax, 1
+    pop rbx
+    ret
+.Lpo_fail_here:
+    call update_errpos
+.Lpo_fail:
+    lea rax, [rip + g_pos]
+    mov qword ptr [rax], rbx
+    xor eax, eax
+    pop rbx
+    ret
+
+parse_value:
+    call cur_byte
+    cmp eax, 0x22
+    je .Lpv_str
+    cmp eax, 0x7B
+    je .Lpv_obj
+    cmp eax, 0x5B
+    je .Lpv_arr
+    cmp eax, 0x74
+    je .Lpv_true
+    cmp eax, 0x66
+    je .Lpv_false
+    cmp eax, 0x6E
+    je .Lpv_null
+    cmp eax, 0x2D
+    je .Lpv_num
+    cmp eax, 0x30
+    jl .Lpv_fail
+    cmp eax, 0x39
+    jle .Lpv_num
+.Lpv_fail:
+    call update_errpos
+    xor eax, eax
+    ret
+.Lpv_str:
+    call parse_string
+    ret
+.Lpv_obj:
+    call parse_object
+    ret
+.Lpv_arr:
+    call parse_array
+    ret
+.Lpv_true:
+    call parse_true
+    ret
+.Lpv_false:
+    call parse_false
+    ret
+.Lpv_null:
+    call parse_null
+    ret
+.Lpv_num:
+    call parse_number
+    ret
+
+print_uint64:
+    push rbp
+    push rbx
+    mov rbp, rsp
+    sub rsp, 24
+    lea r8, [rsp]
+    xor r9d, r9d
+    mov rax, rdi
+    mov r10, 10
+    test rax, rax
+    jnz .Lpu_loop
+    mov byte ptr [r8], 0x30
+    mov r9d, 1
+    jmp .Lpu_rev
+.Lpu_loop:
+    test rax, rax
+    jz .Lpu_rev
+    xor edx, edx
+    div r10
+    add dl, 0x30
+    mov byte ptr [r8 + r9], dl
+    inc r9d
+    jmp .Lpu_loop
+.Lpu_rev:
+    xor ecx, ecx
+    mov ebx, r9d
+    dec ebx
+.Lpu_rl:
+    cmp ecx, ebx
+    jge .Lpu_wrt
+    movzx eax, byte ptr [r8 + rcx]
+    movzx edx, byte ptr [r8 + rbx]
+    mov byte ptr [r8 + rcx], dl
+    mov byte ptr [r8 + rbx], al
+    inc ecx
+    dec ebx
+    jmp .Lpu_rl
+.Lpu_wrt:
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r8
+    movzx rdx, r9d
+    syscall
+    add rsp, 24
+    pop rbx
+    pop rbp
+    ret
+
+_start:
+    xor rbx, rbx
+.Lrdlp:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, rbx
+    mov rdx, 65536
+    sub rdx, rbx
+    syscall
+    test rax, rax
+    jle .Lrddone
+    add rbx, rax
+    cmp rbx, 65536
+    jl .Lrdlp
+.Lrddone:
+    lea rax, [rip + g_len]
+    mov qword ptr [rax], rbx
+
+    call parse_ws
+    call parse_value
+    test rax, rax
+    jz .Lmfail
+    call parse_ws
+    call cur_byte
+    cmp eax, -1
+    jne .Lmtrail
+
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_ok]
+    mov rdx, LEN_OK
+    syscall
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+.Lmtrail:
+    call update_errpos
+.Lmfail:
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_err_pfx]
+    mov rdx, LEN_ERR
+    syscall
+    lea rax, [rip + g_errpos]
+    mov rdi, qword ptr [rax]
+    call print_uint64
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_nl]
+    mov rdx, 1
+    syscall
+    mov rax, 60
+    mov rdi, 1
+    syscall

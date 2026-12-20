@@ -1,0 +1,664 @@
+// json_lint - AArch64 assembly
+.equ SYS_read, 63
+.equ SYS_write, 64
+.equ SYS_exit, 93
+.equ BUFSIZE, 65536
+
+.section .rodata
+kw_true: .ascii "true"
+kw_false: .ascii "false"
+kw_null: .ascii "null"
+ok_msg: .ascii "ok\n"
+error_prefix: .ascii "error at "
+
+.bss
+.balign 8
+input_buf: .zero 65536
+pos: .zero 8
+error_pos: .zero 8
+out_buf: .zero 32
+
+.text
+.globl _start
+_start:
+    adrp x19, input_buf
+    add x19, x19, :lo12:input_buf
+    mov x21, x19
+    mov x22, #0
+    mov x23, #BUFSIZE
+read_loop:
+    cmp x22, x23
+    b.ge read_done
+    mov x0, #0
+    mov x1, x21
+    sub x2, x23, x22
+    mov x8, #SYS_read
+    svc #0
+    cmp x0, #0
+    b.le read_done
+    add x22, x22, x0
+    add x21, x21, x0
+    b read_loop
+read_done:
+    mov x20, x22
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    str xzr, [x0]
+    bl parse_document
+    cmp x0, #0
+    b.ne error_handler
+    mov x0, #1
+    adrp x1, ok_msg
+    add x1, x1, :lo12:ok_msg
+    mov x2, #3
+    mov x8, #SYS_write
+    svc #0
+    mov x0, #0
+    mov x8, #SYS_exit
+    svc #0
+error_handler:
+    adrp x0, error_pos
+    add x0, x0, :lo12:error_pos
+    ldr x0, [x0]
+    bl print_error
+    mov x0, #1
+    mov x8, #SYS_exit
+    svc #0
+
+// ---------------------------------------------------------
+// set_error: x0 = offset, stores to error_pos, returns 1
+set_error:
+    adrp x1, error_pos
+    add x1, x1, :lo12:error_pos
+    str x0, [x1]
+    mov x0, #1
+    ret
+
+// ---------------------------------------------------------
+// skip_ws: advance pos past whitespace
+skip_ws:
+1:  adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    cmp x1, x20
+    b.ge 2f
+    ldrb w2, [x19, x1]
+    cmp w2, #0x20
+    b.eq 3f
+    cmp w2, #0x09
+    b.eq 3f
+    cmp w2, #0x0A
+    b.eq 3f
+    cmp w2, #0x0D
+    b.eq 3f
+    b 2f
+3:  add x1, x1, #1
+    str x1, [x0]
+    b 1b
+2:  ret
+
+// ---------------------------------------------------------
+// parse_document
+parse_document:
+    stp x29, x30, [sp, #-16]!
+    bl skip_ws
+    bl parse_value
+    cmp x0, #0
+    b.ne pd_exit
+    bl skip_ws
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    cmp x1, x20
+    b.eq pd_ok
+    mov x0, x1
+    bl set_error
+    b pd_exit
+pd_ok:
+    mov x0, #0
+pd_exit:
+    ldp x29, x30, [sp], #16
+    ret
+
+// ---------------------------------------------------------
+// parse_value
+parse_value:
+    stp x29, x30, [sp, #-16]!
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    cmp x1, x20
+    b.ge pv_end
+    ldrb w2, [x19, x1]
+    cmp w2, #0x7B      // '{'
+    b.eq pv_object
+    cmp w2, #0x5B      // '['
+    b.eq pv_array
+    cmp w2, #0x22      // '"'
+    b.eq pv_string
+    cmp w2, #0x74      // 't'
+    b.eq pv_true
+    cmp w2, #0x66      // 'f'
+    b.eq pv_false
+    cmp w2, #0x6E      // 'n'
+    b.eq pv_null
+    cmp w2, #0x2D      // '-'
+    b.eq pv_number
+    cmp w2, #0x30
+    b.lo pv_invalid
+    cmp w2, #0x39
+    b.ls pv_number
+pv_invalid:
+    mov x0, x1
+    bl set_error
+    b pv_exit
+pv_end:
+    mov x0, x20
+    bl set_error
+    b pv_exit
+pv_object:
+    bl parse_object
+    b pv_exit
+pv_array:
+    bl parse_array
+    b pv_exit
+pv_string:
+    bl parse_string
+    b pv_exit
+pv_true:
+    adrp x0, kw_true
+    add x0, x0, :lo12:kw_true
+    mov x1, #4
+    bl parse_keyword
+    b pv_exit
+pv_false:
+    adrp x0, kw_false
+    add x0, x0, :lo12:kw_false
+    mov x1, #5
+    bl parse_keyword
+    b pv_exit
+pv_null:
+    adrp x0, kw_null
+    add x0, x0, :lo12:kw_null
+    mov x1, #4
+    bl parse_keyword
+    b pv_exit
+pv_number:
+    bl parse_number
+    b pv_exit
+pv_exit:
+    ldp x29, x30, [sp], #16
+    ret
+
+// ---------------------------------------------------------
+// parse_keyword: x0 = ptr, x1 = len
+parse_keyword:
+    stp x29, x30, [sp, #-16]!
+    mov x2, #0
+pk_loop:
+    cmp x2, x1
+    b.ge pk_success
+    adrp x3, pos
+    add x3, x3, :lo12:pos
+    ldr x4, [x3]
+    add x5, x4, x2
+    cmp x5, x20
+    b.ge pk_end
+    ldrb w6, [x19, x5]
+    ldrb w7, [x0, x2]
+    cmp w6, w7
+    b.ne pk_mismatch
+    add x2, x2, #1
+    b pk_loop
+pk_success:
+    adrp x3, pos
+    add x3, x3, :lo12:pos
+    ldr x4, [x3]
+    add x4, x4, x1
+    str x4, [x3]
+    mov x0, #0
+    b pk_exit
+pk_end:
+    mov x0, x20
+    bl set_error
+    b pk_exit
+pk_mismatch:
+    mov x0, x5
+    bl set_error
+    b pk_exit
+pk_exit:
+    ldp x29, x30, [sp], #16
+    ret
+
+// ---------------------------------------------------------
+// parse_string
+parse_string:
+    stp x29, x30, [sp, #-16]!
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    cmp x1, x20
+    b.ge ps_end
+    ldrb w2, [x19, x1]
+    cmp w2, #0x22
+    b.ne ps_invalid
+    add x1, x1, #1
+    str x1, [x0]
+ps_loop:
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    cmp x1, x20
+    b.ge ps_end
+    ldrb w2, [x19, x1]
+    cmp w2, #0x22
+    b.eq ps_close
+    cmp w2, #0x5C
+    b.eq ps_escape
+    cmp w2, #0x20
+    b.lo ps_invalid
+    add x1, x1, #1
+    str x1, [x0]
+    b ps_loop
+ps_close:
+    add x1, x1, #1
+    str x1, [x0]
+    mov x0, #0
+    b ps_exit
+ps_escape:
+    add x1, x1, #1
+    str x1, [x0]
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    cmp x1, x20
+    b.ge ps_end
+    ldrb w2, [x19, x1]
+    cmp w2, #0x22
+    b.eq ps_esc_simple
+    cmp w2, #0x5C
+    b.eq ps_esc_simple
+    cmp w2, #0x2F
+    b.eq ps_esc_simple
+    cmp w2, #0x62
+    b.eq ps_esc_simple
+    cmp w2, #0x66
+    b.eq ps_esc_simple
+    cmp w2, #0x6E
+    b.eq ps_esc_simple
+    cmp w2, #0x72
+    b.eq ps_esc_simple
+    cmp w2, #0x74
+    b.eq ps_esc_simple
+    cmp w2, #0x75
+    b.eq ps_esc_unicode
+    b ps_invalid
+ps_esc_simple:
+    add x1, x1, #1
+    str x1, [x0]
+    b ps_loop
+ps_esc_unicode:
+    add x1, x1, #1
+    str x1, [x0]
+    mov x3, #0
+ps_hex_loop:
+    cmp x3, #4
+    b.ge ps_loop
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    cmp x1, x20
+    b.ge ps_end
+    ldrb w2, [x19, x1]
+    cmp w2, #0x30
+    b.lo ps_invalid
+    cmp w2, #0x39
+    b.ls ps_hex_ok
+    cmp w2, #0x41
+    b.lo ps_invalid
+    cmp w2, #0x46
+    b.ls ps_hex_ok
+    cmp w2, #0x61
+    b.lo ps_invalid
+    cmp w2, #0x66
+    b.hi ps_invalid
+ps_hex_ok:
+    add x1, x1, #1
+    str x1, [x0]
+    add x3, x3, #1
+    b ps_hex_loop
+ps_invalid:
+    mov x0, x1
+    bl set_error
+    b ps_exit
+ps_end:
+    mov x0, x20
+    bl set_error
+    b ps_exit
+ps_exit:
+    ldp x29, x30, [sp], #16
+    ret
+
+// ---------------------------------------------------------
+// parse_number
+parse_number:
+    stp x29, x30, [sp, #-16]!
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    cmp x1, x20
+    b.ge pn_end
+    ldrb w2, [x19, x1]
+    cmp w2, #0x2D
+    b.ne pn_int
+    add x1, x1, #1
+    str x1, [x0]
+    cmp x1, x20
+    b.ge pn_end
+    ldrb w2, [x19, x1]
+pn_int:
+    cmp w2, #0x30
+    b.eq pn_zero
+    cmp w2, #0x31
+    b.lo pn_invalid
+    cmp w2, #0x39
+    b.hi pn_invalid
+pn_digits:
+    add x1, x1, #1
+    str x1, [x0]
+    cmp x1, x20
+    b.ge pn_frac_check
+    ldrb w2, [x19, x1]
+    cmp w2, #0x30
+    b.lo pn_frac_check
+    cmp w2, #0x39
+    b.ls pn_digits
+    b pn_frac_check
+pn_zero:
+    add x1, x1, #1
+    str x1, [x0]
+    cmp x1, x20
+    b.ge pn_frac_check
+    ldrb w2, [x19, x1]
+    cmp w2, #0x30
+    b.lo pn_frac_check
+    cmp w2, #0x39
+    b.hi pn_frac_check
+    b pn_invalid
+pn_frac_check:
+    cmp x1, x20
+    b.ge pn_success
+    ldrb w2, [x19, x1]
+    cmp w2, #0x2E
+    b.ne pn_exp_check
+    add x1, x1, #1
+    str x1, [x0]
+    cmp x1, x20
+    b.ge pn_end
+    ldrb w2, [x19, x1]
+    cmp w2, #0x30
+    b.lo pn_invalid
+    cmp w2, #0x39
+    b.hi pn_invalid
+pn_frac_digits:
+    add x1, x1, #1
+    str x1, [x0]
+    cmp x1, x20
+    b.ge pn_exp_check
+    ldrb w2, [x19, x1]
+    cmp w2, #0x30
+    b.lo pn_exp_check
+    cmp w2, #0x39
+    b.ls pn_frac_digits
+    b pn_exp_check
+pn_exp_check:
+    cmp x1, x20
+    b.ge pn_success
+    ldrb w2, [x19, x1]
+    cmp w2, #0x65
+    b.eq pn_exp
+    cmp w2, #0x45
+    b.eq pn_exp
+    b pn_success
+pn_exp:
+    add x1, x1, #1
+    str x1, [x0]
+    cmp x1, x20
+    b.ge pn_end
+    ldrb w2, [x19, x1]
+    cmp w2, #0x2B
+    b.eq pn_exp_sign
+    cmp w2, #0x2D
+    b.eq pn_exp_sign
+    b pn_exp_digits_check
+pn_exp_sign:
+    add x1, x1, #1
+    str x1, [x0]
+pn_exp_digits_check:
+    cmp x1, x20
+    b.ge pn_end
+    ldrb w2, [x19, x1]
+    cmp w2, #0x30
+    b.lo pn_invalid
+    cmp w2, #0x39
+    b.hi pn_invalid
+pn_exp_digits:
+    add x1, x1, #1
+    str x1, [x0]
+    cmp x1, x20
+    b.ge pn_success
+    ldrb w2, [x19, x1]
+    cmp w2, #0x30
+    b.lo pn_success
+    cmp w2, #0x39
+    b.ls pn_exp_digits
+    b pn_success
+pn_success:
+    mov x0, #0
+    b pn_exit
+pn_invalid:
+    mov x0, x1
+    bl set_error
+    b pn_exit
+pn_end:
+    mov x0, x20
+    bl set_error
+    b pn_exit
+pn_exit:
+    ldp x29, x30, [sp], #16
+    ret
+
+// ---------------------------------------------------------
+// parse_object
+parse_object:
+    stp x29, x30, [sp, #-16]!
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    add x1, x1, #1
+    str x1, [x0]
+    bl skip_ws
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    cmp x1, x20
+    b.ge po_end
+    ldrb w2, [x19, x1]
+    cmp w2, #0x7D
+    b.eq po_empty
+po_member_loop:
+    bl parse_string
+    cmp x0, #0
+    b.ne po_err
+    bl skip_ws
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    cmp x1, x20
+    b.ge po_end
+    ldrb w2, [x19, x1]
+    cmp w2, #0x3A
+    b.ne po_invalid
+    add x1, x1, #1
+    str x1, [x0]
+    bl skip_ws
+    bl parse_value
+    cmp x0, #0
+    b.ne po_err
+    bl skip_ws
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    cmp x1, x20
+    b.ge po_end
+    ldrb w2, [x19, x1]
+    cmp w2, #0x2C
+    b.eq po_comma
+    cmp w2, #0x7D
+    b.eq po_close
+    b po_invalid
+po_comma:
+    add x1, x1, #1
+    str x1, [x0]
+    bl skip_ws
+    b po_member_loop
+po_close:
+    add x1, x1, #1
+    str x1, [x0]
+    mov x0, #0
+    b po_exit
+po_empty:
+    add x1, x1, #1
+    str x1, [x0]
+    mov x0, #0
+    b po_exit
+po_invalid:
+    mov x0, x1
+    bl set_error
+    b po_exit
+po_end:
+    mov x0, x20
+    bl set_error
+    b po_exit
+po_err:
+    mov x0, #1
+    b po_exit
+po_exit:
+    ldp x29, x30, [sp], #16
+    ret
+
+// ---------------------------------------------------------
+// parse_array
+parse_array:
+    stp x29, x30, [sp, #-16]!
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    add x1, x1, #1
+    str x1, [x0]
+    bl skip_ws
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    cmp x1, x20
+    b.ge pa_end
+    ldrb w2, [x19, x1]
+    cmp w2, #0x5D
+    b.eq pa_empty
+pa_value_loop:
+    bl parse_value
+    cmp x0, #0
+    b.ne pa_err
+    bl skip_ws
+    adrp x0, pos
+    add x0, x0, :lo12:pos
+    ldr x1, [x0]
+    cmp x1, x20
+    b.ge pa_end
+    ldrb w2, [x19, x1]
+    cmp w2, #0x2C
+    b.eq pa_comma
+    cmp w2, #0x5D
+    b.eq pa_close
+    b pa_invalid
+pa_comma:
+    add x1, x1, #1
+    str x1, [x0]
+    bl skip_ws
+    b pa_value_loop
+pa_close:
+    add x1, x1, #1
+    str x1, [x0]
+    mov x0, #0
+    b pa_exit
+pa_empty:
+    add x1, x1, #1
+    str x1, [x0]
+    mov x0, #0
+    b pa_exit
+pa_invalid:
+    mov x0, x1
+    bl set_error
+    b pa_exit
+pa_end:
+    mov x0, x20
+    bl set_error
+    b pa_exit
+pa_err:
+    mov x0, #1
+    b pa_exit
+pa_exit:
+    ldp x29, x30, [sp], #16
+    ret
+
+// ---------------------------------------------------------
+// print_error: x0 = N
+print_error:
+    adrp x1, out_buf
+    add x1, x1, :lo12:out_buf
+    adrp x2, error_prefix
+    add x2, x2, :lo12:error_prefix
+    mov x3, #9
+1:  ldrb w4, [x2], #1
+    strb w4, [x1], #1
+    subs x3, x3, #1
+    b.ne 1b
+    sub sp, sp, #16
+    mov x2, sp
+    mov x3, #0
+    cmp x0, #0
+    b.ne 2f
+    mov w4, #48
+    strb w4, [x2], #1
+    mov x3, #1
+    b 3f
+2:  mov x4, #10
+    udiv x5, x0, x4
+    msub x6, x5, x4, x0
+    add w6, w6, #48
+    strb w6, [x2], #1
+    mov x0, x5
+    add x3, x3, #1
+    cmp x0, #0
+    b.ne 2b
+3:  mov x2, sp
+    add x2, x2, x3
+    sub x2, x2, #1
+4:  cmp x3, #0
+    b.eq 5f
+    ldrb w4, [x2], #-1
+    strb w4, [x1], #1
+    sub x3, x3, #1
+    b 4b
+5:  mov w4, #10
+    strb w4, [x1], #1
+    adrp x2, out_buf
+    add x2, x2, :lo12:out_buf
+    sub x2, x1, x2
+    mov x0, #1
+    adrp x1, out_buf
+    add x1, x1, :lo12:out_buf
+    mov x8, #SYS_write
+    svc #0
+    add sp, sp, #16
+    ret

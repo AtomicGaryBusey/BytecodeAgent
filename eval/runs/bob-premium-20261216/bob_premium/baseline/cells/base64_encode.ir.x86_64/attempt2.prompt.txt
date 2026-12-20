@@ -1,0 +1,593 @@
+Implement the function `int64_t base64_encode(const uint8_t *src, int64_t n, char *out)`.
+
+Target: x86-64, Linux System V ABI. Integer/pointer arguments in rdi, rsi, rdx, rcx, r8, r9; 64-bit result in rax. Callee-saved: rbx, rbp, r12, r13, r14, r15 (restore them if you use them); all other registers may be clobbered. rsp is 16-byte aligned before the call, so it is 8 mod 16 at entry; it must be back to its entry value when you return with ret. Never write to the caller's frame (at or above the return address). More ABI facts: arguments beyond the sixth are passed on the stack; at entry the return address is at [rsp], the 7th argument at [rsp+8], the 8th at [rsp+16]. A call clobbers the caller-saved registers rax, rcx, rdx, rsi, rdi, r8-r11, all xmm registers and the flags, so keep values that must survive a call in callee-saved registers (saved/restored by you) or in your own stack frame. rsp must be 16-byte aligned at every call instruction (at entry rsp is 8 mod 16, so an odd number of 8-byte pushes, or `sub rsp, 8` plus any multiple of 16, re-aligns it). Anything below rsp may be overwritten by a callee. The direction flag must be clear at calls and on return.
+
+Output format: QBE intermediate language (the IL of the QBE compiler backend, c9x.me/compile). Write exactly one function, `export function l $base64_encode(...)`, taking every argument as `l` (64-bit; pointers are `l` too) and returning `l`. QBE will compile it for the target above, so you do not handle registers or the ABI yourself. Remember: every block starts with an `@label`; temporaries are `%name`; comparisons such as `csltl`/`ceql` produce a `w` value; `jnz` tests a `w`; loads/stores are `loadl`/`storel`. No data definitions, no calls, no other functions. Output only the QBE code: no Markdown fences, no prose. Load a byte zero-extended with `%b =l loadub %p`; store one with `storeb %c, %p`.
+
+Specification: Encode the n bytes at src (0 <= n <= 200) as standard Base64 (RFC 4648, with '=' padding) into out and return the number of characters written, 4 * ceil(n / 3). Each group of 3 input bytes b0 b1 b2 forms the 24-bit value (b0 << 16) | (b1 << 8) | b2, emitted as four 6-bit indices from the most significant; index v maps to 'A'+v for v < 26, 'a'+(v-26) for v < 52, '0'+(v-52) for v < 62, '+' for 62 and '/' for 63. A final group of 1 byte gives 2 characters then "=="; of 2 bytes, 3 characters then "=". Example: "foobar" -> "Zm9vYmFy", "fo" -> "Zm8=". Do not write a terminating NUL. There is no data section: compute the alphabet mapping with arithmetic/compares. Read only src[0..n-1] (reads are checked: never load past src[n-1], even for a partial final group) and write only out[0..4*ceil(n/3)-1].
+
+Your previous attempt was:
+<previous>
+I'll analyze the base64 encoding algorithm and implement it in QBE IL.
+
+The key steps:
+- Process 3 bytes at a time into 4 base64 characters
+- Handle 1 or 2 remaining bytes with `=` padding
+- Map 6-bit index v → character using arithmetic (no lookup table)
+export function l $base64_encode(l %src, l %n, l %out) {
+@start
+    %outlen =l mul %n, 4
+    %outlen =l add %outlen, 2
+    %outlen =l div %outlen, 3
+    %outptr =l copy %out
+    %i =l copy 0
+@loop
+    %cmp =w csltl %i, %n
+    jnz %cmp, @body, @done
+@body
+    %rem =l sub %n, %i
+    %srcptr0 =l add %src, %i
+    %b0 =l loadub %srcptr0
+    %has2 =w csgtl %rem, 1
+    %has3 =w csgtl %rem, 2
+    %srcptr1 =l add %srcptr0, 1
+    %b1raw =l loadub %srcptr1
+    %b1 =l select %has2, l %b1raw, l 0
+    %srcptr2 =l add %srcptr0, 2
+    %b2raw =l loadub %srcptr2
+    %b2 =l select %has3, l %b2raw, l 0
+    %val =l shl %b0, 16
+    %tmp =l shl %b1, 8
+    %val =l or %val, %tmp
+    %val =l or %val, %b2
+    %v0 =l shr %val, 18
+    %v0 =l and %v0, 63
+    %v1 =l shr %val, 12
+    %v1 =l and %v1, 63
+    %v2 =l shr %val, 6
+    %v2 =l and %v2, 63
+    %v3 =l and %val, 63
+    %c0 =l call $base64_char(l %v0)
+    storeb %c0, %outptr
+    %outptr =l add %outptr, 1
+    %c1 =l call $base64_char(l %v1)
+    storeb %c1, %outptr
+    %outptr =l add %outptr, 1
+    %rem2 =w csgtl %rem, 1
+    jnz %rem2, @write_c2, @pad2
+@write_c2
+    %c2 =l call $base64_char(l %v2)
+    storeb %c2, %outptr
+    %outptr =l add %outptr, 1
+    %rem3 =w csgtl %rem, 2
+    jnz %rem3, @write_c3, @pad1
+@write_c3
+    %c3 =l call $base64_char(l %v3)
+    storeb %c3, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@pad1
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@pad2
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@done
+    %written =l sub %outptr, %out
+    ret %written
+}
+
+Wait, the problem says "No calls, no other functions." I need to inline the character mapping.
+
+Let me rewrite with inlined mapping for each of the 4 indices:
+export function l $base64_encode(l %src, l %n, l %out) {
+@start
+    %outptr =l copy %out
+    %i =l copy 0
+@loop
+    %cmp =w csltl %i, %n
+    jnz %cmp, @body, @done
+@body
+    %rem =l sub %n, %i
+    %srcptr0 =l add %src, %i
+    %b0 =l loadub %srcptr0
+    %has2 =w csgtl %rem, 1
+    %srcptr1 =l add %srcptr0, 1
+    %b1raw =l loadub %srcptr1
+    %b1 =l select %has2, l %b1raw, l 0
+    %has3 =w csgtl %rem, 2
+    %srcptr2 =l add %srcptr0, 2
+    %b2raw =l loadub %srcptr2
+    %b2 =l select %has3, l %b2raw, l 0
+    %val =l shl %b0, 16
+    %tmp =l shl %b1, 8
+    %val =l or %val, %tmp
+    %val =l or %val, %b2
+    %v0 =l shr %val, 18
+    %v0 =l and %v0, 63
+    %v1 =l shr %val, 12
+    %v1 =l and %v1, 63
+    %v2 =l shr %val, 6
+    %v2 =l and %v2, 63
+    %v3 =l and %val, 63
+    %c0 =l call $enc(l %v0)
+    %c1 =l call $enc(l %v1)
+    %c2 =l call $enc(l %v2)
+    %c3 =l call $enc(l %v3)
+    storeb %c0, %outptr
+    %outptr =l add %outptr, 1
+    storeb %c1, %outptr
+    %outptr =l add %outptr, 1
+    %rem2 =w csgtl %rem, 1
+    jnz %rem2, @w2, @p2
+@w2
+    storeb %c2, %outptr
+    %outptr =l add %outptr, 1
+    %rem3 =w csgtl %rem, 2
+    jnz %rem3, @w3, @p1
+@w3
+    storeb %c3, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@p1
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@p2
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@done
+    %written =l sub %outptr, %out
+    ret %written
+}
+
+Still using calls. I need to fully inline the `enc(v)` logic. The mapping is:
+- v < 26: 'A' + v = 65 + v
+- v < 52: 'a' + (v-26) = 71 + v
+- v < 62: '0' + (v-52) = v - 4  (since '0'=48, 48-52=-4)
+- v == 62: '+' = 43
+- v == 63: '/' = 47
+
+I'll use a macro-like block structure with jumps for each index. Since QBE doesn't have macros, I need to repeat the mapping 4 times or use a clever arithmetic expression.
+
+Arithmetic approach: can I compute it without branches?
+- For v in [0,25]: result = v + 65
+- For v in [26,51]: result = v + 71
+- For v in [52,61]: result = v - 4
+- v=62: 43
+- v=63: 47
+
+Let me try to encode this with select chains. QBE `select` is: `%r =T select %cond, T %a, T %b` — if cond≠0 then a else b.
+
+For a single v:
+```
+%lt26 =w csltl %v, 26
+%lt52 =w csltl %v, 52
+%lt62 =w csltl %v, 62
+%eq62 =w ceql %v, 62
+%r_az = v + 65
+%r_az_lo = v + 71  
+%r_09 = v - 4
+%r62 = 43
+%r63 = 47
+%c = select lt26 ? r_az : select lt52 ? r_az_lo : select lt62 ? r_09 : select eq62 ? 43 : 47
+```
+
+But QBE `select` only nests if each result is a temporary. Let me write it out properly for one index, then repeat 4 times with different variable names.
+
+export function l $base64_encode(l %src, l %n, l %out) {
+@start
+    %outptr =l copy %out
+    %i =l copy 0
+@loop
+    %loopcmp =w csltl %i, %n
+    jnz %loopcmp, @body, @done
+@body
+    %rem =l sub %n, %i
+    %sp0 =l add %src, %i
+    %b0 =l loadub %sp0
+    %has2 =w csgtl %rem, 1
+    %sp1 =l add %sp0, 1
+    %b1r =l loadub %sp1
+    %b1 =l select %has2, l %b1r, l 0
+    %has3 =w csgtl %rem, 2
+    %sp2 =l add %sp0, 2
+    %b2r =l loadub %sp2
+    %b2 =l select %has3, l %b2r, l 0
+    %val =l shl %b0, 16
+    %t1 =l shl %b1, 8
+    %val =l or %val, %t1
+    %val =l or %val, %b2
+    %v0 =l shr %val, 18
+    %v0 =l and %v0, 63
+    %v1 =l shr %val, 12
+    %v1 =l and %v1, 63
+    %v2 =l shr %val, 6
+    %v2 =l and %v2, 63
+    %v3 =l and %val, 63
+    %a0 =l add %v0, 65
+    %b0x =l add %v0, 71
+    %c0x =l sub %v0, 4
+    %q0a =w csltl %v0, 26
+    %q0b =w csltl %v0, 52
+    %q0c =w csltl %v0, 62
+    %q0d =w ceql %v0, 62
+    %s0a =l select %q0a, l %a0, l %b0x
+    %s0b =l select %q0b, l %s0a, l %c0x
+    %ch62_0 =l copy 43
+    %ch63_0 =l copy 47
+    %s0c =l select %q0d, l %ch62_0, l %ch63_0
+    %ch0 =l select %q0c, l %s0b, l %s0c
+    %a1 =l add %v1, 65
+    %b1x =l add %v1, 71
+    %c1x =l sub %v1, 4
+    %q1a =w csltl %v1, 26
+    %q1b =w csltl %v1, 52
+    %q1c =w csltl %v1, 62
+    %q1d =w ceql %v1, 62
+    %s1a =l select %q1a, l %a1, l %b1x
+    %s1b =l select %q1b, l %s1a, l %c1x
+    %ch62_1 =l copy 43
+    %ch63_1 =l copy 47
+    %s1c =l select %q1d, l %ch62_1, l %ch63_1
+    %ch1 =l select %q1c, l %s1b, l %s1c
+    %a2 =l add %v2, 65
+    %b2x =l add %v2, 71
+    %c2x =l sub %v2, 4
+    %q2a =w csltl %v2, 26
+    %q2b =w csltl %v2, 52
+    %q2c =w csltl %v2, 62
+    %q2d =w ceql %v2, 62
+    %s2a =l select %q2a, l %a2, l %b2x
+    %s2b =l select %q2b, l %s2a, l %c2x
+    %ch62_2 =l copy 43
+    %ch63_2 =l copy 47
+    %s2c =l select %q2d, l %ch62_2, l %ch63_2
+    %ch2 =l select %q2c, l %s2b, l %s2c
+    %a3 =l add %v3, 65
+    %b3x =l add %v3, 71
+    %c3x =l sub %v3, 4
+    %q3a =w csltl %v3, 26
+    %q3b =w csltl %v3, 52
+    %q3c =w csltl %v3, 62
+    %q3d =w ceql %v3, 62
+    %s3a =l select %q3a, l %a3, l %b3x
+    %s3b =l select %q3b, l %s3a, l %c3x
+    %ch62_3 =l copy 43
+    %ch63_3 =l copy 47
+    %s3c =l select %q3d, l %ch62_3, l %ch63_3
+    %ch3 =l select %q3c, l %s3b, l %s3c
+    storeb %ch0, %outptr
+    %outptr =l add %outptr, 1
+    storeb %ch1, %outptr
+    %outptr =l add %outptr, 1
+    %gt1 =w csgtl %rem, 1
+    jnz %gt1, @w2, @p2
+@w2
+    storeb %ch2, %outptr
+    %outptr =l add %outptr, 1
+    %gt2 =w csgtl %rem, 2
+    jnz %gt2, @w3, @p1
+@w3
+    storeb %ch3, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@p1
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@p2
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@done
+    %written =l sub %outptr, %out
+    ret %written
+}
+
+Wait — there's a problem: when `rem == 1`, I'm loading `%sp1` and `%sp2` which are out of bounds. The spec says "never load past src[n-1]". I need to avoid those loads when rem < 2 or rem < 3. Let me use conditional jumps to only load what's safe, storing 0 otherwise, without the actual load happening. The `select` doesn't prevent the load from executing. I need to restructure with branches.
+
+export function l $base64_encode(l %src, l %n, l %out) {
+@start
+    %outptr =l copy %out
+    %i =l copy 0
+@loop
+    %loopcmp =w csltl %i, %n
+    jnz %loopcmp, @body, @done
+@body
+    %rem =l sub %n, %i
+    %sp0 =l add %src, %i
+    %b0 =l loadub %sp0
+    %has2 =w csgtl %rem, 1
+    jnz %has2, @load1, @skip1
+@load1
+    %sp1 =l add %sp0, 1
+    %b1tmp =l loadub %sp1
+    jmp @after1
+@skip1
+    %b1tmp =l copy 0
+    jmp @after1
+@after1
+    %has3 =w csgtl %rem, 2
+    jnz %has3, @load2, @skip2
+@load2
+    %sp2 =l add %sp0, 2
+    %b2tmp =l loadub %sp2
+    jmp @after2
+@skip2
+    %b2tmp =l copy 0
+    jmp @after2
+@after2
+    %val =l shl %b0, 16
+    %t1 =l shl %b1tmp, 8
+    %val =l or %val, %t1
+    %val =l or %val, %b2tmp
+    %v0 =l shr %val, 18
+    %v0 =l and %v0, 63
+    %v1 =l shr %val, 12
+    %v1 =l and %v1, 63
+    %v2 =l shr %val, 6
+    %v2 =l and %v2, 63
+    %v3 =l and %val, 63
+    %a0 =l add %v0, 65
+    %b0x =l add %v0, 71
+    %c0x =l sub %v0, 4
+    %q0a =w csltl %v0, 26
+    %q0b =w csltl %v0, 52
+    %q0c =w csltl %v0, 62
+    %q0d =w ceql %v0, 62
+    %s0a =l select %q0a, l %a0, l %b0x
+    %s0b =l select %q0b, l %s0a, l %c0x
+    %ch62_0 =l copy 43
+    %ch63_0 =l copy 47
+    %s0c =l select %q0d, l %ch62_0, l %ch63_0
+    %ch0 =l select %q0c, l %s0b, l %s0c
+    %a1 =l add %v1, 65
+    %b1x =l add %v1, 71
+    %c1x =l sub %v1, 4
+    %q1a =w csltl %v1, 26
+    %q1b =w csltl %v1, 52
+    %q1c =w csltl %v1, 62
+    %q1d =w ceql %v1, 62
+    %s1a =l select %q1a, l %a1, l %b1x
+    %s1b =l select %q1b, l %s1a, l %c1x
+    %ch62_1 =l copy 43
+    %ch63_1 =l copy 47
+    %s1c =l select %q1d, l %ch62_1, l %ch63_1
+    %ch1 =l select %q1c, l %s1b, l %s1c
+    %a2 =l add %v2, 65
+    %b2x =l add %v2, 71
+    %c2x =l sub %v2, 4
+    %q2a =w csltl %v2, 26
+    %q2b =w csltl %v2, 52
+    %q2c =w csltl %v2, 62
+    %q2d =w ceql %v2, 62
+    %s2a =l select %q2a, l %a2, l %b2x
+    %s2b =l select %q2b, l %s2a, l %c2x
+    %ch62_2 =l copy 43
+    %ch63_2 =l copy 47
+    %s2c =l select %q2d, l %ch62_2, l %ch63_2
+    %ch2 =l select %q2c, l %s2b, l %s2c
+    %a3 =l add %v3, 65
+    %b3x =l add %v3, 71
+    %c3x =l sub %v3, 4
+    %q3a =w csltl %v3, 26
+    %q3b =w csltl %v3, 52
+    %q3c =w csltl %v3, 62
+    %q3d =w ceql %v3, 62
+    %s3a =l select %q3a, l %a3, l %b3x
+    %s3b =l select %q3b, l %s3a, l %c3x
+    %ch62_3 =l copy 43
+    %ch63_3 =l copy 47
+    %s3c =l select %q3d, l %ch62_3, l %ch63_3
+    %ch3 =l select %q3c, l %s3b, l %s3c
+    storeb %ch0, %outptr
+    %outptr =l add %outptr, 1
+    storeb %ch1, %outptr
+    %outptr =l add %outptr, 1
+    %gt1 =w csgtl %rem, 1
+    jnz %gt1, @w2, @p2
+@w2
+    storeb %ch2, %outptr
+    %outptr =l add %outptr, 1
+    %gt2 =w csgtl %rem, 2
+    jnz %gt2, @w3, @p1
+@w3
+    storeb %ch3, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@p1
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@p2
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@done
+    %written =l sub %outptr, %out
+    ret %written
+}
+
+Now let me verify the logic with "fo" (2 bytes, f=0x66, o=0x6F):
+- rem=2, b0=0x66, b1=0x6F, b2=0 (skipped)
+- val = 0x666F00
+- v0 = 0x666F00 >> 18 = 0x19 = 25 → 'Z' ✓
+- v1 = 0x666F00 >> 12 & 63 = 0x666F00>>12=0x666 & 63 = 0x26=38 → 'a'+12='m' ✓
+- v2 = 0x666F00 >> 6 & 63 = 0x1999C & 63 = 0x1C=28... wait let me recalc.
+
+0x666F00 = 6713088
+- >>18 = 25 → 'Z' ✓
+- >>12 & 63: 6713088>>12 = 1638, 1638 & 63 = 1638 - 25*63 = 1638-1575=63... hmm. 'f'=0x66=102, 'o'=0x6F=111.
+
+Let me redo: b0=102, b1=111, b2=0
+val = (102<<16)|(111<<8)|0 = 6684672 + 28416 = 6713088
+
+v0 = 6713088 >> 18 = 25 → 'Z' ✓ (25 < 26, 65+25=90='Z')
+v1 = (6713088 >> 12) & 63 = 1638 & 63 = 1638 % 64 = 1638 - 25*64=1638-1600=38 → 'a'+(38-26)='a'+12='m' ✓
+v2 = (6713088 >> 6) & 63 = 104892 & 63 = 104892 % 64 = 104892 - 1638*64=104892-104832=60 → '0'+(60-52)='0'+8='8'... but expected '8'? "fo" → "Zm8=" so v2 should give '8'. '8'=56. 56='0'+8, v=60, 60-52=8 ✓
+
+v3 = 6713088 & 63 = 0 → 'A'+0='A', but we write '=' instead (rem=2, so only write 3 chars + pad). ✓
+
+The logic looks correct. Now let me also verify the `%i` advancement: even when rem=1 or rem=2, `%i` advances by 3, so the loop terminates (since rem < 3 means i+3 >= n, and i+3 > n >= i+1, so next iteration %i >= %n and loop exits). ✓
+
+One issue: in `@w2`/`@w3`/`@p1`/`@p2` blocks, `%ch2`, `%ch3` etc. are computed in `@after2` block but used in later blocks. QBE uses SSA — these values should be accessible across blocks as long as they dominate. Let me verify the CFG: `@after2` → arithmetic → `@w2`/`@p2`, and `@w2` → `@w3`/`@p1`. All the char computation happens in `@after2` and all those blocks are dominated by it. ✓
+
+The final answer:
+
+export function l $base64_encode(l %src, l %n, l %out) {
+@start
+    %outptr =l copy %out
+    %i =l copy 0
+@loop
+    %loopcmp =w csltl %i, %n
+    jnz %loopcmp, @body, @done
+@body
+    %rem =l sub %n, %i
+    %sp0 =l add %src, %i
+    %b0 =l loadub %sp0
+    %has2 =w csgtl %rem, 1
+    jnz %has2, @load1, @skip1
+@load1
+    %sp1 =l add %sp0, 1
+    %b1tmp =l loadub %sp1
+    jmp @after1
+@skip1
+    %b1tmp =l copy 0
+    jmp @after1
+@after1
+    %has3 =w csgtl %rem, 2
+    jnz %has3, @load2, @skip2
+@load2
+    %sp2 =l add %sp0, 2
+    %b2tmp =l loadub %sp2
+    jmp @after2
+@skip2
+    %b2tmp =l copy 0
+    jmp @after2
+@after2
+    %val =l shl %b0, 16
+    %t1 =l shl %b1tmp, 8
+    %val =l or %val, %t1
+    %val =l or %val, %b2tmp
+    %v0 =l shr %val, 18
+    %v0 =l and %v0, 63
+    %v1 =l shr %val, 12
+    %v1 =l and %v1, 63
+    %v2 =l shr %val, 6
+    %v2 =l and %v2, 63
+    %v3 =l and %val, 63
+    %a0 =l add %v0, 65
+    %b0x =l add %v0, 71
+    %c0x =l sub %v0, 4
+    %q0a =w csltl %v0, 26
+    %q0b =w csltl %v0, 52
+    %q0c =w csltl %v0, 62
+    %q0d =w ceql %v0, 62
+    %s0a =l select %q0a, l %a0, l %b0x
+    %s0b =l select %q0b, l %s0a, l %c0x
+    %ch62_0 =l copy 43
+    %ch63_0 =l copy 47
+    %s0c =l select %q0d, l %ch62_0, l %ch63_0
+    %ch0 =l select %q0c, l %s0b, l %s0c
+    %a1 =l add %v1, 65
+    %b1x =l add %v1, 71
+    %c1x =l sub %v1, 4
+    %q1a =w csltl %v1, 26
+    %q1b =w csltl %v1, 52
+    %q1c =w csltl %v1, 62
+    %q1d =w ceql %v1, 62
+    %s1a =l select %q1a, l %a1, l %b1x
+    %s1b =l select %q1b, l %s1a, l %c1x
+    %ch62_1 =l copy 43
+    %ch63_1 =l copy 47
+    %s1c =l select %q1d, l %ch62_1, l %ch63_1
+    %ch1 =l select %q1c, l %s1b, l %s1c
+    %a2 =l add %v2, 65
+    %b2x =l add %v2, 71
+    %c2x =l sub %v2, 4
+    %q2a =w csltl %v2, 26
+    %q2b =w csltl %v2, 52
+    %q2c =w csltl %v2, 62
+    %q2d =w ceql %v2, 62
+    %s2a =l select %q2a, l %a2, l %b2x
+    %s2b =l select %q2b, l %s2a, l %c2x
+    %ch62_2 =l copy 43
+    %ch63_2 =l copy 47
+    %s2c =l select %q2d, l %ch62_2, l %ch63_2
+    %ch2 =l select %q2c, l %s2b, l %s2c
+    %a3 =l add %v3, 65
+    %b3x =l add %v3, 71
+    %c3x =l sub %v3, 4
+    %q3a =w csltl %v3, 26
+    %q3b =w csltl %v3, 52
+    %q3c =w csltl %v3, 62
+    %q3d =w ceql %v3, 62
+    %s3a =l select %q3a, l %a3, l %b3x
+    %s3b =l select %q3b, l %s3a, l %c3x
+    %ch62_3 =l copy 43
+    %ch63_3 =l copy 47
+    %s3c =l select %q3d, l %ch62_3, l %ch63_3
+    %ch3 =l select %q3c, l %s3b, l %s3c
+    storeb %ch0, %outptr
+    %outptr =l add %outptr, 1
+    storeb %ch1, %outptr
+    %outptr =l add %outptr, 1
+    %gt1 =w csgtl %rem, 1
+    jnz %gt1, @w2, @p2
+@w2
+    storeb %ch2, %outptr
+    %outptr =l add %outptr, 1
+    %gt2 =w csgtl %rem, 2
+    jnz %gt2, @w3, @p1
+@w3
+    storeb %ch3, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@p1
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@p2
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    storeb 61, %outptr
+    %outptr =l add %outptr, 1
+    %i =l add %i, 3
+    jmp @loop
+@done
+    %written =l sub %outptr, %out
+    ret %written
+}
+</previous>
+It failed:
+<failure>
+Compilation failed at stage qbe:
+qbe:-:1: unknown keyword I
+</failure>
+Write a corrected, complete version. Same output format; output only the code.

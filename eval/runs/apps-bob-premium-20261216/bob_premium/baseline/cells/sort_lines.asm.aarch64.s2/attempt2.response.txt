@@ -1,0 +1,176 @@
+The bug is in `print_loop`: the registers get clobbered when writing the line content. After `svc #0` for `write`, `x0` is overwritten with the return value, but the issue is in the setup: `x2 = x0` (buf), then `x0 = STDOUT`, but `x1` was set to the length — except `x1` holds the address (ptr) at load time, then gets overwritten with `uxtw x1, w1` (count). The real bug: after loading `x0=ptr, w1=len`, then doing `mov x2, x0` (buf=ptr), `mov x0, STDOUT`, `uxtw x1, w1` (count=len) — that's actually correct. Wait, let me re-read the failure: `write(1, 0x1, 4202496)` — fd=1, buf=0x1, count=4202496. So `x1=1` and `x2=large_number`. This means after the line-content write, `x0` got clobbered (write returned the byte count), then for the newline write: `x1=x0=1` (the newline address loaded into x0, then mov x1,x0), and `x2` still holds the old line length. The problem is `print_newline` uses `x0` after loading the newline address, but then for the content write `x0` was set to STDOUT and `svc` returned into `x0`. Then `print_newline` does `adrp x0, newline_char; add x0, x0, :lo12:newline_char; mov x1, x0; mov x0, #STDOUT; mov x2, #1` — that should be fine. But wait: for `cbz w1, print_newline` — if len=0 we skip the content write, jumping to `print_newline` with `x0` still holding the line ptr and `w1=0`. Then `adrp x0,...` overwrites x0. That's fine. Actually the issue: for a non-empty line, after the content `svc`, `x0` = bytes written (e.g. 1). Then `adrp x0, newline_char` — fine. `add x0, x0, :lo12:newline_char` — fine. `mov x1, x0` — x1 = newline addr. `mov x0, #STDOUT` — fine. `mov x2, #1` — fine. That should work... unless `x2` from before (`uxtw x1, w1` put length in x1, not x2). Wait: `uxtw x1, w1` — this sets x1=len, but I needed x1=count for write. The args are `write(fd, buf, count)` = `x0=fd, x1=buf, x2=count`. I have `mov x2, x0` (buf), `mov x0, STDOUT`, `uxtw x1, w1` — so x1=len (count) and x2=buf. That's wrong! x1 should be buf and x2 should be count.
+
+.globl _start
+
+.equ SYS_READ,       63
+.equ SYS_WRITE,      64
+.equ SYS_EXIT,       93
+
+.equ STDIN,          0
+.equ STDOUT,         1
+
+.equ MAX_INPUT,      32768
+.equ MAX_LINES,      1000
+
+.bss
+.align 4
+input_buf:   .zero MAX_INPUT
+line_ptrs:   .zero (MAX_LINES * 8)
+line_lens:   .zero (MAX_LINES * 4)
+
+.section .rodata
+newline_char:
+    .byte 0x0A
+
+.text
+_start:
+    adrp    x19, input_buf
+    add     x19, x19, :lo12:input_buf
+    mov     x20, #0
+
+read_loop:
+    mov     x8, #SYS_READ
+    mov     x0, #STDIN
+    add     x1, x19, x20
+    mov     x2, #MAX_INPUT
+    sub     x2, x2, x20
+    svc     #0
+    cbz     x0, read_done
+    add     x20, x20, x0
+    cmp     x20, #MAX_INPUT
+    blt     read_loop
+
+read_done:
+    adrp    x21, line_ptrs
+    add     x21, x21, :lo12:line_ptrs
+    adrp    x22, line_lens
+    add     x22, x22, :lo12:line_lens
+
+    mov     x23, #0
+    mov     x24, #0
+    mov     x25, x19
+
+    cbz     x20, sort_done
+
+parse_loop:
+    cmp     x23, x20
+    bge     parse_end_of_input
+
+    add     x2, x19, x23
+    ldrb    w3, [x2]
+    add     x23, x23, #1
+
+    cmp     w3, #0x0A
+    bne     parse_loop
+
+    str     x25, [x21, x24, lsl #3]
+    sub     x4, x2, x25
+    str     w4, [x22, x24, lsl #2]
+    add     x24, x24, #1
+    add     x25, x2, #1
+    b       parse_loop
+
+parse_end_of_input:
+    add     x2, x19, x20
+    cmp     x25, x2
+    bge     sort_done
+
+    str     x25, [x21, x24, lsl #3]
+    sub     x4, x2, x25
+    str     w4, [x22, x24, lsl #2]
+    add     x24, x24, #1
+
+sort_done:
+    cbz     x24, exit_program
+
+    mov     x0, #1
+isort_outer:
+    cmp     x0, x24
+    bge     print_lines
+
+    ldr     x1, [x21, x0, lsl #3]
+    ldr     w2, [x22, x0, lsl #2]
+
+    sub     x3, x0, #1
+
+isort_inner:
+    cmp     x3, #0
+    blt     isort_insert
+
+    ldr     x4, [x21, x3, lsl #3]
+    ldr     w5, [x22, x3, lsl #2]
+
+    cmp     w5, w2
+    bls     1f
+    mov     w6, w2
+    b       2f
+1:
+    mov     w6, w5
+2:
+    mov     x7, #0
+
+memcmp_loop:
+    cmp     x7, x6
+    bge     memcmp_equal_prefix
+
+    ldrb    w8, [x4, x7]
+    ldrb    w9, [x1, x7]
+    cmp     w8, w9
+    bhi     isort_shift
+    blo     isort_insert
+    add     x7, x7, #1
+    b       memcmp_loop
+
+memcmp_equal_prefix:
+    cmp     w5, w2
+    bhi     isort_shift
+    b       isort_insert
+
+isort_shift:
+    add     x10, x3, #1
+    str     x4, [x21, x10, lsl #3]
+    str     w5, [x22, x10, lsl #2]
+    sub     x3, x3, #1
+    b       isort_inner
+
+isort_insert:
+    add     x10, x3, #1
+    str     x1, [x21, x10, lsl #3]
+    str     w2, [x22, x10, lsl #2]
+
+    add     x0, x0, #1
+    b       isort_outer
+
+print_lines:
+    mov     x26, #0
+
+print_loop:
+    cmp     x26, x24
+    bge     exit_program
+
+    ldr     x27, [x21, x26, lsl #3]
+    ldr     w28, [x22, x26, lsl #2]
+
+    cbz     w28, print_newline
+
+    mov     x8, #SYS_WRITE
+    mov     x0, #STDOUT
+    mov     x1, x27
+    uxtw    x2, w28
+    svc     #0
+
+print_newline:
+    adrp    x1, newline_char
+    add     x1, x1, :lo12:newline_char
+    mov     x8, #SYS_WRITE
+    mov     x0, #STDOUT
+    mov     x2, #1
+    svc     #0
+
+    add     x26, x26, #1
+    b       print_loop
+
+exit_program:
+    mov     x8, #SYS_EXIT
+    mov     x0, #0
+    svc     #0

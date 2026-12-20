@@ -1,0 +1,143 @@
+I'll analyze the specification carefully before writing the QBE IL.
+
+Let me plan the algorithm:
+- `run(j)`: count consecutive equal bytes starting at `j`, capped at 128
+- At position `i`:
+  - if `run(i) >= 3`: emit repeat packet (2 bytes: header=257-r, then src[i])
+  - else: collect literal run until `run(j) >= 3` or `j-i >= 128` or `j >= n`, emit literal packet (1+L bytes)
+- Check capacity before writing each packet; if it doesn't fit, return -1
+
+QBE IL notes:
+- `csltl` etc. return `w`; arithmetic on `l` pointers
+- `loadub` loads a byte zero-extended into `w`
+- `storeb` stores a `w` byte
+- Need to implement `run(j)` inline (loop within loop)
+
+```
+export function l $packbits_encode(l %src, l %n, l %out, l %cap) {
+@start
+    %i =l copy 0
+    %written =l copy 0
+@loop_top
+    %cond0 =w csltl %i, %n
+    jnz %cond0, @loop_body, @loop_done
+@loop_body
+    # compute run(i): count consecutive src[i] == src[i+k], capped at 128
+    %pi =l add %src, %i
+    %bi =w loadub %pi
+    %run =l copy 1
+@run_loop
+    %run_lt128 =w csltl %run, 128
+    jnz %run_lt128, @run_check_bound, @run_done
+@run_check_bound
+    %irun =l add %i, %run
+    %irun_lt_n =w csltl %irun, %n
+    jnz %irun_lt_n, @run_check_eq, @run_done
+@run_check_eq
+    %pirun =l add %src, %irun
+    %birun =w loadub %pirun
+    %eq =w ceqw %bi, %birun
+    jnz %eq, @run_inc, @run_done
+@run_inc
+    %run =l add %run, 1
+    jmp @run_loop
+@run_done
+    # run is computed; check if run >= 3
+    %run_ge3 =w csltl 2, %run
+    jnz %run_ge3, @repeat_packet, @literal_packet
+@repeat_packet
+    # need 2 bytes: check written + 2 <= cap
+    %avail_rep =l add %written, 2
+    %fits_rep =w csltl %avail_rep, %cap
+    %fits_rep2 =w ceql %avail_rep, %cap
+    %fits_rep3 =w or %fits_rep, %fits_rep2
+    jnz %fits_rep3, @repeat_write, @oom
+@repeat_write
+    # header = 257 - run (as byte, so (257 - run) & 0xff)
+    %hdr_rep =l sub 257, %run
+    %hdr_rep_w =w copy %hdr_rep
+    %out_w =l add %out, %written
+    storeb %hdr_rep_w, %out_w
+    %written =l add %written, 1
+    %out_w2 =l add %out, %written
+    storeb %bi, %out_w2
+    %written =l add %written, 1
+    # advance i by run
+    %i =l add %i, %run
+    jmp @loop_top
+@literal_packet
+    # collect j from i while j < n, j - i < 128, run(j) < 3
+    %j =l copy %i
+@lit_scan_top
+    %j_lt_n =w csltl %j, %n
+    jnz %j_lt_n, @lit_scan_check_len, @lit_scan_done
+@lit_scan_check_len
+    %jmi =l sub %j, %i
+    %jmi_lt128 =w csltl %jmi, 128
+    jnz %jmi_lt128, @lit_scan_run, @lit_scan_done
+@lit_scan_run
+    # compute run(j)
+    %pj =l add %src, %j
+    %bj =w loadub %pj
+    %runj =l copy 1
+@lit_runj_loop
+    %runj_lt128 =w csltl %runj, 128
+    jnz %runj_lt128, @lit_runj_bound, @lit_runj_done
+@lit_runj_bound
+    %jrj =l add %j, %runj
+    %jrj_lt_n =w csltl %jrj, %n
+    jnz %jrj_lt_n, @lit_runj_eq, @lit_runj_done
+@lit_runj_eq
+    %pjrj =l add %src, %jrj
+    %bjrj =w loadub %pjrj
+    %eqj =w ceqw %bj, %bjrj
+    jnz %eqj, @lit_runj_inc, @lit_runj_done
+@lit_runj_inc
+    %runj =l add %runj, 1
+    jmp @lit_runj_loop
+@lit_runj_done
+    # if runj >= 3, stop literal scan
+    %runj_ge3 =w csltl 2, %runj
+    jnz %runj_ge3, @lit_scan_done, @lit_scan_inc
+@lit_scan_inc
+    %j =l add %j, 1
+    jmp @lit_scan_top
+@lit_scan_done
+    # L = j - i; emit literal packet: 1 + L bytes
+    %L =l sub %j, %i
+    %pkt_sz =l add %L, 1
+    %avail_lit =l add %written, %pkt_sz
+    %fits_lit =w csltl %avail_lit, %cap
+    %fits_lit2 =w ceql %avail_lit, %cap
+    %fits_lit3 =w or %fits_lit, %fits_lit2
+    jnz %fits_lit3, @literal_write, @oom
+@literal_write
+    # header = L - 1
+    %hdr_lit =l sub %L, 1
+    %hdr_lit_w =w copy %hdr_lit
+    %out_lit =l add %out, %written
+    storeb %hdr_lit_w, %out_lit
+    %written =l add %written, 1
+    # copy L bytes from src+i to out+written
+    %k =l copy 0
+@lit_copy_loop
+    %k_lt_L =w csltl %k, %L
+    jnz %k_lt_L, @lit_copy_body, @lit_copy_done
+@lit_copy_body
+    %src_k =l add %src, %i
+    %src_k2 =l add %src_k, %k
+    %byte_k =w loadub %src_k2
+    %out_k =l add %out, %written
+    storeb %byte_k, %out_k
+    %written =l add %written, 1
+    %k =l add %k, 1
+    jmp @lit_copy_loop
+@lit_copy_done
+    %i =l copy %j
+    jmp @loop_top
+@oom
+    ret -1
+@loop_done
+    ret %written
+}
+```

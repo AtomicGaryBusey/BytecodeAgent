@@ -1,0 +1,401 @@
+Write the complete program `bf`: a static Linux executable for AArch64 (ARMv8-A, little-endian), written in assembly. There is no C library, no C runtime and no helper code: you write the entry point `_start`, every function, every table and string, and make the system calls yourself.
+
+Entry state (as the Linux kernel sets it up): execution starts at the label `_start`. sp is 16-byte aligned and points at argc = 0, followed by the NULL terminators of an empty argv, an empty envp and an empty auxiliary vector: the program gets no arguments. Every other general-purpose register (x0-x30) is zero; x30 is not a return address, so `_start` must never return with `ret`; the program ends only through the exit system call.
+
+System calls: the `svc #0` instruction, with the system call number in x8 and the arguments in x0, x1, x2; the result comes back in x0. Every other register is preserved. Exactly these four are available:
+- read = 63: read(fd = 0, buf, count) reads up to count bytes of standard input into buf; returns the number of bytes read, 0 at end of input.
+- write = 64: write(fd, buf, count) with fd 1 (standard output) or 2 (standard error); returns count.
+- exit = 93: exit(status) ends the program; the exit status is the low 8 bits of status.
+- exit_group = 94: the same as exit.
+Any other system call number or file descriptor stops the program with an error, and so does a buffer that is not entirely inside the program's memory.
+
+Memory: the program's own sections plus a stack of 1 MiB below the entry sp. There is no heap (no brk, no mmap, no malloc): put working storage in `.bss` (zero-initialised), at most 1 MiB in total, or on the stack. Code is not writable. Any access outside these areas stops the program. Each test run may execute at most 200,000,000 instructions.
+
+Output format: one complete assembly source file in GNU assembler (GNU as) syntax for AArch64. Examples: `ldr x2, [x0, x1, lsl #3]`, `ldrb w3, [x1], #1`, `stp x29, x30, [sp, #-16]!`. Comments start with `//`; do not use `;`.
+Allowed in the file:
+- Sections: `.text` (code), `.section .rodata` (read-only data), `.data` (initialised writable data), `.bss` (zero-initialised space: only `.zero`/`.space` and alignment). Instructions go in `.text` only.
+- Data directives: `.byte`, `.short`/`.2byte`, `.word` (4 bytes on this target), `.long`/`.int`/`.4byte`, `.quad`/`.8byte`, `.ascii`, `.asciz`/`.string`, `.zero`/`.space`, alignment with `.align`/`.balign`/`.p2align`, and `.globl`/`.global` (write `.globl _start`).
+- Labels `name:` in any section, and GNU local labels `1:` referenced as `1f` (next) / `1b` (previous).
+- Constants: `.equ name, value` (or `.set name, value`, or `name = value`), where value is a number or a difference of labels defined earlier in the same section (e.g. `msg_len = . - msg`). Define every constant before its first use.
+- Addressing data: `adrp x0, label` followed by `add x0, x0, :lo12:label` (or a load/store `ldr x1, [x0, :lo12:label]`); `adr x0, label` also works within +-1 MiB. Literal pools are NOT allowed: no `ldr x0, =label` and no `ldr x0, =constant` (build constants with mov/movz/movk).
+Not allowed: macros (`.macro`, `.rept`, `.irp`), conditional assembly (`.if`), `.include`, `.incbin`, `.fill`, `.org`, `.comm`/`.lcomm`, `.inst`, `.cfi_*` directives, section stacks (`.pushsection`) and any other section. No libc and no other library: there is nothing to link against, so every symbol you use must be defined in your file.
+Instruction set: ARMv8.0-A with floating point and Advanced SIMD (NEON). Not supported (rejected): CRC32, LSE atomics, dot product, half-precision, crypto (AES/SHA/PMULL) and SVE.
+Output ONLY the assembly source: no Markdown fences, no prose before or after it.
+
+Specification: Task `bf`: a Brainfuck interpreter. Standard input holds the program, then a `!` byte (0x21), then the program's
+input: the program is every byte before the FIRST `!`; the program's input is every byte after it (it may itself
+contain `!`). If there is no `!` at all, the whole of standard input is the program and its input is empty.
+
+Machine: a tape of 30000 byte cells, all 0 initially, and a data pointer at cell 0. The eight commands:
+`>` pointer + 1; `<` pointer - 1; `+` cell + 1 (255 wraps to 0); `-` cell - 1 (0 wraps to 255); `.` write the
+cell's byte to the output; `,` read the next byte of the program's input into the cell, or store 0 if the
+program's input is exhausted (every later `,` also stores 0); `[` if the cell is 0, jump to just after the
+matching `]`; `]` if the cell is not 0, jump back to just after the matching `[`. Every other byte of the program
+(letters, digits, spaces, newlines, any value) is a comment and is ignored.
+
+Brackets: before running anything, check that the program's `[` and `]` are balanced (every `]` closes an
+earlier unmatched `[`, and no `[` is left open). If they are not, print NOTHING and exit with status 1.
+Otherwise run the program to its end and exit with status 0 (the output is exactly the bytes written by `.`).
+
+Limits: the whole standard input is at most 65536 bytes; bracket nesting is at most 1000 deep; the test
+programs never move the pointer outside cells 0..29999, write at most 65536 output bytes, and execute at
+most 5000000 commands.
+
+Input and output (applies to this whole task):
+- The input is the complete contents of standard input (file descriptor 0). Read it with `read` until `read`
+  returns 0 (end of input). A `read` may return FEWER bytes than requested, at any position (in the middle of a
+  line, a token or a group of bytes), so keep calling it; only a return value of 0 means end of input.
+- Write the output to standard output (file descriptor 1). Only the bytes this task describes may appear on
+  standard output (standard error is ignored). Every output byte must be written before the program exits.
+- Finish with `exit` (or `exit_group`) and the exit status this task gives. The program must not run off the end
+  of its code or crash.
+
+Your previous attempt was:
+<previous>
+.globl _start
+
+// System call numbers
+.equ SYS_READ,       63
+.equ SYS_WRITE,      64
+.equ SYS_EXIT,       93
+
+// Sizes
+.equ INPUT_BUF_SIZE, 65536
+.equ TAPE_SIZE,      30000
+.equ JUMP_TABLE_SIZE, 65536  // entries, each 4 bytes = index of matching bracket
+.equ OUTPUT_BUF_SIZE, 65536
+
+.text
+
+// Helper: write(fd=1, buf, len)
+// x0=buf, x1=len
+write_stdout:
+    stp x29, x30, [sp, #-16]!
+    mov x2, x1
+    mov x1, x0
+    mov x0, #1
+    mov x8, #SYS_WRITE
+    svc #0
+    ldp x29, x30, [sp, #16]!
+    ret
+
+// Helper: exit(status)
+// x0=status
+do_exit:
+    mov x8, #SYS_EXIT
+    svc #0
+
+_start:
+    // Read all of stdin into input_buf
+    // Loop: read(0, input_buf + offset, INPUT_BUF_SIZE - offset)
+    adrp x19, input_buf
+    add  x19, x19, :lo12:input_buf   // x19 = input_buf base
+    mov  x20, #0                      // x20 = total bytes read
+
+read_loop:
+    // compute remaining space
+    mov  x2, #INPUT_BUF_SIZE
+    sub  x2, x2, x20
+    cbz  x2, read_done               // buffer full
+    mov  x0, #0
+    add  x1, x19, x20                // buf + offset
+    mov  x8, #SYS_READ
+    svc  #0
+    cbz  x0, read_done
+    add  x20, x20, x0
+    b    read_loop
+
+read_done:
+    // x20 = total input length
+    // Find first '!' in input_buf[0..x20)
+    mov  x21, x20                    // x21 = program length (default: no '!')
+    mov  x22, x20                    // x22 = offset of program input (default: x20, empty)
+
+    mov  x0, #0                      // index
+find_bang:
+    cmp  x0, x20
+    b.ge bang_not_found
+    ldrb w1, [x19, x0]
+    cmp  w1, #0x21                   // '!'
+    b.eq bang_found
+    add  x0, x0, #1
+    b    find_bang
+
+bang_found:
+    mov  x21, x0                     // program length
+    add  x22, x0, #1                 // program input starts after '!'
+
+bang_not_found:
+    // x21 = program length
+    // x22 = start index of program input within input_buf
+    // Store these
+    adrp x0, prog_len
+    str  x21, [x0, :lo12:prog_len]
+    adrp x0, pinput_start
+    str  x22, [x0, :lo12:pinput_start]
+    adrp x0, pinput_end
+    str  x20, [x0, :lo12:pinput_end]
+
+    // Check bracket balance and build jump table
+    // jump_table[i] = index of matching bracket for position i
+    // We only need this for '[' and ']' positions
+    // Use a stack (in bss: bracket_stack), store positions of unmatched '['
+    
+    adrp x23, jump_table
+    add  x23, x23, :lo12:jump_table  // x23 = jump_table base (array of 4-byte entries)
+    adrp x24, bracket_stack
+    add  x24, x24, :lo12:bracket_stack // x24 = stack base
+    mov  x25, #0                      // stack top index (in units of 4 bytes)
+
+    mov  x0, #0                       // position
+bracket_check:
+    cmp  x0, x21
+    b.ge bracket_check_done
+    ldrb w1, [x19, x0]
+    cmp  w1, #0x5B                    // '['
+    b.eq bracket_open
+    cmp  w1, #0x5D                    // ']'
+    b.eq bracket_close
+    add  x0, x0, #1
+    b    bracket_check
+
+bracket_open:
+    // push x0 onto stack
+    str  w0, [x24, x25, lsl #2]
+    add  x25, x25, #1
+    add  x0, x0, #1
+    b    bracket_check
+
+bracket_close:
+    // pop from stack
+    cbz  x25, bracket_error          // unmatched ']'
+    sub  x25, x25, #1
+    ldr  w2, [x24, x25, lsl #2]      // w2 = matching '[' position
+    // jump_table[x0] = x2+1 (jump to after '[')
+    // jump_table[x2] = x0+1 (jump to after ']')
+    add  w3, w0, #1
+    str  w3, [x23, x2, lsl #2]       // from '[', jump to after ']' ... wait
+    // Actually: when '[' has zero cell, jump to after ']' = x0+1
+    // When ']' has nonzero cell, jump to after '[' = x2+1
+    add  w3, w0, #1
+    str  w3, [x23, x2, lsl #2]       // jump_table[open] = close+1
+    add  w3, w2, #1
+    str  w3, [x23, x0, lsl #2]       // jump_table[close] = open+1
+    add  x0, x0, #1
+    b    bracket_check
+
+bracket_error:
+    mov  x0, #1
+    b    do_exit
+
+bracket_check_done:
+    cbnz x25, bracket_error          // unmatched '['
+
+    // Initialize: tape is in .bss (already zero)
+    // data pointer = 0
+    adrp x26, tape
+    add  x26, x26, :lo12:tape        // x26 = tape base
+    mov  x27, #0                     // x27 = data pointer
+
+    // pinput_pos = pinput_start
+    adrp x0, pinput_pos
+    adrp x1, pinput_start
+    ldr  x1, [x1, :lo12:pinput_start]
+    str  x1, [x0, :lo12:pinput_pos]
+
+    // output buffer
+    adrp x28, output_buf
+    add  x28, x28, :lo12:output_buf
+    mov  x29, #0                     // output buf used (we'll use a callee-save approach)
+    // actually x29 is frame pointer convention, let's use a bss var instead
+    adrp x0, outbuf_pos
+    str  xzr, [x0, :lo12:outbuf_pos]
+
+    // Reload prog_len into x21 (already set), pinput etc already in bss
+    // Run the interpreter
+    // x19 = input_buf base
+    // x21 = program length
+    // x23 = jump_table base
+    // x26 = tape base
+    // x27 = data pointer
+
+    mov  x0, #0                      // program counter (pc)
+
+interp_loop:
+    cmp  x0, x21
+    b.ge interp_done
+    ldrb w1, [x19, x0]               // current instruction
+
+    cmp  w1, #0x3E                   // '>'
+    b.eq cmd_gt
+    cmp  w1, #0x3C                   // '<'
+    b.eq cmd_lt
+    cmp  w1, #0x2B                   // '+'
+    b.eq cmd_plus
+    cmp  w1, #0x2D                   // '-'
+    b.eq cmd_minus
+    cmp  w1, #0x2E                   // '.'
+    b.eq cmd_dot
+    cmp  w1, #0x2C                   // ','
+    b.eq cmd_comma
+    cmp  w1, #0x5B                   // '['
+    b.eq cmd_lbracket
+    cmp  w1, #0x5D                   // ']'
+    b.eq cmd_rbracket
+    // ignore other bytes
+    add  x0, x0, #1
+    b    interp_loop
+
+cmd_gt:
+    add  x27, x27, #1
+    add  x0, x0, #1
+    b    interp_loop
+
+cmd_lt:
+    sub  x27, x27, #1
+    add  x0, x0, #1
+    b    interp_loop
+
+cmd_plus:
+    ldrb w2, [x26, x27]
+    add  w2, w2, #1
+    and  w2, w2, #0xFF
+    strb w2, [x26, x27]
+    add  x0, x0, #1
+    b    interp_loop
+
+cmd_minus:
+    ldrb w2, [x26, x27]
+    sub  w2, w2, #1
+    and  w2, w2, #0xFF
+    strb w2, [x26, x27]
+    add  x0, x0, #1
+    b    interp_loop
+
+cmd_dot:
+    // buffer the output byte
+    ldrb w2, [x26, x27]
+    adrp x3, outbuf_pos
+    ldr  x4, [x3, :lo12:outbuf_pos]
+    strb w2, [x28, x4]
+    add  x4, x4, #1
+    str  x4, [x3, :lo12:outbuf_pos]
+    // flush if full
+    cmp  x4, #OUTPUT_BUF_SIZE
+    b.lt dot_done
+    // flush
+    stp  x0, x1, [sp, #-32]!
+    stp  x2, x3, [sp, #16]
+    mov  x0, x28
+    mov  x1, x4
+    bl   write_stdout
+    ldp  x2, x3, [sp, #16]
+    ldp  x0, x1, [sp], #32
+    adrp x3, outbuf_pos
+    str  xzr, [x3, :lo12:outbuf_pos]
+dot_done:
+    add  x0, x0, #1
+    b    interp_loop
+
+cmd_comma:
+    // read one byte from program input
+    adrp x3, pinput_pos
+    ldr  x4, [x3, :lo12:pinput_pos]
+    adrp x5, pinput_end
+    ldr  x5, [x5, :lo12:pinput_end]
+    cmp  x4, x5
+    b.ge comma_zero
+    ldrb w2, [x19, x4]
+    strb w2, [x26, x27]
+    add  x4, x4, #1
+    str  x4, [x3, :lo12:pinput_pos]
+    add  x0, x0, #1
+    b    interp_loop
+comma_zero:
+    strb wzr, [x26, x27]
+    add  x0, x0, #1
+    b    interp_loop
+
+cmd_lbracket:
+    ldrb w2, [x26, x27]
+    cbnz w2, lbracket_nonzero
+    // jump to after matching ']'
+    ldr  w0, [x23, x0, lsl #2]
+    b    interp_loop
+lbracket_nonzero:
+    add  x0, x0, #1
+    b    interp_loop
+
+cmd_rbracket:
+    ldrb w2, [x26, x27]
+    cbz  w2, rbracket_zero
+    // jump to after matching '['
+    ldr  w0, [x23, x0, lsl #2]
+    b    interp_loop
+rbracket_zero:
+    add  x0, x0, #1
+    b    interp_loop
+
+interp_done:
+    // flush output buffer
+    adrp x0, outbuf_pos
+    ldr  x1, [x0, :lo12:outbuf_pos]
+    cbz  x1, exit_ok
+    mov  x0, x28
+    bl   write_stdout
+
+exit_ok:
+    mov  x0, #0
+    b    do_exit
+
+.bss
+.align 3
+input_buf:
+    .zero INPUT_BUF_SIZE
+
+.align 3
+tape:
+    .zero TAPE_SIZE
+
+.align 2
+jump_table:
+    .zero 65536 * 4
+
+.align 2
+bracket_stack:
+    .zero 1000 * 4
+
+.align 3
+output_buf:
+    .zero OUTPUT_BUF_SIZE
+
+.align 3
+prog_len:
+    .zero 8
+
+.align 3
+pinput_start:
+    .zero 8
+
+.align 3
+pinput_end:
+    .zero 8
+
+.align 3
+pinput_pos:
+    .zero 8
+
+.align 3
+outbuf_pos:
+    .zero 8
+</previous>
+It failed:
+<failure>
+Test `hello_world` failed (stdin delivered whole; test run 3 of 56; the runs before it passed).
+stdin (106 bytes): "++++++++[>++++[>++>+++>+++>+<<<<-]>+>+>->>+[<]<-]>>.>---.+++++++..+++.>>.<-.<.+++.------.--------.>>+.>++."
+The program stopped with a fault (crash): jumped to 0x0: unmapped memory at pc 0x0
+exit status: expected 0, got none (the program did not exit)
+stdout (13 bytes) was as expected
+(the 13 bytes written before the fault were correct so far)
+</failure>
+Write a corrected, complete version. Same output format; output only the code.

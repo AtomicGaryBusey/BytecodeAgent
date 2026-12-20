@@ -1,0 +1,285 @@
+.text
+.globl _start
+_start:
+# read all of stdin into inbuf; r12 = inbuf base, r13 = total bytes
+    lea r12, [rip + inbuf]
+    xor r13d, r13d
+read_loop:
+    cmp r13, 65536
+    jae read_done
+    xor eax, eax
+    xor edi, edi
+    mov rsi, r12
+    add rsi, r13
+    mov edx, 65536
+    sub rdx, r13
+    syscall
+    test rax, rax
+    jle read_done
+    add r13, rax
+    jmp read_loop
+read_done:
+# find first '!' (0x21); r14 = program length, r15 = input cursor, rbx = input bytes left
+    xor ecx, ecx
+find_bang:
+    cmp rcx, r13
+    jae no_bang
+    cmp byte ptr [r12 + rcx], 0x21
+    je found_bang
+    inc rcx
+    jmp find_bang
+no_bang:
+    mov r14, r13
+    xor ebx, ebx
+    lea r15, [r12 + r13]
+    jmp split_done
+found_bang:
+    mov r14, rcx
+    lea r15, [r12 + rcx + 1]
+    mov rbx, r13
+    sub rbx, rcx
+    dec rbx
+split_done:
+# preprocess: compact command bytes in place (r9 = compacted length),
+# check bracket balance and build jump table (dword entries)
+    lea rsi, [rip + jmptab]
+    lea rdi, [rip + bstack]
+    xor ecx, ecx
+    xor edx, edx
+    xor r9d, r9d
+prep_loop:
+    cmp rcx, r14
+    jae prep_done
+    movzx eax, byte ptr [r12 + rcx]
+    cmp al, 0x5b
+    je prep_open
+    cmp al, 0x5d
+    je prep_close
+    cmp al, 0x3e
+    je prep_copy
+    cmp al, 0x3c
+    je prep_copy
+    cmp al, 0x2b
+    je prep_copy
+    cmp al, 0x2d
+    je prep_copy
+    cmp al, 0x2e
+    je prep_copy
+    cmp al, 0x2c
+    je prep_copy
+    jmp prep_next
+prep_copy:
+    mov byte ptr [r12 + r9], al
+    inc r9
+prep_next:
+    inc rcx
+    jmp prep_loop
+prep_open:
+    mov dword ptr [rdi + rdx*4], r9d
+    inc rdx
+    mov byte ptr [r12 + r9], 0x5b
+    inc r9
+    jmp prep_next
+prep_close:
+    test rdx, rdx
+    jz unbalanced
+    dec rdx
+    mov eax, dword ptr [rdi + rdx*4]
+    lea r8d, [r9 + 1]
+    mov dword ptr [rsi + rax*4], r8d
+    lea r8d, [rax + 1]
+    mov dword ptr [rsi + r9*4], r8d
+    mov byte ptr [r12 + r9], 0x5d
+    inc r9
+    jmp prep_next
+prep_done:
+    test rdx, rdx
+    jnz unbalanced
+# set up execution: r12 = program, r14 = length, r13 = pc, rbp = data pointer,
+# r15/rbx = input cursor/remaining, r8 = jmptab, r10 = outbuf, r9 = out count
+    mov r14, r9
+    lea r8, [rip + jmptab]
+    lea r10, [rip + outbuf]
+    lea rbp, [rip + tape]
+    xor r13d, r13d
+    xor r9d, r9d
+exec_loop:
+    cmp r13, r14
+    jae exec_end
+    movzx eax, byte ptr [r12 + r13]
+    lea rdx, [rip + dispatch]
+    jmp qword ptr [rdx + rax*8]
+c_skip:
+    inc r13
+    jmp exec_loop
+c_right:
+    inc rbp
+    inc r13
+    jmp exec_loop
+c_left:
+    dec rbp
+    inc r13
+    jmp exec_loop
+c_plus:
+    inc byte ptr [rbp]
+    inc r13
+    jmp exec_loop
+c_minus:
+    dec byte ptr [rbp]
+    inc r13
+    jmp exec_loop
+c_dot:
+    cmp r9, 65536
+    jb dot_store
+    call flush_out
+dot_store:
+    mov al, byte ptr [rbp]
+    mov byte ptr [r10 + r9], al
+    inc r9
+    inc r13
+    jmp exec_loop
+c_comma:
+    test rbx, rbx
+    jz comma_zero
+    mov al, byte ptr [r15]
+    inc r15
+    dec rbx
+    mov byte ptr [rbp], al
+    inc r13
+    jmp exec_loop
+comma_zero:
+    mov byte ptr [rbp], 0
+    inc r13
+    jmp exec_loop
+c_open:
+    cmp byte ptr [rbp], 0
+    jne open_next
+    mov eax, dword ptr [r8 + r13*4]
+    mov r13, rax
+    jmp exec_loop
+open_next:
+    inc r13
+    jmp exec_loop
+c_close:
+    cmp byte ptr [rbp], 0
+    je close_next
+    mov eax, dword ptr [r8 + r13*4]
+    mov r13, rax
+    jmp exec_loop
+close_next:
+    inc r13
+    jmp exec_loop
+exec_end:
+    call flush_out
+    xor edi, edi
+    mov eax, 60
+    syscall
+end_spin:
+    jmp end_spin
+unbalanced:
+    mov edi, 1
+    mov eax, 60
+    syscall
+unbal_spin:
+    jmp unbal_spin
+# write r9 bytes from r10 (outbuf) to fd 1, then zero r9
+flush_out:
+    test r9, r9
+    jz flush_done
+    mov rsi, r10
+    mov rdx, r9
+flush_loop:
+    mov eax, 1
+    mov edi, 1
+    syscall
+    test rax, rax
+    jle flush_done
+    add rsi, rax
+    sub rdx, rax
+    jnz flush_loop
+flush_done:
+    xor r9d, r9d
+    ret
+.section .rodata
+.balign 8
+dispatch:
+# 0x00-0x07
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x08-0x0f
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x10-0x17
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x18-0x1f
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x20-0x27
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x28-0x2f
+    .quad c_skip, c_skip, c_skip, c_plus, c_comma, c_minus, c_dot, c_skip
+# 0x30-0x37
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x38-0x3f
+    .quad c_skip, c_skip, c_skip, c_skip, c_left, c_skip, c_right, c_skip
+# 0x40-0x47
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x48-0x4f
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x50-0x57
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x58-0x5f
+    .quad c_skip, c_skip, c_skip, c_open, c_skip, c_close, c_skip, c_skip
+# 0x60-0x67
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x68-0x6f
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x70-0x77
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x78-0x7f
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x80-0x87
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x88-0x8f
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x90-0x97
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0x98-0x9f
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0xa0-0xa7
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0xa8-0xaf
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0xb0-0xb7
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0xb8-0xbf
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0xc0-0xc7
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0xc8-0xcf
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0xd0-0xd7
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0xd8-0xdf
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0xe0-0xe7
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0xe8-0xef
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0xf0-0xf7
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+# 0xf8-0xff
+    .quad c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip, c_skip
+.bss
+.balign 8
+inbuf:
+    .zero 65536
+.balign 8
+tape:
+    .zero 30000
+.balign 8
+outbuf:
+    .zero 65536
+.balign 8
+jmptab:
+    .zero 262144
+.balign 8
+bstack:
+    .zero 262144

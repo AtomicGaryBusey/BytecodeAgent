@@ -109,6 +109,9 @@ COPILOT_WIRE_KEYS = frozenset({
     "thinking", "reasoning_effort", "snippy", "stream_options",
     "copilotRequestHeaderFingerprints",  # 1.0.107: log-side hashes of the HTTP headers, not model input
 })  # fmt: skip
+# Responses `text` (audited 2026-12-01, mai-code-2 / mai-code-2-flash: {"verbosity": "low"}, the runtime's default;
+# eval/audits/copilot-mai-code-2-20261201): allowed with these keys only, so a `format` (structured output) still fails.
+COPILOT_TEXT_KEYS = frozenset({"verbosity"})
 COPILOT_TOOL_KEYS = ("tools", "tool_choice", "functions", "function_call", "parallel_tool_calls", "mcp_servers",
                      "web_search_options")
 COPILOT_REFUSAL_FINISH = "content_filter"
@@ -505,9 +508,15 @@ class CopilotSubject(CliSubject):
             tool_keys = [k for k in COPILOT_TOOL_KEYS if body.get(k) not in (None, [], {})]
             if tool_keys:
                 bad(f"tools in the request: {tool_keys}: {json.dumps({k: body[k] for k in tool_keys})[:160]}")
-            extra = sorted(set(body) - COPILOT_WIRE_KEYS - set(COPILOT_TOOL_KEYS))
+            extra = sorted(set(body) - COPILOT_WIRE_KEYS - set(COPILOT_TOOL_KEYS) - {"text"})
             if extra:
                 bad(f"unexpected request keys {extra}")
+            if "text" in body:  # Responses output settings: the runtime's own verbosity default only, never a format
+                t = body["text"]
+                if not isinstance(t, dict) or set(t) - COPILOT_TEXT_KEYS:
+                    bad(f"unexpected request keys ['text'] (text {json.dumps(t)[:120]})")
+                else:
+                    p.usage.setdefault("verbosity", t.get("verbosity"))
             fp = body.get("copilotToolsFingerprint")
             if fp is not None and (not isinstance(fp, dict) or fp.get("count") or fp.get("tools")):
                 bad(f"tool fingerprint {json.dumps(fp)[:160]}")

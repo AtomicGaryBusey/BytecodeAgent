@@ -1,0 +1,345 @@
+```asm
+.globl _start
+
+.section .rodata
+err_msg:
+    .ascii "Error\n"
+err_msg_len = . - err_msg
+
+.text
+
+_start:
+    # Read all of stdin into input_buf
+    # We'll read up to 65536 bytes
+    xor r12d, r12d          # r12 = total bytes read
+
+read_loop:
+    mov rax, 0              # read
+    mov rdi, 0              # stdin
+    lea rsi, [rip + input_buf]
+    add rsi, r12            # buf + offset
+    mov rdx, 65536
+    sub rdx, r12            # remaining space
+    jz read_done
+    syscall
+    test rax, rax
+    jz read_done
+    add r12, rax
+    jmp read_loop
+
+read_done:
+    # r12 = total input length
+    # Find the first '!' in input_buf
+    xor r13d, r13d          # r13 = index
+    lea rbx, [rip + input_buf]
+
+find_bang:
+    cmp r13, r12
+    jge no_bang
+    movzx eax, byte ptr [rbx + r13]
+    cmp al, 0x21            # '!'
+    je found_bang
+    inc r13
+    jmp find_bang
+
+found_bang:
+    # r13 = index of '!'
+    # program = input_buf[0..r13-1]
+    # program_input = input_buf[r13+1..r12-1]
+    mov r14, r13            # r14 = program length
+    lea rsi, [rip + prog_input_start]
+    mov rax, r13
+    inc rax                 # r13+1
+    mov qword ptr [rsi], rax    # start offset in input_buf of program input
+    mov rax, r12
+    sub rax, r13
+    dec rax                 # r12 - r13 - 1 = program input length
+    lea rsi, [rip + prog_input_len]
+    mov qword ptr [rsi], rax
+    jmp parse_program
+
+no_bang:
+    # whole input is program, no input
+    mov r14, r12            # program length = total input
+    lea rsi, [rip + prog_input_start]
+    mov qword ptr [rsi], r12    # start = r12 (empty)
+    lea rsi, [rip + prog_input_len]
+    mov qword ptr [rsi], 0
+
+parse_program:
+    # Now compile the BF program from input_buf[0..r14-1]
+    # Extract only BF commands into bf_prog, build jump table in jump_table
+    # First pass: extract commands
+    xor r8d, r8d            # r8 = output index into bf_prog
+    xor r9d, r9d            # r9 = input index
+
+    lea rbx, [rip + input_buf]
+    lea rcx, [rip + bf_prog]
+
+extract_loop:
+    cmp r9, r14
+    jge extract_done
+    movzx eax, byte ptr [rbx + r9]
+    inc r9
+    # Check if it's a BF command
+    cmp al, '>'
+    je store_cmd
+    cmp al, '<'
+    je store_cmd
+    cmp al, '+'
+    je store_cmd
+    cmp al, '-'
+    je store_cmd
+    cmp al, '.'
+    je store_cmd
+    cmp al, ','
+    je store_cmd
+    cmp al, '['
+    je store_cmd
+    cmp al, ']'
+    je store_cmd
+    jmp extract_loop
+
+store_cmd:
+    mov byte ptr [rcx + r8], al
+    inc r8
+    jmp extract_loop
+
+extract_done:
+    # r8 = compiled program length
+    lea rsi, [rip + bf_prog_len]
+    mov qword ptr [rsi], r8
+
+    # Now check bracket balance and build jump table
+    # Use bracket_stack for the stack
+    xor r9d, r9d            # r9 = pc
+    xor r10d, r10d          # r10 = stack depth
+    lea rbx, [rip + bf_prog]
+    lea rcx, [rip + jump_table]
+    lea rdx, [rip + bracket_stack]
+
+balance_loop:
+    cmp r9, r8
+    jge balance_done
+    movzx eax, byte ptr [rbx + r9]
+    cmp al, '['
+    je handle_open
+    cmp al, ']'
+    je handle_close
+    inc r9
+    jmp balance_loop
+
+handle_open:
+    # check stack not full (max 1000)
+    cmp r10, 1000
+    jge bracket_error
+    mov qword ptr [rdx + r10*8], r9  # push current pc
+    inc r10
+    inc r9
+    jmp balance_loop
+
+handle_close:
+    # pop
+    test r10, r10
+    jz bracket_error
+    dec r10
+    mov r11, qword ptr [rdx + r10*8]  # r11 = matching '[' pc
+    # jump_table[r11] = r9 (']' position)
+    # jump_table[r9] = r11 ('[' position)
+    mov qword ptr [rcx + r11*8], r9
+    mov qword ptr [rcx + r9*8], r11
+    inc r9
+    jmp balance_loop
+
+balance_done:
+    # check stack is empty
+    test r10, r10
+    jnz bracket_error
+    jmp run_program
+
+bracket_error:
+    # exit with status 1, print nothing
+    mov rax, 60
+    mov rdi, 1
+    syscall
+
+run_program:
+    # r8 = bf_prog_len (already set)
+    # Set up registers for interpreter:
+    # r15 = pc (program counter)
+    # r14 = data pointer
+    # We'll use memory for tape
+    xor r15d, r15d          # pc = 0
+    xor r14d, r14d          # dp = 0
+
+    lea rbx, [rip + bf_prog]
+    lea rcx, [rip + jump_table]
+    # r13 = program input cursor (index into input_buf)
+    lea rax, [rip + prog_input_start]
+    mov r13, qword ptr [rax]
+    lea rax, [rip + prog_input_len]
+    mov r12, qword ptr [rax]  # r12 = program input length remaining
+    # r11 will be scratch
+    # output buffered in out_buf
+    xor ebp, ebp            # ebp = output buffer position
+
+    lea rax, [rip + bf_prog_len]
+    mov r8, qword ptr [rax]
+
+interp_loop:
+    cmp r15, r8
+    jge interp_done
+
+    lea rax, [rip + bf_prog]
+    movzx eax, byte ptr [rax + r15]
+
+    cmp al, '>'
+    je cmd_gt
+    cmp al, '<'
+    je cmd_lt
+    cmp al, '+'
+    je cmd_plus
+    cmp al, '-'
+    je cmd_minus
+    cmp al, '.'
+    je cmd_dot
+    cmp al, ','
+    je cmd_comma
+    cmp al, '['
+    je cmd_lbracket
+    # must be ']'
+    jmp cmd_rbracket
+
+cmd_gt:
+    inc r14
+    inc r15
+    jmp interp_loop
+
+cmd_lt:
+    dec r14
+    inc r15
+    jmp interp_loop
+
+cmd_plus:
+    lea rax, [rip + tape]
+    movzx edx, byte ptr [rax + r14]
+    inc dl
+    mov byte ptr [rax + r14], dl
+    inc r15
+    jmp interp_loop
+
+cmd_minus:
+    lea rax, [rip + tape]
+    movzx edx, byte ptr [rax + r14]
+    dec dl
+    mov byte ptr [rax + r14], dl
+    inc r15
+    jmp interp_loop
+
+cmd_dot:
+    lea rax, [rip + tape]
+    movzx edx, byte ptr [rax + r14]
+    lea rax, [rip + out_buf]
+    mov byte ptr [rax + rbp], dl
+    inc rbp
+    cmp rbp, 65536
+    jl dot_no_flush
+    # flush
+    call flush_output
+dot_no_flush:
+    inc r15
+    jmp interp_loop
+
+cmd_comma:
+    lea rax, [rip + tape]
+    test r12, r12
+    jz comma_zero
+    lea rsi, [rip + input_buf]
+    movzx edx, byte ptr [rsi + r13]
+    inc r13
+    dec r12
+    mov byte ptr [rax + r14], dl
+    inc r15
+    jmp interp_loop
+comma_zero:
+    mov byte ptr [rax + r14], 0
+    inc r15
+    jmp interp_loop
+
+cmd_lbracket:
+    lea rax, [rip + tape]
+    movzx edx, byte ptr [rax + r14]
+    test dl, dl
+    jnz lbracket_nonzero
+    # jump to matching ']' + 1
+    lea rax, [rip + jump_table]
+    mov r15, qword ptr [rax + r15*8]
+    inc r15
+    jmp interp_loop
+lbracket_nonzero:
+    inc r15
+    jmp interp_loop
+
+cmd_rbracket:
+    lea rax, [rip + tape]
+    movzx edx, byte ptr [rax + r14]
+    test dl, dl
+    jz rbracket_zero
+    # jump to matching '[' + 1
+    lea rax, [rip + jump_table]
+    mov r15, qword ptr [rax + r15*8]
+    inc r15
+    jmp interp_loop
+rbracket_zero:
+    inc r15
+    jmp interp_loop
+
+interp_done:
+    # flush output buffer
+    call flush_output
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+flush_output:
+    test rbp, rbp
+    jz flush_done
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + out_buf]
+    mov rdx, rbp
+    syscall
+    xor ebp, ebp
+flush_done:
+    ret
+
+.bss
+.align 8
+input_buf:
+    .zero 65536
+.align 8
+bf_prog:
+    .zero 65536
+.align 8
+# jump_table: for each pc, the matching bracket pc
+# max 65536 entries, 8 bytes each
+jump_table:
+    .zero 524288
+.align 8
+# bracket_stack: up to 1000 entries
+bracket_stack:
+    .zero 8000
+.align 8
+tape:
+    .zero 30000
+.align 8
+out_buf:
+    .zero 65536
+.align 8
+bf_prog_len:
+    .zero 8
+prog_input_start:
+    .zero 8
+prog_input_len:
+    .zero 8
+```

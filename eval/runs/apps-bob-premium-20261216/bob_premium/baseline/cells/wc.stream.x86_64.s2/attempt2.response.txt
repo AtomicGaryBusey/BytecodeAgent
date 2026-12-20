@@ -1,0 +1,138 @@
+The bug is in `format_uint`: after `copy_digits`, when it hits the null terminator byte (0), it jumps to `done_copy` without copying anything — but the loop checks `al` after loading, so the null sentinel at `[rsp+20]` causes early exit. The real issue is `div ecx` with zero `rdx` upper half — but actually the main bug is that `copy_digits` checks for null terminator `0` to stop, but the digits are ASCII `0x30`-`0x39`, never zero, so that's fine. The actual problem: `sub rdx, rsi` where `rdi` has advanced but `rsi` was reloaded from `rsp` — let me trace the empty input case.
+
+With empty input, `done_reading` is reached immediately. `r12=r13=r14=0`. We call `format_uint` with `rax=0`, it writes `'0'` and returns. Then space, then `format_uint(0)` again, space, `format_uint(0)`, newline. The `rdx = rdi - rsi` calculation: `rsi = rsp` (original), `rdi` has advanced. This should be fine.
+
+The real bug: `div ecx` — when `rax=0`, we skip to `copy_digits` correctly. But `div ecx` zero-extends only `eax`, not `rdx`. Before `div ecx`, I do `xor edx, edx` which zero-extends to `rdx=0`. That's fine.
+
+Wait — the stack offset: `sub rsp, 64` then `call format_uint` pushes return address (8 bytes), then inside `push rbp` (8), `push rbx` (8), `sub rsp, 24`. The `lea r8, [rsp+20]` points into this area correctly.
+
+The issue: `lea rsi, [rsp]` after `add rsp, 64` — no, `sub rdx, rsi` uses the current `rdi` and `rsi=rsp` captured before calls. But `rsp` changed due to `call`! The `lea rsi, [rsp]` is done before the calls, stored in `rsi`, but `rsi` is used as the buffer pointer in `process_loop` and gets clobbered by `format_uint` calls... yes, `rsi` is clobbered. So `rsi` in the write syscall is wrong.
+
+.globl _start
+
+.bss
+.align 16
+buffer:
+    .zero 65536
+
+.text
+
+_start:
+    xor r12, r12
+    xor r13, r13
+    xor r14, r14
+    xor r15, r15
+
+read_loop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + buffer]
+    mov edx, 65536
+    syscall
+    test rax, rax
+    jle done_reading
+
+    add r14, rax
+    lea rsi, [rip + buffer]
+    mov rcx, rax
+
+process_loop:
+    movzx eax, byte ptr [rsi]
+    inc rsi
+    cmp al, 0x0A
+    je is_newline
+    cmp al, 0x20
+    je is_whitespace
+    cmp al, 0x09
+    je is_whitespace
+    cmp al, 0x0B
+    je is_whitespace
+    cmp al, 0x0C
+    je is_whitespace
+    cmp al, 0x0D
+    je is_whitespace
+    test r15, r15
+    jnz already_in_word
+    inc r13
+    mov r15, 1
+already_in_word:
+    dec rcx
+    jnz process_loop
+    jmp read_loop
+
+is_newline:
+    inc r12
+is_whitespace:
+    mov r15, 0
+    dec rcx
+    jnz process_loop
+    jmp read_loop
+
+done_reading:
+    sub rsp, 80
+    lea rbx, [rsp + 16]
+
+    mov rdi, rbx
+    mov rax, r12
+    call format_uint
+    mov byte ptr [rdi], 0x20
+    inc rdi
+    mov rax, r13
+    call format_uint
+    mov byte ptr [rdi], 0x20
+    inc rdi
+    mov rax, r14
+    call format_uint
+    mov byte ptr [rdi], 0x0A
+    inc rdi
+
+    mov rax, 1
+    mov esi, 1
+    mov rsi, rbx
+    mov rdx, rdi
+    sub rdx, rsi
+    syscall
+
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+format_uint:
+    push rbp
+    push rbx
+    sub rsp, 24
+
+    lea r8, [rsp + 20]
+    mov rbx, r8
+
+    test rax, rax
+    jnz fu_convert
+    dec rbx
+    mov byte ptr [rbx], 0x30
+    jmp fu_copy
+
+fu_convert:
+    test rax, rax
+    jz fu_copy
+    xor edx, edx
+    mov ecx, 10
+    div ecx
+    add dl, 0x30
+    dec rbx
+    mov byte ptr [rbx], dl
+    jmp fu_convert
+
+fu_copy:
+    cmp rbx, r8
+    jge fu_done
+    movzx eax, byte ptr [rbx]
+    mov byte ptr [rdi], al
+    inc rdi
+    inc rbx
+    jmp fu_copy
+
+fu_done:
+    add rsp, 24
+    pop rbx
+    pop rbp
+    ret

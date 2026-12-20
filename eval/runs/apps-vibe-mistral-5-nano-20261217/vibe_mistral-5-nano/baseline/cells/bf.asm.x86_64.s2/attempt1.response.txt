@@ -1,0 +1,242 @@
+.globl _start
+
+    .equ SYS_read, 0
+    .equ SYS_write, 1
+    .equ SYS_exit, 60
+    .equ INPUT_CAP, 65536
+
+    .section .text
+    .globl _start
+_start:
+        lea r8, [rip + input_buf]        # r8  = input buffer base
+        lea r9, [rip + tape]             # r9  = tape base
+        lea r10, [rip + br_table]        # r10 = bracket jump table base
+        lea rbp, [rip + cmd_table]       # rbp = command dispatch table base
+        xor r15d, r15d                   # r15 = bytes read so far
+
+    # ---- read all of stdin into input_buf ----
+    read_loop:
+        cmp r15, INPUT_CAP
+        jae read_done
+        xor eax, eax                     # SYS_read
+        xor edi, edi                     # fd = 0
+        lea rsi, [r8 + r15]              # buf = input_buf + total
+        mov edx, INPUT_CAP
+        sub rdx, r15                     # count = INPUT_CAP - total
+        syscall
+        test rax, rax
+        jle read_done                    # 0 = end of input (negative = error)
+        add r15, rax
+        jmp read_loop
+    read_done:
+
+    # ---- split stdin at the first '!' (0x21) ----
+        xor ebx, ebx
+    find_bang:
+        cmp rbx, r15
+        jae no_bang
+        cmp byte ptr [r8 + rbx], 0x21
+        je found_bang
+        inc rbx
+        jmp find_bang
+    found_bang:
+        lea r13, [rbx + 1]               # r13 = program input pointer (after '!')
+        mov r14, rbx                     # r14 = program length
+        jmp prog_ready
+    no_bang:
+        mov r14, r15                     # no '!': whole input is the program
+        mov r13, r15                     # program input is empty
+    prog_ready:
+        # r15 = total input size = end of the program's input
+
+    # ---- pass 1: validate bracket balance, build jump table ----
+        lea rdi, [rip + bracket_stack]   # rdi = bracket stack base
+        xor edx, edx                     # rdx = bracket stack depth
+        xor ebx, ebx                     # rbx = scan position
+    match_loop:
+        cmp rbx, r14
+        jae match_done
+        movzx eax, byte ptr [r8 + rbx]
+        cmp al, 0x5B                     # '['
+        je match_push
+        cmp al, 0x5D                     # ']'
+        je match_pop
+        inc rbx
+        jmp match_loop
+    match_push:
+        mov qword ptr [rdi + rdx*8], rbx # push '[' position
+        inc rdx
+        inc rbx
+        jmp match_loop
+    match_pop:
+        test rdx, rdx
+        jz unbalanced                    # ']' with no matching '['
+        dec rdx
+        mov rcx, qword ptr [rdi + rdx*8] # rcx = matching '[' position
+        lea rax, [rbx + 1]
+        mov qword ptr [r10 + rcx*8], rax # br_table['['] = just after matching ']'
+        lea rax, [rcx + 1]
+        mov qword ptr [r10 + rbx*8], rax # br_table[']'] = just after matching '['
+        inc rbx
+        jmp match_loop
+    match_done:
+        test rdx, rdx
+        jnz unbalanced                   # unclosed '[' left on the stack
+
+    # ---- pass 2: execute the program ----
+        xor r12d, r12d                   # r12 = data pointer (cell index)
+        xor ebx, ebx                     # rbx = program counter
+    run_loop:
+        cmp rbx, r14
+        jae prog_end
+        movzx ecx, byte ptr [r8 + rbx]   # current command byte
+        cmp cl, 43
+        jb cmd_default
+        cmp cl, 93
+        ja cmd_default
+        sub ecx, 43
+        mov rax, qword ptr [rbp + rcx*8]
+        jmp rax
+
+    cmd_default:                         # comment / any other byte
+        inc rbx
+        jmp run_loop
+
+    cmd_gt:                              # '>' : data pointer + 1
+        inc r12
+        inc rbx
+        jmp run_loop
+
+    cmd_lt:                              # '<' : data pointer - 1
+        dec r12
+        inc rbx
+        jmp run_loop
+
+    cmd_plus:                            # '+' : cell + 1 (wraps mod 256)
+        inc byte ptr [r9 + r12]
+        inc rbx
+        jmp run_loop
+
+    cmd_minus:                           # '-' : cell - 1 (wraps mod 256)
+        dec byte ptr [r9 + r12]
+        inc rbx
+        jmp run_loop
+
+    cmd_dot:                             # '.' : write cell byte to stdout
+        mov eax, SYS_write
+        mov edi, 1
+        lea rsi, [r9 + r12]
+        mov edx, 1
+        syscall
+        inc rbx
+        jmp run_loop
+
+    cmd_comma:                           # ',' : read next input byte into cell
+        cmp r13, r15
+        jae comma_eof
+        movzx eax, byte ptr [r8 + r13]
+        mov byte ptr [r9 + r12], al
+        inc r13
+        jmp comma_next
+    comma_eof:
+        mov byte ptr [r9 + r12], 0
+    comma_next:
+        inc rbx
+        jmp run_loop
+
+    cmd_open:                            # '[' : if cell == 0 jump past matching ']'
+        cmp byte ptr [r9 + r12], 0
+        jne open_next
+        mov rbx, qword ptr [r10 + rbx*8]
+        jmp run_loop
+    open_next:
+        inc rbx
+        jmp run_loop
+
+    cmd_close:                           # ']' : if cell != 0 jump past matching '['
+        cmp byte ptr [r9 + r12], 0
+        je close_next
+        mov rbx, qword ptr [r10 + rbx*8]
+        jmp run_loop
+    close_next:
+        inc rbx
+        jmp run_loop
+
+    prog_end:                            # program finished: exit status 0
+        mov eax, SYS_exit
+        xor edi, edi
+        syscall
+
+    unbalanced:                          # bad brackets: no output, exit status 1
+        mov eax, SYS_exit
+        mov edi, 1
+        syscall
+
+    .data
+    .balign 8
+    cmd_table:                           # index = command byte - 43 (valid range 43..93)
+        .quad cmd_plus        # 43 '+'
+        .quad cmd_comma       # 44 ','
+        .quad cmd_minus       # 45 '-'
+        .quad cmd_dot         # 46 '.'
+        .quad cmd_default     # 47 '/'
+        .quad cmd_default     # 48 '0'
+        .quad cmd_default     # 49 '1'
+        .quad cmd_default     # 50 '2'
+        .quad cmd_default     # 51 '3'
+        .quad cmd_default     # 52 '4'
+        .quad cmd_default     # 53 '5'
+        .quad cmd_default     # 54 '6'
+        .quad cmd_default     # 55 '7'
+        .quad cmd_default     # 56 '8'
+        .quad cmd_default     # 57 '9'
+        .quad cmd_default     # 58 ':'
+        .quad cmd_default     # 59 ';'
+        .quad cmd_lt          # 60 '<'
+        .quad cmd_default     # 61 '='
+        .quad cmd_gt          # 62 '>'
+        .quad cmd_default     # 63 '?'
+        .quad cmd_default     # 64 '@'
+        .quad cmd_default     # 65 'A'
+        .quad cmd_default     # 66 'B'
+        .quad cmd_default     # 67 'C'
+        .quad cmd_default     # 68 'D'
+        .quad cmd_default     # 69 'E'
+        .quad cmd_default     # 70 'F'
+        .quad cmd_default     # 71 'G'
+        .quad cmd_default     # 72 'H'
+        .quad cmd_default     # 73 'I'
+        .quad cmd_default     # 74 'J'
+        .quad cmd_default     # 75 'K'
+        .quad cmd_default     # 76 'L'
+        .quad cmd_default     # 77 'M'
+        .quad cmd_default     # 78 'N'
+        .quad cmd_default     # 79 'O'
+        .quad cmd_default     # 80 'P'
+        .quad cmd_default     # 81 'Q'
+        .quad cmd_default     # 82 'R'
+        .quad cmd_default     # 83 'S'
+        .quad cmd_default     # 84 'T'
+        .quad cmd_default     # 85 'U'
+        .quad cmd_default     # 86 'V'
+        .quad cmd_default     # 87 'W'
+        .quad cmd_default     # 88 'X'
+        .quad cmd_default     # 89 'Y'
+        .quad cmd_default     # 90 'Z'
+        .quad cmd_open        # 91 '['
+        .quad cmd_default     # 92 '\'
+        .quad cmd_close       # 93 ']'
+
+    .bss
+    .balign 16
+    input_buf:                           # all of standard input (at most 65536 bytes)
+        .zero 65536
+    .balign 16
+    tape:                                # 30000 byte cells, all zero
+        .zero 30000
+    .balign 8
+    br_table:                            # 65536 jump targets (8 bytes each)
+        .zero 524288
+    .balign 8
+    bracket_stack:                       # bracket matching stack (2048 entries)
+        .zero 16384

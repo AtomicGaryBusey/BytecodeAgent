@@ -1,0 +1,240 @@
+// bf -- Brainfuck interpreter for AArch64 (ARMv8-A, little-endian), static
+// executable, no libc / no C runtime.  Entry point is _start; the program
+// ends only via the exit syscall (svc #0, x8 = 93).
+//
+// stdin  : program bytes, then the first '!' (0x21), then the program's input.
+//          If there is no '!' the whole stdin is the program and input is empty.
+// stdout : exactly the bytes emitted by '.'.
+// exit   : status 0 after running, status 1 (and no output) if the program's
+//          brackets are not balanced.
+//
+// Machine: 30000 byte cells (tape, zero-initialised in .bss), data pointer at
+// cell 0.  Commands > < + - . , [ ] ; every other byte is a comment.
+//
+// Registers:
+//   x15 = inbuf base      x16 = inbuf end        x17 = end of all stdin data
+//   x20 = program start   x21 = program end      x18 = program length
+//   x22 = input cursor    x23 = input end
+//   x24 = tape pointer    x25 = pc (byte offset) x26 = jump table base
+//   x27 = class table base (run) / bracket stack top (scan)
+//   x28 = bracket stack base
+
+    .text
+    .globl _start
+_start:
+    // ---------------- read all of stdin into inbuf ----------------
+    adrp x15, inbuf
+    add  x15, x15, :lo12:inbuf
+    adrp x16, inbuf_end
+    add  x16, x16, :lo12:inbuf_end
+    mov  x19, x15                  // write cursor
+read_loop:
+    cmp  x19, x16
+    b.eq read_done                 // buffer full
+    mov  x0, xzr                   // fd = 0
+    mov  x1, x19                   // buf
+    sub  x2, x16, x19              // count
+    mov  x8, #63                   // read
+    svc  #0
+    cmp  x0, #0
+    b.le read_done                 // 0 = end of input
+    add  x19, x19, x0
+    b    read_loop
+read_done:
+    mov  x17, x19                  // x17 = end of data
+
+    // ---------------- split program / input at first '!' ----------------
+    mov  x20, x15                  // program start
+    mov  x19, x15                  // scan cursor
+find_bang:
+    cmp  x19, x17
+    b.eq no_bang
+    ldrb w0, [x19], #1
+    cmp  w0, #33                   // '!'
+    b.ne find_bang
+    sub  x21, x19, #1              // program end = position of '!'
+    mov  x22, x19                  // input starts just after '!'
+    b    split_done
+no_bang:
+    mov  x21, x17                  // program = whole stdin
+    mov  x22, x17                  // input empty
+split_done:
+    mov  x23, x17                  // input end = end of data
+
+    // ---------------- bracket check + jump table ----------------
+    // jtab[k] (u32) for a bracket at program offset k holds the offset of the
+    // byte just after its matching bracket.
+    sub  x18, x21, x20             // program length
+    adrp x26, jtab
+    add  x26, x26, :lo12:jtab
+    adrp x28, bstack
+    add  x28, x28, :lo12:bstack
+    mov  x27, x28                  // stack top
+    mov  x19, xzr                  // offset i = 0
+scan_loop:
+    cmp  x19, x18
+    b.eq scan_done
+    ldrb w0, [x20, x19]            // program byte at offset i
+    add  x19, x19, #1              // x19 = i+1
+    cmp  w0, #91                   // '['
+    b.eq scan_push
+    cmp  w0, #93                   // ']'
+    b.eq scan_pop
+    b    scan_loop
+scan_push:
+    sub  w1, w19, #1               // offset of '['
+    str  w1, [x27], #4             // push
+    b    scan_loop
+scan_pop:
+    cmp  x27, x28
+    b.eq unbalanced                // ']' with no unmatched '['
+    sub  x27, x27, #4
+    ldr  w1, [x27]                 // o = offset of matching '['
+    sub  w2, w19, #1               // i = offset of ']'
+    str  w19, [x26, x1, lsl #2]    // jtab[o] = i+1 (just after ']')
+    add  w1, w1, #1
+    str  w1, [x26, x2, lsl #2]     // jtab[i] = o+1 (just after '[')
+    b    scan_loop
+scan_done:
+    cmp  x27, x28
+    b.ne unbalanced                // '[' left open
+
+    // ---------------- run ----------------
+    adrp x24, tape
+    add  x24, x24, :lo12:tape      // data pointer = cell 0
+    adrp x27, cls_table
+    add  x27, x27, :lo12:cls_table // byte -> class table
+    mov  x25, xzr                  // pc = 0
+run_loop:
+    cmp  x25, x18
+    b.eq run_end
+    ldrb w0, [x20, x25]            // command byte
+    add  x25, x25, #1              // pc = offset just after it
+    ldrb w1, [x27, x0]             // class: 0 = comment, 1..8 = command
+    cbz  w1, run_loop              // comment: ignore
+    cmp  w1, #4
+    b.lo d_low
+    b.eq cmd_sub                   // 4 = '-'
+    cmp  w1, #6
+    b.lo cmd_output                // 5 = '.'
+    b.eq cmd_input                 // 6 = ','
+    cmp  w1, #7
+    b.eq cmd_open                  // 7 = '['
+    b    cmd_close                 // 8 = ']'
+d_low:
+    cmp  w1, #2
+    b.lo cmd_right                 // 1 = '>'
+    b.eq cmd_left                  // 2 = '<'
+    b    cmd_add                   // 3 = '+'
+
+cmd_right:                         // '>' pointer + 1
+    add  x24, x24, #1
+    b    run_loop
+cmd_left:                          // '<' pointer - 1
+    sub  x24, x24, #1
+    b    run_loop
+cmd_add:                           // '+' cell + 1 (wraps mod 256)
+    ldrb w2, [x24]
+    add  w2, w2, #1
+    strb w2, [x24]
+    b    run_loop
+cmd_sub:                           // '-' cell - 1 (wraps mod 256)
+    ldrb w2, [x24]
+    sub  w2, w2, #1
+    strb w2, [x24]
+    b    run_loop
+cmd_output:                        // '.' write cell byte to stdout
+    mov  x0, #1                    // fd = 1
+    mov  x1, x24                   // buf = cell
+    mov  x2, #1                    // count = 1
+    mov  x8, #64                   // write
+    svc  #0
+    b    run_loop
+cmd_input:                         // ',' read next input byte, else 0
+    cmp  x22, x23
+    b.eq cmd_input_zero            // input exhausted
+    ldrb w2, [x22], #1
+    strb w2, [x24]
+    b    run_loop
+cmd_input_zero:
+    strb wzr, [x24]
+    b    run_loop
+cmd_open:                          // '[' if cell == 0 jump past matching ']'
+    ldrb w2, [x24]
+    cbnz w2, run_loop              // cell != 0: continue
+    sub  x25, x25, #1              // offset of '['
+    ldr  w2, [x26, x25, lsl #2]    // jtab -> offset just after ']'
+    mov  x25, x2
+    b    run_loop
+cmd_close:                         // ']' if cell != 0 jump past matching '['
+    ldrb w2, [x24]
+    cbz  w2, run_loop              // cell == 0: continue
+    sub  x25, x25, #1              // offset of ']'
+    ldr  w2, [x26, x25, lsl #2]    // jtab -> offset just after '['
+    mov  x25, x2
+    b    run_loop
+run_end:
+    mov  x0, xzr                   // status 0
+    mov  x8, #93                   // exit
+    svc  #0
+1:  b    1b
+unbalanced:
+    mov  x0, #1                    // status 1, nothing printed
+    mov  x8, #93                   // exit
+    svc  #0
+2:  b    2b
+
+    // ---------------- read-only data ----------------
+    .section .rodata
+    .balign 8
+// cls_table[b] = 0 for comment bytes, else command class:
+//   1 '>'  2 '<'  3 '+'  4 '-'  5 '.'  6 ','  7 '['  8 ']'
+cls_table:
+    // 0x00-0x0F
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    // 0x10-0x1F
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    // 0x20-0x2F: 0x2B '+' -> 3, 0x2C ',' -> 6, 0x2D '-' -> 4, 0x2E '.' -> 5
+    .byte 0,0,0,0,0,0,0,0,0,0,0,3,6,4,5,0
+    // 0x30-0x3F: 0x3C '<' -> 2, 0x3E '>' -> 1
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,2,0,1,0
+    // 0x40-0x4F
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    // 0x50-0x5F: 0x5B '[' -> 7, 0x5D ']' -> 8
+    .byte 0,0,0,0,0,0,0,0,0,0,0,7,0,8,0,0
+    // 0x60-0x6F
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    // 0x70-0x7F
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    // 0x80-0x8F
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    // 0x90-0x9F
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    // 0xA0-0xAF
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    // 0xB0-0xBF
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    // 0xC0-0xCF
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    // 0xD0-0xDF
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    // 0xE0-0xEF
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    // 0xF0-0xFF
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+
+    // ---------------- zero-initialised working storage ----------------
+    .bss
+    .balign 8
+inbuf:                              // whole stdin (at most 65536 bytes)
+    .zero 65536
+inbuf_end:
+    .balign 8
+tape:                               // 30000 byte cells, all 0
+    .zero 30000
+    .balign 8
+jtab:                               // u32 jump target per program offset
+    .zero 262144
+    .balign 8
+bstack:                             // u32 stack of unmatched '[' offsets
+    .zero 262144

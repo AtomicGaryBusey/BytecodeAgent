@@ -1,0 +1,305 @@
+Looking at the failure: "deep_stack" test has 100+ values pushed, but the previous code limited stack to 99 elements (`cmp r9, 99; jge error_line`). Let me also check for other issues.
+
+The stack buffer was 800 bytes (100 * 8), but the check was `cmp r9, 99` which allows indices 0..98 (99 elements max). The test pushes 250 values (sum = 250), so the stack needs to hold at least 250 elements.
+
+I'll increase the stack buffer to handle larger stacks (let's use 1024 elements = 8192 bytes) and fix the limit check. Also checking the `try_literal` path: when token length is 1 and it's `-`, it goes to `do_sub` correctly. But when the token is a single digit, `rcx=1` and it falls through `not_single_char` properly since non-operator single chars go to `try_literal`.
+
+Wait - there's a bug: single char that is a digit (e.g., `'1'`) - it checks for operators first (`+`, `-`, `*`, `/`, `%`), none match, then jumps to `try_literal` via `jmp try_literal` but that's labeled under `not_single_char`. Let me re-read... yes `not_single_char` jumps to `try_literal` via `jmp try_literal`. That looks fine.
+
+The main issue is stack size limit. Let me fix that and increase the buffer.
+
+.globl _start
+
+.section .rodata
+error_msg:
+    .ascii "error\n"
+error_msg_len = . - error_msg
+
+.bss
+.align 8
+input_buf:
+    .zero 65536
+stack_buf:
+    .zero 8192
+out_buf:
+    .zero 32
+
+.text
+
+_start:
+    lea rdi, [rip + input_buf]
+    mov r12, rdi
+    mov r13, 0
+read_loop:
+    mov rax, 0
+    mov rdi, 0
+    lea rsi, [r12 + r13]
+    mov rdx, 65536
+    sub rdx, r13
+    jle read_done
+    syscall
+    test rax, rax
+    jle read_done
+    add r13, rax
+    jmp read_loop
+read_done:
+    mov r14, 0
+
+process_lines:
+    cmp r14, r13
+    jge all_done
+
+    mov r15, r14
+
+    mov rbx, r14
+find_line_end:
+    cmp rbx, r13
+    jge line_end_found
+    lea rsi, [r12 + rbx]
+    movzx eax, byte ptr [rsi]
+    cmp al, 0x0A
+    je line_end_found
+    inc rbx
+    jmp find_line_end
+line_end_found:
+    mov r14, rbx
+    cmp r14, r13
+    jge skip_nl
+    inc r14
+skip_nl:
+
+    lea rbp, [rip + stack_buf]
+    mov r9, 0
+    mov r8, r15
+    mov rdi, rbx
+
+eval_line:
+    mov rsi, r8
+    cmp rsi, rdi
+    jge eval_done
+
+    movzx eax, byte ptr [r12 + rsi]
+    cmp al, 0x20
+    je skip_sep
+    cmp al, 0x09
+    je skip_sep
+    jmp not_sep
+skip_sep:
+    inc r8
+    jmp eval_line
+not_sep:
+    mov rbx, r8
+find_tok_end:
+    cmp rbx, rdi
+    jge tok_end_found
+    movzx eax, byte ptr [r12 + rbx]
+    cmp al, 0x20
+    je tok_end_found
+    cmp al, 0x09
+    je tok_end_found
+    inc rbx
+    jmp find_tok_end
+tok_end_found:
+    mov rcx, rbx
+    sub rcx, r8
+
+    cmp rcx, 1
+    jne not_single_char
+    movzx eax, byte ptr [r12 + r8]
+    cmp al, '+'
+    je do_add
+    cmp al, '-'
+    je do_sub
+    cmp al, '*'
+    je do_mul
+    cmp al, '/'
+    je do_div
+    cmp al, '%'
+    je do_mod
+not_single_char:
+    jmp try_literal
+
+do_add:
+    mov r8, rbx
+    cmp r9, 2
+    jl error_line
+    mov rax, qword ptr [rbp + r9*8 - 8]
+    mov rdx, qword ptr [rbp + r9*8 - 16]
+    add rdx, rax
+    sub r9, 1
+    mov qword ptr [rbp + r9*8 - 8], rdx
+    jmp eval_line
+
+do_sub:
+    mov r8, rbx
+    cmp r9, 2
+    jl error_line
+    mov rax, qword ptr [rbp + r9*8 - 8]
+    mov rdx, qword ptr [rbp + r9*8 - 16]
+    sub rdx, rax
+    sub r9, 1
+    mov qword ptr [rbp + r9*8 - 8], rdx
+    jmp eval_line
+
+do_mul:
+    mov r8, rbx
+    cmp r9, 2
+    jl error_line
+    mov rax, qword ptr [rbp + r9*8 - 8]
+    mov rdx, qword ptr [rbp + r9*8 - 16]
+    imul rdx, rax
+    sub r9, 1
+    mov qword ptr [rbp + r9*8 - 8], rdx
+    jmp eval_line
+
+do_div:
+    mov r8, rbx
+    cmp r9, 2
+    jl error_line
+    mov rax, qword ptr [rbp + r9*8 - 8]
+    mov rdx, qword ptr [rbp + r9*8 - 16]
+    test rax, rax
+    jz error_line
+    mov rcx, 0x8000000000000000
+    cmp rdx, rcx
+    jne do_div_ok
+    cmp rax, -1
+    je error_line
+do_div_ok:
+    mov rcx, rax
+    mov rax, rdx
+    cqo
+    idiv rcx
+    sub r9, 1
+    mov qword ptr [rbp + r9*8 - 8], rax
+    jmp eval_line
+
+do_mod:
+    mov r8, rbx
+    cmp r9, 2
+    jl error_line
+    mov rax, qword ptr [rbp + r9*8 - 8]
+    mov rdx, qword ptr [rbp + r9*8 - 16]
+    test rax, rax
+    jz error_line
+    mov rcx, 0x8000000000000000
+    cmp rdx, rcx
+    jne do_mod_ok
+    cmp rax, -1
+    je error_line
+do_mod_ok:
+    mov rcx, rax
+    mov rax, rdx
+    cqo
+    idiv rcx
+    sub r9, 1
+    mov qword ptr [rbp + r9*8 - 8], rdx
+    jmp eval_line
+
+try_literal:
+    mov rsi, r8
+    mov r8, rbx
+
+    movzx eax, byte ptr [r12 + rsi]
+    mov r10, 0
+    mov r11, rsi
+    cmp al, '-'
+    jne parse_digits
+    mov r10, 1
+    inc r11
+
+parse_digits:
+    mov rcx, rbx
+    sub rcx, r11
+    cmp rcx, 0
+    jle error_line
+    cmp rcx, 18
+    jg error_line
+
+    mov rax, 0
+parse_digit_loop:
+    cmp r11, rbx
+    jge parse_done
+    movzx edx, byte ptr [r12 + r11]
+    sub edx, '0'
+    cmp edx, 9
+    ja error_line
+    imul rax, rax, 10
+    add rax, rdx
+    inc r11
+    jmp parse_digit_loop
+parse_done:
+    test r10, r10
+    jz push_literal
+    neg rax
+push_literal:
+    cmp r9, 1023
+    jge error_line
+    mov qword ptr [rbp + r9*8], rax
+    inc r9
+    jmp eval_line
+
+error_line:
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + error_msg]
+    mov rdx, error_msg_len
+    syscall
+    jmp process_lines
+
+eval_done:
+    cmp r9, 1
+    jne error_line
+
+    mov rax, qword ptr [rbp]
+    call print_int64
+    jmp process_lines
+
+all_done:
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+print_int64:
+    lea r10, [rip + out_buf]
+    mov r11, 31
+    mov byte ptr [r10 + r11], 0x0A
+    dec r11
+
+    mov rcx, 0
+    test rax, rax
+    jns pos_num
+    mov rcx, 1
+    neg rax
+    jns convert_loop
+    # INT64_MIN case
+    mov byte ptr [r10 + r11], '8'
+    dec r11
+    mov rax, 922337203685477580
+    jmp convert_loop
+
+pos_num:
+convert_loop:
+    mov rdx, 0
+    mov rdi, 10
+    div rdi
+    add dl, '0'
+    mov byte ptr [r10 + r11], dl
+    dec r11
+    test rax, rax
+    jnz convert_loop
+
+    test rcx, rcx
+    jz no_sign
+    mov byte ptr [r10 + r11], '-'
+    dec r11
+no_sign:
+    inc r11
+    lea rsi, [r10 + r11]
+    mov rdx, 32
+    sub rdx, r11
+
+    mov rax, 1
+    mov rdi, 1
+    syscall
+    ret

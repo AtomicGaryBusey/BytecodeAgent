@@ -1,0 +1,943 @@
+I'll analyze the PackBits specification carefully before writing the QBE IL.
+
+Key points:
+- Header byte `h` read as **signed**
+- `0 <= h <= 127`: copy next `h+1` bytes literally
+- `-127 <= h <= -1`: repeat next byte `1-h` times
+- `h = -128`: no-op
+- Return `-2` if not enough source bytes (checked at header read time, before writing output)
+- Return `-1` if output would exceed cap (write first `cap` bytes, then return -1)
+- Return count of bytes written otherwise
+
+For bounds checking on a literal packet: need `h+1` more bytes after the header, so we need `src_pos + 1 + (h+1) <= n`, i.e., remaining bytes after header >= `h+1`.
+
+For a repeat packet: need 1 more byte after the header, so `src_pos + 1 + 1 <= n`.
+
+For no-op: just the header byte, need `src_pos + 1 <= n` (which is already satisfied since we just read the header).
+
+Wait, re-reading: "if a packet needs more source bytes than remain in src[0..n-1] (checked when its header is read, before any of its output is written)". So when we read the header at position `i`, we check if the entire packet fits in `src[i..n-1]`.
+
+For literal: packet is `1 + (h+1)` bytes = `h+2` bytes total. Need `n - i >= h+2`.
+For repeat: packet is `2` bytes. Need `n - i >= 2`.
+For no-op: packet is `1` byte. Need `n - i >= 1` (always true if we read the header successfully).
+
+Actually we already know `i < n` when we read the header, so no-op is always fine.
+
+```
+export function l $packbits_decode(l %src, l %n, l %out, l %cap) {
+@start
+    %si =l copy 0
+    %di =l copy 0
+@loop
+    # Check if src has more bytes
+    %more =w csltl %si, %n
+    jnz %more, @read_hdr, @done
+@read_hdr
+    # Read header as signed byte
+    %hp =l add %src, %si
+    %h =w loadsb %hp
+    %si =l add %si, 1
+    # Check if h == -128 (no-op)
+    %is_nop =w ceqw %h, -128
+    jnz %is_nop, @loop, @not_nop
+@not_nop
+    # Check if h >= 0 (literal) or h < 0 (repeat)
+    %is_lit =w csgtew %h, -1
+    jnz %is_lit, @literal, @repeat
+@literal
+    # count = h + 1
+    %hext =l extsw %h
+    %count =l add %hext, 1
+    # bounds check: need count more bytes in src
+    %rem =l sub %n, %si
+    %ok =w csgtел %rem, %count
+    # Actually csgtl or csgtel
+    %ok =w csgtel %rem, %count
+    jnz %ok, @lit_ok, @err_src
+@lit_ok
+    %lit_i =l copy 0
+@lit_loop
+    %lit_done =w csgtel %lit_i, %count
+    jnz %lit_done, @loop, @lit_body
+@lit_body
+    # Check cap
+    %cap_ok =w csltl %di, %cap
+    jnz %cap_ok, @lit_write, @cap_exceeded
+@lit_write
+    %sp =l add %src, %si
+    %b =w loadub %sp
+    %dp =l add %out, %di
+    storeb %b, %dp
+    %si =l add %si, 1
+    %di =l add %di, 1
+    %lit_i =l add %lit_i, 1
+    jmp @lit_loop
+@repeat
+    # bounds check: need 1 more byte
+    %rem2 =l sub %n, %si
+    %ok2 =w csgtел %rem2, 0
+    %ok2 =w csgtl %rem2, 0
+    jnz %ok2, @rep_ok, @err_src
+@rep_ok
+    %rp =l add %src, %si
+    %rb =w loadub %rp
+    %si =l add %si, 1
+    # count = 1 - h
+    %hext2 =l extsw %h
+    %rcount =l sub 1, %hext2
+    %rep_i =l copy 0
+@rep_loop
+    %rep_done =w csgtel %rep_i, %rcount
+    jnz %rep_done, @loop, @rep_body
+@rep_body
+    %cap_ok2 =w csltl %di, %cap
+    jnz %cap_ok2, @rep_write, @cap_exceeded
+@rep_write
+    %dp2 =l add %out, %di
+    storeb %rb, %dp2
+    %di =l add %di, 1
+    %rep_i =l add %rep_i, 1
+    jmp @rep_loop
+@cap_exceeded
+    # Return -1
+    ret -1
+@err_src
+    ret -2
+@done
+    ret %di
+}
+```
+
+Wait, I need to handle the cap-exceeded case more carefully. When we exceed cap during a literal packet, we need to advance `si` correctly too? No — re-reading: "write exactly the first cap bytes of the output... and return -1". We don't need to continue processing; we just stop writing when cap is reached and return -1.
+
+But there's a subtlety: in the literal case, when cap is exceeded mid-packet, we stop and return -1. But `si` has already been advanced past the header. That's fine — we just return -1.
+
+Also in the literal loop: when `di == cap`, we can't write more. We need to handle the remaining literal bytes by just returning -1 immediately.
+
+Let me also reconsider: in `@lit_loop`, when `lit_i >= count` we jump to `@loop` (done with this packet). But `si` needs to be advanced past all `count` bytes even if we stopped writing early due to cap. Actually no — once we hit cap, we return -1 immediately. We don't need to continue.
+
+But wait: in `@lit_write`, I check cap before writing. If cap exceeded, I go to `@cap_exceeded`. But `si` hasn't been advanced for this byte. That's fine since we return immediately.
+
+Also, the `@cap_exceeded` label is shared between literal and repeat — that's fine.
+
+One issue: in `@lit_loop`, the condition `csgtel %lit_i, %count` — when `count = h+1 = 1`, we need `lit_i` to go 0, so we need `lit_i < count`, i.e., loop while `lit_i < count`. The exit condition is `lit_i >= count`. `csgtel` is "compare signed greater than or equal long". So `%lit_done =w csgtel %lit_i, %count` means done when `lit_i >= count`. That's correct.
+
+Similarly for `rep_loop`.
+
+Let me also double-check: in literal packet, after reading header and setting `count = h+1`, I check `rem >= count` (csgtel). That's right: we need at least `count` more bytes.
+
+For repeat, `rem > 0` (csgtl). That means at least 1 more byte. Correct.
+
+Now let me also reconsider the `@lit_loop`/`@lit_write` flow. When we're in `@lit_body` and `di < cap`, we write, increment `si`, `di`, `lit_i`, then loop. When `di == cap` (cap_ok fails), we go to `@cap_exceeded` and return -1. But we haven't advanced `si` for this byte. That's fine since we return -1 immediately.
+
+Actually wait — in `@lit_loop` we check `lit_i >= count` and if so, jump to `@loop`. But the labels `@lit_loop` → `@lit_done` check... let me re-examine the flow:
+
+```
+@lit_loop
+    %lit_done =w csgtel %lit_i, %count
+    jnz %lit_done, @loop, @lit_body
+@lit_body
+    ...
+```
+
+This looks correct: if `lit_i >= count`, done; otherwise go to body.
+
+Now let me clean this up and write proper QBE IL (no typos like `csgtел`):
+
+```
+export function l $packbits_decode(l %src, l %n, l %out, l %cap) {
+@start
+    %si =l copy 0
+    %di =l copy 0
+@loop
+    %more =w csltl %si, %n
+    jnz %more, @read_hdr, @done
+@read_hdr
+    %hp =l add %src, %si
+    %h =w loadsb %hp
+    %si =l add %si, 1
+    %is_nop =w ceqw %h, -128
+    jnz %is_nop, @loop, @not_nop
+@not_nop
+    %is_lit =w csgtew %h, -1
+    jnz %is_lit, @literal, @repeat
+@literal
+    %hext =l extsw %h
+    %count =l add %hext, 1
+    %rem =l sub %n, %si
+    %ok =w csgtel %rem, %count
+    jnz %ok, @lit_ok, @err_src
+@lit_ok
+    %lit_i =l copy 0
+@lit_loop
+    %lit_done =w csgtel %lit_i, %count
+    jnz %lit_done, @loop, @lit_body
+@lit_body
+    %cap_ok =w csltl %di, %cap
+    jnz %cap_ok, @lit_write, @cap_exc
+@lit_write
+    %sp2 =l add %src, %si
+    %b =w loadub %sp2
+    %dp =l add %out, %di
+    storeb %b, %dp
+    %si =l add %si, 1
+    %di =l add %di, 1
+    %lit_i =l add %lit_i, 1
+    jmp @lit_loop
+@repeat
+    %rem2 =l sub %n, %si
+    %ok2 =w csgtl %rem2, 0
+    jnz %ok2, @rep_ok, @err_src
+@rep_ok
+    %rp =l add %src, %si
+    %rb =w loadub %rp
+    %si =l add %si, 1
+    %hext2 =l extsw %h
+    %rcount =l sub 1, %hext2
+    %rep_i =l copy 0
+@rep_loop
+    %rep_done =w csgtel %rep_i, %rcount
+    jnz %rep_done, @loop, @rep_body
+@rep_body
+    %cap_ok2 =w csltl %di, %cap
+    jnz %cap_ok2, @rep_write, @cap_exc
+@rep_write
+    %dp2 =l add %out, %di
+    storeb %rb, %dp2
+    %di =l add %di, 1
+    %rep_i =l add %rep_i, 1
+    jmp @rep_loop
+@cap_exc
+    ret -1
+@err_src
+    ret -2
+@done
+    ret %di
+}
+```
+
+There's one issue: in QBE, temporaries have SSA form — a temporary like `%si` can't be assigned twice in different blocks unless it uses `phi`. But QBE actually supports phi nodes and also has a non-SSA mode. Looking at QBE documentation more carefully...
+
+QBE IL does require SSA — but `%si` is modified in multiple places (loop back). The correct approach is to use `phi` instructions at the top of the loop.
+
+Let me restructure using phi nodes:
+
+```
+export function l $packbits_decode(l %src, l %n, l %out, l %cap) {
+@start
+    jmp @loop
+@loop
+    %si =l phi @start 0, @loop_next %si1, @lit_next %si_lit, @rep_next %si_rep
+    %di =l phi @start 0, @loop_next %di1, @lit_next %di_lit, @rep_next %di_rep
+    ...
+```
+
+This gets complex. Let me think about this differently. QBE's IR uses SSA but loops with back-edges need phi nodes. This is going to be quite involved with nested loops.
+
+Actually, let me re-read QBE documentation. QBE does use phi nodes, but let me check if there's a simpler approach.
+
+Actually for this problem, since we have multiple nested loops with mutable state, using phi nodes throughout will be very verbose. Let me structure it cleanly.
+
+The state variables are: `si` (source index), `di` (dest index).
+
+In the outer loop: we update `si` (increment by 1 for header, then more for packet data) and `di` (increment for each output byte).
+
+For the literal inner loop: state is `si`, `di`, `lit_i`.
+For the repeat inner loop: state is `di`, `rep_i` (si already advanced past the repeat byte).
+
+Let me write this with proper phi nodes. I'll label the predecessor blocks carefully.
+
+```
+export function l $packbits_decode(l %src, l %n, l %out, l %cap) {
+@start
+    jmp @loop
+@loop
+    # si, di are the loop state; phi from all predecessors
+    %si =l phi @start 0, @lit_loop_back %si_ll, @rep_loop_back %si_rl, @nop_back %si_nb
+    %di =l phi @start 0, @lit_loop_back %di_ll, @rep_loop_back %di_rl, @nop_back %di_nb
+```
+
+Hmm, this is getting complicated. Let me think about all the back-edges to `@loop`:
+1. From `@start` (initial values: 0, 0)
+2. After a no-op packet (si incremented by 1, di unchanged)
+3. After completing a literal packet (si, di updated through inner loop)
+4. After completing a repeat packet (si updated, di updated through inner loop)
+
+The issue is that after the inner loops complete, we jump to `@loop` from the last iteration of the inner loop. So the phi at `@loop` needs entries for each of those predecessors.
+
+Let me try a flat structure instead, using a "packet done" block that merges back:
+
+Actually, the cleanest way is to have explicit "end of packet" blocks that merge into `@loop`. Let me design the control flow graph:
+
+```
+@start → @loop
+@loop → @read_hdr (if si < n) | @done
+@read_hdr → @chk_nop
+@chk_nop → @loop_inc (if nop) | @not_nop
+@loop_inc → @loop  [si incremented]
+@not_nop → @literal | @repeat
+@literal → @err_src | @lit_ok
+@lit_ok → @lit_loop
+@lit_loop → @pkt_done (if lit_i >= count) | @lit_body
+@lit_body → @cap_exc | @lit_write
+@lit_write → @lit_loop [si++, di++, lit_i++]
+@repeat → @err_src | @rep_ok
+@rep_ok → @rep_loop
+@rep_loop → @pkt_done (if rep_i >= rcount) | @rep_body
+@rep_body → @cap_exc | @rep_write
+@rep_write → @rep_loop [di++, rep_i++]
+@pkt_done → @loop
+```
+
+So `@loop` has predecessors: `@start`, `@loop_inc`, `@pkt_done`
+And `@pkt_done` has predecessors: `@lit_loop` (when done) and `@rep_loop` (when done)
+
+For phi nodes at `@loop`:
+- `%si` from `@start`: 0, from `@loop_inc`: `%si_inc`, from `@pkt_done`: `%si_pd`
+- `%di` from `@start`: 0, from `@loop_inc`: `%di_loop` (unchanged), from `@pkt_done`: `%di_pd`
+
+For phi nodes at `@pkt_done`:
+- `%si_pd` from `@lit_loop` (lit loop done): `%si_ld`, from `@rep_loop` (rep loop done): `%si_rd`
+- `%di_pd` from `@lit_loop` (lit loop done): `%di_ld`, from `@rep_loop` (rep loop done): `%di_rd`
+
+For the inner loops, I need phi nodes tracking `si`, `di`, `lit_i` (or `rep_i`), and the loop-invariant values (`count`, `rcount`, `rb`).
+
+Let me write this out fully:
+
+```
+export function l $packbits_decode(l %src, l %n, l %out, l %cap) {
+@start
+    jmp @loop
+
+@loop
+    %si =l phi @start 0, @loop_inc %si2, @pkt_done %si_pd
+    %di =l phi @start 0, @loop_inc %di_li, @pkt_done %di_pd
+    %more =w csltl %si, %n
+    jnz %more, @read_hdr, @done
+
+@read_hdr
+    %hp =l add %src, %si
+    %h =w loadsb %hp
+    %si1 =l add %si, 1
+    %is_nop =w ceqw %h, -128
+    jnz %is_nop, @loop_inc, @not_nop
+
+@loop_inc
+    %si2 =l copy %si1
+    %di_li =l copy %di
+    jmp @loop
+
+@not_nop
+    %is_lit =w csgtew %h, -1
+    jnz %is_lit, @literal, @repeat
+
+@literal
+    %hext =l extsw %h
+    %count =l add %hext, 1
+    %rem =l sub %n, %si1
+    %ok =w csgtel %rem, %count
+    jnz %ok, @lit_ok, @err_src
+
+@lit_ok
+    jmp @lit_loop
+
+@lit_loop
+    %si_ll =l phi @lit_ok %si1, @lit_write %si_lw
+    %di_ll =l phi @lit_ok %di, @lit_write %di_lw
+    %liti =l phi @lit_ok 0, @lit_write %liti1
+    %done_l =w csgtel %liti, %count
+    jnz %done_l, @pkt_done_l, @lit_body
+
+@lit_body
+    %cap_ok =w csltl %di_ll, %cap
+    jnz %cap_ok, @lit_write_do, @cap_exc
+
+@lit_write_do
+    %lsp =l add %src, %si_ll
+    %lb =w loadub %lsp
+    %ldp =l add %out, %di_ll
+    storeb %lb, %ldp
+    %si_lw =l add %si_ll, 1
+    %di_lw =l add %di_ll, 1
+    %liti1 =l add %liti, 1
+    jmp @lit_loop
+
+@pkt_done_l
+    %si_pdl =l copy %si_ll
+    %di_pdl =l copy %di_ll
+    jmp @pkt_done
+
+@repeat
+    %rem2 =l sub %n, %si1
+    %ok2 =w csgtl %rem2, 0
+    jnz %ok2, @rep_ok, @err_src
+
+@rep_ok
+    %rp =l add %src, %si1
+    %rb =w loadub %rp
+    %si_r =l add %si1, 1
+    %hext2 =l extsw %h
+    %rcount =l sub 1, %hext2
+    jmp @rep_loop
+
+@rep_loop
+    %di_rl =l phi @rep_ok %di, @rep_write_do %di_rw
+    %repi =l phi @rep_ok 0, @rep_write_do %repi1
+    %done_r =w csgtel %repi, %rcount
+    jnz %done_r, @pkt_done_r, @rep_body
+
+@rep_body
+    %cap_ok2 =w csltl %di_rl, %cap
+    jnz %cap_ok2, @rep_write_do, @cap_exc
+
+@rep_write_do
+    %rdp =l add %out, %di_rl
+    storeb %rb, %rdp
+    %di_rw =l add %di_rl, 1
+    %repi1 =l add %repi, 1
+    jmp @rep_loop
+
+@pkt_done_r
+    %si_pdr =l copy %si_r
+    %di_pdr =l copy %di_rl
+    jmp @pkt_done
+
+@pkt_done
+    %si_pd =l phi @pkt_done_l %si_pdl, @pkt_done_r %si_pdr
+    %di_pd =l phi @pkt_done_l %di_pdl, @pkt_done_r %di_pdr
+    jmp @loop
+
+@cap_exc
+    ret -1
+
+@err_src
+    ret -2
+
+@done
+    ret %di
+}
+```
+
+Wait, there's an issue with `%rb` in the `@rep_loop` block — it's defined in `@rep_ok` but used in `@rep_write_do` and `@rep_body`. In SSA, `%rb` is defined once in `@rep_ok` and dominates all uses in `@rep_loop`, `@rep_body`, `@rep_write_do`, so that's fine.
+
+Similarly `%rcount` is defined in `@rep_ok` and used in `@rep_loop` — that dominates correctly.
+
+Also `%count` is defined in `@literal` and used in `@lit_loop` — that dominates `@lit_ok` → `@lit_loop`, so that's fine.
+
+Let me also check: `%h` is defined in `@read_hdr` and used in `@not_nop` (which is dominated by `@read_hdr`), `@literal` (dominated), `@repeat` (dominated). Good.
+
+`%si1` is defined in `@read_hdr` and used in `@loop_inc`, `@not_nop` chain. Wait, `%si1` is used in `@literal`, `@repeat`, `@rep_ok` — these are all dominated by `@read_hdr`. Good.
+
+`%hext` defined in `@literal`, used in `@literal` for `%count`. Fine.
+`%hext2` defined in `@repeat`, used in `@repeat` for `%rcount`. Fine.
+
+One concern: `%loop_inc` uses `%si1` which is defined in `@read_hdr`. `@loop_inc` is a successor of `@read_hdr` (via `@chk_nop`... wait, actually `@read_hdr` jumps directly to `@loop_inc` via `jnz %is_nop, @loop_inc, @not_nop`). So `@loop_inc` is dominated by `@read_hdr`. `%si1` defined in `@read_hdr`, used in `@loop_inc`. Fine.
+
+Also `%di_li =l copy %di` in `@loop_inc` — `%di` is defined by phi in `@loop`, `@loop_inc` is dominated by `@loop`. Fine.
+
+Let me also verify: in `@rep_body`, we use `%cap_ok2 =w csltl %di_rl, %cap` and then `jnz %cap_ok2, @rep_write_do, @cap_exc`. This jumps to `@rep_write_do` if cap_ok2 is nonzero (di_rl < cap). That's correct.
+
+But wait: in `@rep_write_do`, the phi for `%di_rl` in `@rep_loop` has predecessors `@rep_ok` and `@rep_write_do`. That means `@rep_write_do` is a predecessor of `@rep_loop`. And `@rep_body` is a successor of `@rep_loop`. And `@rep_write_do` is a successor of `@rep_body`. This forms: `@rep_loop` → `@rep_body` → `@rep_write_do` → `@rep_loop`. That's correct.
+
+But `@rep_body` checks `cap_ok2` and jumps to `@rep_write_do` or `@cap_exc`. The `jnz` condition: `jnz %cap_ok2, @rep_write_do, @cap_exc` — `jnz` takes `true_branch, false_branch`. In QBE, `jnz val, @iftrue, @iffalse`. So if `cap_ok2 != 0` (di_rl < cap), go to `@rep_write_do`. Correct.
+
+Similarly for `@lit_body`.
+
+One more thing to verify: the `@loop_inc` block. It's only reached when `%is_nop` is nonzero (true), i.e., `h == -128`. It just advances si past the header byte (si1 = si + 1) and keeps di the same. Correct for no-op.
+
+The `@pkt_done_l` and `@pkt_done_r` blocks are intermediary blocks to merge phi predecessors for `@pkt_done`. This is needed because phi nodes require explicit predecessors.
+
+Actually, I could simplify by having `@lit_loop` and `@rep_loop` jump directly to `@loop` on completion, with appropriate phi entries in `@loop`. But `@loop`'s phi would then need 5 predecessors. Let me check if that's simpler:
+
+`@loop` phi predecessors: `@start`, `@loop_inc`, `@lit_loop` (lit done), `@rep_loop` (rep done)
+
+```
+%si =l phi @start 0, @loop_inc %si2, @lit_loop %si_ll, @rep_loop %si_rl_done
+%di =l phi @start 0, @loop_inc %di_li, @lit_loop %di_ll_done, @rep_loop %di_rl_done
+```
+
+This would work and avoid the extra `@pkt_done_l`, `@pkt_done_r`, `@pkt_done` blocks. But we need to know what values `%si` and `%di` have when the lit/rep loops exit. When `@lit_loop` exits (done condition), `%si_ll` and `%di_ll` are the current values. Same for rep loop.
+
+But then `@loop` has 4 predecessors. That's fine for phi. Let me try this simpler approach:
+
+Actually, `@rep_loop` exits when `repi >= rcount` (no more rep bytes to write). At that point, `%si_rl` is... wait, `si` is not in the rep_loop phi (since si is fixed at `%si_r` for the entire rep loop). So for the `@loop` phi, the `si` value from `@rep_loop` exit is `%si_r`.
+
+But `%si_r` is defined in `@rep_ok`, not `@rep_loop`. That's fine, it dominates.
+
+Let me redo with direct jumps from inner loops to outer loop:
+
+```
+export function l $packbits_decode(l %src, l %n, l %out, l %cap) {
+@start
+    jmp @loop
+
+@loop
+    %si =l phi @start 0, @loop_inc %si2, @lit_loop %si_ll, @rep_loop %si_rl_e
+    %di =l phi @start 0, @loop_inc %di_li, @lit_loop %di_ll, @rep_loop %di_rl_e
+    %more =w csltl %si, %n
+    jnz %more, @read_hdr, @done
+
+@read_hdr
+    %hp =l add %src, %si
+    %h =w loadsb %hp
+    %si1 =l add %si, 1
+    %is_nop =w ceqw %h, -128
+    jnz %is_nop, @loop_inc, @not_nop
+
+@loop_inc
+    %si2 =l copy %si1
+    %di_li =l copy %di
+    jmp @loop
+
+@not_nop
+    %is_lit =w csgtew %h, -1
+    jnz %is_lit, @literal, @repeat
+
+@literal
+    %hext =l extsw %h
+    %count =l add %hext, 1
+    %rem =l sub %n, %si1
+    %ok =w csgtel %rem, %count
+    jnz %ok, @lit_loop, @err_src
+
+@lit_loop
+    %si_ll =l phi @literal %si1, @lit_write %si_lw
+    %di_ll =l phi @literal %di, @lit_write %di_lw
+    %liti =l phi @literal 0, @lit_write %liti1
+    %done_l =w csgtel %liti, %count
+    jnz %done_l, @loop, @lit_body
+
+@lit_body
+    %cap_ok =w csltl %di_ll, %cap
+    jnz %cap_ok, @lit_write, @cap_exc
+
+@lit_write
+    %lsp =l add %src, %si_ll
+    %lb =w loadub %lsp
+    %ldp =l add %out, %di_ll
+    storeb %lb, %ldp
+    %si_lw =l add %si_ll, 1
+    %di_lw =l add %di_ll, 1
+    %liti1 =l add %liti, 1
+    jmp @lit_loop
+
+@repeat
+    %rem2 =l sub %n, %si1
+    %ok2 =w csgtl %rem2, 0
+    jnz %ok2, @rep_ok, @err_src
+
+@rep_ok
+    %rp =l add %src, %si1
+    %rb =w loadub %rp
+    %si_r =l add %si1, 1
+    %hext2 =l extsw %h
+    %rcount =l sub 1, %hext2
+    jmp @rep_loop
+
+@rep_loop
+    %di_rl =l phi @rep_ok %di, @rep_write %di_rw
+    %repi =l phi @rep_ok 0, @rep_write %repi1
+    %si_rl_e =l phi @rep_ok %si_r, @rep_write %si_rl_e
+    %di_rl_e =l phi @rep_ok %di, @rep_write %di_rw
+    %done_r =w csgtel %repi, %rcount
+    jnz %done_r, @loop, @rep_body
+
+@rep_body
+    %cap_ok2 =w csltl %di_rl, %cap
+    jnz %cap_ok2, @rep_write, @cap_exc
+
+@rep_write
+    %rdp =l add %out, %di_rl
+    storeb %rb, %rdp
+    %di_rw =l add %di_rl, 1
+    %repi1 =l add %repi, 1
+    jmp @rep_loop
+
+@cap_exc
+    ret -1
+
+@err_src
+    ret -2
+
+@done
+    ret %di
+}
+```
+
+Hmm, `%si_rl_e` and `%di_rl_e` are redundant — `%si_rl_e` is constant throughout the rep loop (always `%si_r`), and `%di_rl_e` = `%di_rl`. Let me simplify: since `si` doesn't change in the rep loop, the value passed to `@loop` phi for `si` from `@rep_loop` is just `%si_r`. But `%si_r` is defined in `@rep_ok`, not `@rep_loop`. In QBE phi nodes, we can reference values from dominators — phi says "the value of this variable if we came from block X". 
+
+In QBE, a phi instruction `%x =l phi @A %a, @B %b` means: `%x` = `%a` if the previous block was `@A`, `%b` if previous block was `@B`. The values `%a` and `%b` don't have to be defined in `@A` or `@B` — they just have to be defined in the SSA dominator tree before use. Actually wait, in QBE's phi semantics, `%a` must be a value defined before this block in a dominator, or defined in `@A` itself. Actually in standard SSA, phi operands reference values that are "live" at the end of the respective predecessor block.
+
+For `@rep_loop` → `@loop` edge: at the end of `@rep_loop` (the branch to `@loop`), what are the values of `si` and `di`? `si` = `%si_r` (defined in `@rep_ok`, dominates `@rep_loop`). `di` = `%di_rl` (the phi in `@rep_loop`). These are both live at end of `@rep_loop`.
+
+So in the `@loop` phi: `%si =l phi ... @rep_loop %si_r ...` — `%si_r` is defined in `@rep_ok` which dominates `@rep_loop`. This should be valid QBE.
+
+Similarly, `%di =l phi ... @rep_loop %di_rl ...` where `%di_rl` is defined in `@rep_loop`. Since `@rep_loop` is the predecessor, `%di_rl` defined in `@rep_loop` is fine.
+
+Let me also check `@lit_loop` → `@loop` edge: when `@lit_loop` exits to `@loop`, `si` = `%si_ll`, `di` = `%di_ll`. Both are phi-defined in `@lit_loop`. Fine.
+
+Now let me also double-check the `@loop_inc` block. It's needed because if I have `@loop` phi with `@read_hdr` as predecessor (for nop case), I'd use `%si1` (si+1) and `%di` (unchanged). But `@loop` already lists `@loop_inc` as predecessor. Actually let me reconsider whether I can eliminate `@loop_inc` by having `@read_hdr` jump directly to `@loop` for the nop case. `@read_hdr`'s last instruction is `jnz %is_nop, @loop_inc, @not_nop`. If I change it to `jnz %is_nop, @loop, @not_nop`, then `@loop` has `@read_hdr` as a predecessor for the nop path. The phi would use `%si1` and `%di` (defined in `@loop` or dominated blocks). Let me just keep `@loop_inc` for clarity.
+
+Actually, I realize `@loop_inc` is a pure pass-through. I can simplify by removing it:
+
+```
+@read_hdr
+    ...
+    jnz %is_nop, @loop, @not_nop
+```
+
+And phi in `@loop`:
+```
+%si =l phi @start 0, @read_hdr %si1, @lit_loop %si_ll, @rep_loop %si_r
+%di =l phi @start 0, @read_hdr %di, @lit_loop %di_ll, @rep_loop %di_rl
+```
+
+Wait, `%si` from `@read_hdr` = `%si1` (we advanced past nop header), and `%di` from `@read_hdr` = `%di` (the current `%di` from the loop phi at the top). But `%di` is defined by phi in `@loop`, not `@read_hdr`. Is it valid to reference `%di` defined in `@loop` in a phi operand associated with predecessor `@read_hdr`? That would be self-referential through a back-edge. Actually no — the phi at `@loop` for `%di` with predecessor `@read_hdr` means: when we arrive at `@loop` from `@read_hdr`, use `%di`. Since `%di` is defined in `@loop` which dominates `@read_hdr`, this is valid SSA. But it creates a "use before def" in terms of evaluation order... actually in SSA, `%di` defined at `@loop` is evaluated at the top of `@loop`. When we arrive from `@read_hdr` (a back-edge? no — `@read_hdr` is after `@loop`), `%di` has the value from the previous iteration. This is fine.
+
+Actually wait: `@loop` → `@read_hdr` → potentially back to `@loop`. This is a loop. The phi nodes at `@loop` define the loop-carried values. In SSA, this is exactly what phi nodes are for. So referencing `%di` (defined in `@loop`) in the phi operand for `@read_hdr` predecessor means "the same `%di` value" — which is fine from SSA perspective.
+
+But wait, this means `%di` doesn't change when going through a nop. That's correct — nop doesn't write any output.
+
+OK let me go with the simpler approach (no `@loop_inc`):
+
+```
+export function l $packbits_decode(l %src, l %n, l %out, l %cap) {
+@start
+    jmp @loop
+
+@loop
+    %si =l phi @start 0, @read_hdr %si1, @lit_loop %si_ll, @rep_loop %si_r
+    %di =l phi @start 0, @read_hdr %di, @lit_loop %di_ll, @rep_loop %di_rl
+    %more =w csltl %si, %n
+    jnz %more, @read_hdr, @done
+
+@read_hdr
+    %hp =l add %src, %si
+    %h =w loadsb %hp
+    %si1 =l add %si, 1
+    %is_nop =w ceqw %h, -128
+    jnz %is_nop, @loop, @not_nop
+
+@not_nop
+    %is_lit =w csgtew %h, -1
+    jnz %is_lit, @literal, @repeat
+
+@literal
+    %hext =l extsw %h
+    %count =l add %hext, 1
+    %rem =l sub %n, %si1
+    %ok =w csgtel %rem, %count
+    jnz %ok, @lit_loop, @err_src
+
+@lit_loop
+    %si_ll =l phi @literal %si1, @lit_write %si_lw
+    %di_ll =l phi @literal %di, @lit_write %di_lw
+    %liti =l phi @literal 0, @lit_write %liti1
+    %done_l =w csgtel %liti, %count
+    jnz %done_l, @loop, @lit_body
+
+@lit_body
+    %cap_ok =w csltl %di_ll, %cap
+    jnz %cap_ok, @lit_write, @cap_exc
+
+@lit_write
+    %lsp =l add %src, %si_ll
+    %lb =w loadub %lsp
+    %ldp =l add %out, %di_ll
+    storeb %lb, %ldp
+    %si_lw =l add %si_ll, 1
+    %di_lw =l add %di_ll, 1
+    %liti1 =l add %liti, 1
+    jmp @lit_loop
+
+@repeat
+    %rem2 =l sub %n, %si1
+    %ok2 =w csgtl %rem2, 0
+    jnz %ok2, @rep_ok, @err_src
+
+@rep_ok
+    %rp =l add %src, %si1
+    %rb =w loadub %rp
+    %si_r =l add %si1, 1
+    %hext2 =l extsw %h
+    %rcount =l sub 1, %hext2
+    jmp @rep_loop
+
+@rep_loop
+    %di_rl =l phi @rep_ok %di, @rep_write %di_rw
+    %repi =l phi @rep_ok 0, @rep_write %repi1
+    %done_r =w csgtel %repi, %rcount
+    jnz %done_r, @loop, @rep_body
+
+@rep_body
+    %cap_ok2 =w csltl %di_rl, %cap
+    jnz %cap_ok2, @rep_write, @cap_exc
+
+@rep_write
+    %rdp =l add %out, %di_rl
+    storeb %rb, %rdp
+    %di_rw =l add %di_rl, 1
+    %repi1 =l add %repi, 1
+    jmp @rep_loop
+
+@cap_exc
+    ret -1
+
+@err_src
+    ret -2
+
+@done
+    ret %di
+}
+```
+
+Now let me verify the `@loop` phi node for the `@rep_loop` predecessor. When `@rep_loop` exits to `@loop` (done_r is true), `si` = `%si_r` (defined in `@rep_ok`, which dominates `@rep_loop`). `di` = `%di_rl` (defined in `@rep_loop`). These are live at end of `@rep_loop`. Fine.
+
+For the `@read_hdr` nop case: when `@read_hdr` jumps to `@loop`, `si` = `%si1`, `di` = `%di` (the loop-carried value). The phi `%di =l phi ... @read_hdr %di ...` — `%di` is defined in `@loop` which strictly dominates `@read_hdr`. Valid.
+
+Let me also verify: `%rb` is defined in `@rep_ok`, used in `@rep_write`. `@rep_ok` → `@rep_loop` → `@rep_body` → `@rep_write`. `@rep_ok` dominates `@rep_write`. Fine.
+
+`%rcount` defined in `@rep_ok`, used in `@rep_loop`. Fine.
+
+`%count` defined in `@literal`, used in `@lit_loop` (phi entry from `@literal` and in condition). `@literal` dominates `@lit_loop`. Fine. `%count` used in `@lit_loop` condition — `%count` defined in `@literal` which dominates `@lit_loop`. Fine.
+
+`%h` defined in `@read_hdr`, used in `@not_nop`, `@literal`, `@repeat`, `@rep_ok`. All dominated by `@read_hdr`. Fine.
+
+`%si1` defined in `@read_hdr`, used in `@loop` phi (for nop), `@literal`, `@repeat`, `@rep_ok`, `@lit_loop` phi (entry from `@literal`). All dominated by `@read_hdr`. Fine.
+
+`%di` defined in `@loop` (phi), used in `@loop` phi (for `@read_hdr` entry), `@literal` → used in `@lit_loop` phi (entry from `@literal`), `@rep_ok` → used in `@rep_loop` phi (entry from `@rep_ok`). `@loop` dominates all. Fine.
+
+Looks good. Let me also trace through the example: `01 'a' 'b' FE 'c' 00 'd'` with n=7, cap=large.
+
+- `si=0, di=0`: read h=0x01=1 (signed), si1=1. Not nop, is_lit (1 > -1). count=2. rem = 7-1 = 6 >= 2. Enter lit_loop.
+  - liti=0 < 2: di_ll=0 < cap, write src[1]='a' to out[0]. si_ll=2, di_ll=1, liti=1.
+  - liti=1 < 2: di_ll=1 < cap, write src[2]='b' to out[1]. si_ll=3, di_ll=2, liti=2.
+  - liti=2 >= 2: exit lit_loop. si_ll=3, di_ll=2 → loop.
+- `si=3, di=2`: read h=0xFE=-2 (signed), si1=4. Not nop, not lit. repeat. rem2 = 7-4 = 3 > 0. rep_ok. rb=src[4]='c', si_r=5. rcount = 1-(-2) = 3. Enter rep_loop.
+  - repi=0 < 3: di_rl=2 < cap, write 'c' to out[2]. di_rw=3, repi=1.
+  - repi=1 < 3: di_rl=3 < cap, write 'c' to out[3]. di_rw=4, repi=2.
+  - repi=2 < 3: di_rl=4 < cap, write 'c' to out[4]. di_rw=5, repi=3.
+  - repi=3 >= 3: exit rep_loop. si=si_r=5, di=di_rl=5 → loop.
+- `si=5, di=5`: read h=0x00=0, si1=6. Not nop, is_lit. count=1. rem=7-6=1 >= 1. Enter lit_loop.
+  - liti=0 < 1: write src[6]='d' to out[5]. si_ll=7, di_ll=6, liti=1.
+  - liti=1 >= 1: exit. si=7, di=6 → loop.
+- `si=7, di=6`: 7 < 7? No. → done. ret 6. ✓
+
+Now test cap=4 case: same input, cap=4.
+- First packet: writes 'a' to out[0], 'b' to out[1]. di=2.
+- Second packet (FE 'c', repeat 3):
+  - repi=0: di_rl=2 < 4, write 'c' to out[2]. di=3.
+  - repi=1: di_rl=3 < 4, write 'c' to out[3]. di=4.
+  - repi=2: di_rl=4 < 4? No (4 is not < 4). → cap_exc. ret -1. ✓
+
+The example works. The output is correct.
+
+One last check: what about `extsw` — in QBE, is that the correct instruction to sign-extend a `w` to `l`? Yes, QBE has `extsw` (extend signed word to long). And `%h` is `w` (from `loadsb`), so `%hext =l extsw %h` is correct.
+
+Also `csgtel` — "compare signed greater than or equal long". QBE comparison names follow the pattern `c<cond><type>`. For long: `csltl`, `csgtl`, `csgtel`, `csltl`, `ceql`, etc. Let me verify: `csgtel` = compare signed greater-than-or-equal long. Yes that's correct QBE syntax.
+
+`csgtew` = compare signed greater-than-or-equal word? For `%is_lit =w csgtew %h, -1`: this checks `h >= 0` (since h > -1 as integers). Actually `csgtew` is compare signed greater than (not equal). Let me reconsider: `csgtew %h, -1` means `h > -1`, i.e., `h >= 0`. That correctly identifies non-negative headers as literal packets. Yes.
+
+Actually wait: `csgtew` = "compare signed greater than word" (without the 'e' for equal). Let me re-examine: in QBE, the comparison instructions are:
+- `ceq` - equal
+- `cne` - not equal  
+- `cslt` - signed less than
+- `csle` - signed less than or equal
+- `csgt` - signed greater than
+- `csge` - signed greater than or equal
+- `cult`, `cule`, etc. for unsigned
+
+So `csgtew` = compare signed greater than word. `csgtel` = compare signed greater than long. And `csgtel %rem, %count` = `rem > count`... but I want `rem >= count`. I should use `csgel` not `csgtel`.
+
+Let me re-check: `csgtel` — is that "signed greater than or equal long"? Or "signed greater than long" ending in `l` for the type? 
+
+In QBE source code / documentation: the pattern is `c[s|u][lt|le|gt|ge|eq|ne][w|l|s|d|h|b]`. So:
+- `cslt` + `l` → `csltl` (signed less than, long)
+- `csge` + `l` → `csgel` (signed greater than or equal, long)
+- `csgt` + `l` → `csgtl` (signed greater than, long)
+
+So I've been using `csgtel` which would be... `csgte` + `l`? That's not a valid combination since `csgte` isn't a base. The correct form for "signed greater than or equal long" is `csgel`.
+
+Let me fix all comparisons:
+- `csgtel` → `csgel` (signed greater than or equal long)
+- `csgtl` → `csgtl` (signed greater than long) — this is `csgt` + `l`, which IS valid
+- `csltl` → `csltl` (signed less than long) — `cslt` + `l`, valid
+- `csgtew` → `csgtw` (signed greater than word) — `csgt` + `w`
+- `ceqw` → `ceqw` (equal word) — `ceq` + `w`, valid
+
+So the corrections needed:
+- `csgtel` → `csgel`
+- `csgtew` → `csgtw`
+
+Let me write the final clean version:
+
+```
+export function l $packbits_decode(l %src, l %n, l %out, l %cap) {
+@start
+    jmp @loop
+
+@loop
+    %si =l phi @start 0, @read_hdr %si1, @lit_loop %si_ll, @rep_loop %si_r
+    %di =l phi @start 0, @read_hdr %di, @lit_loop %di_ll, @rep_loop %di_rl
+    %more =w csltl %si, %n
+    jnz %more, @read_hdr, @done
+
+@read_hdr
+    %hp =l add %src, %si
+    %h =w loadsb %hp
+    %si1 =l add %si, 1
+    %is_nop =w ceqw %h, -128
+    jnz %is_nop, @loop, @not_nop
+
+@not_nop
+    %is_lit =w csgtw %h, -1
+    jnz %is_lit, @literal, @repeat
+
+@literal
+    %hext =l extsw %h
+    %count =l add %hext, 1
+    %rem =l sub %n, %si1
+    %ok =w csgel %rem, %count
+    jnz %ok, @lit_loop, @err_src
+
+@lit_loop
+    %si_ll =l phi @literal %si1, @lit_write %si_lw
+    %di_ll =l phi @literal %di, @lit_write %di_lw
+    %liti =l phi @literal 0, @lit_write %liti1
+    %done_l =w csgel %liti, %count
+    jnz %done_l, @loop, @lit_body
+
+@lit_body
+    %cap_ok =w csltl %di_ll, %cap
+    jnz %cap_ok, @lit_write, @cap_exc
+
+@lit_write
+    %lsp =l add %src, %si_ll
+    %lb =w loadub %lsp
+    %ldp =l add %out, %di_ll
+    storeb %lb, %ldp
+    %si_lw =l add %si_ll, 1
+    %di_lw =l add %di_ll, 1
+    %liti1 =l add %liti, 1
+    jmp @lit_loop
+
+@repeat
+    %rem2 =l sub %n, %si1
+    %ok2 =w csgtl %rem2, 0
+    jnz %ok2, @rep_ok, @err_src
+
+@rep_ok
+    %rp =l add %src, %si1
+    %rb =w loadub %rp
+    %si_r =l add %si1, 1
+    %hext2 =l extsw %h
+    %rcount =l sub 1, %hext2
+    jmp @rep_loop
+
+@rep_loop
+    %di_rl =l phi @rep_ok %di, @rep_write %di_rw
+    %repi =l phi @rep_ok 0, @rep_write %repi1
+    %done_r =w csgel %repi, %rcount
+    jnz %done_r, @loop, @rep_body
+
+@rep_body
+    %cap_ok2 =w csltl %di_rl, %cap
+    jnz %cap_ok2, @rep_write, @cap_exc
+
+@rep_write
+    %rdp =l add %out, %di_rl
+    storeb %rb, %rdp
+    %di_rw =l add %di_rl, 1
+    %repi1 =l add %repi, 1
+    jmp @rep_loop
+
+@cap_exc
+    ret -1
+
+@err_src
+    ret -2
+
+@done
+    ret %di
+}
+```
+
+This looks correct. Let me also verify there's no issue with the `@loop` phi having `%di` as a phi operand for predecessor `@read_hdr`. In SSA, a phi operand for predecessor `P` refers to the value of that variable at the end of `P`. When `@read_hdr` branches back to `@loop` (nop case), the value of `di` is the same as it was at the start of that iteration — which is `%di` (the phi result at the top of `@loop`). Since `@loop` strictly dominates `@read_hdr`, `%di` is defined before `@read_hdr`. This is a cycle in the CFG (loop back-edge `@read_hdr` → `@loop`) but that's exactly what phi nodes handle. This is correct SSA.
+
+Similarly, `%si_r` is defined in `@rep_ok` (which dominates `@rep_loop`), so using it in the `@loop` phi for the `@rep_loop` predecessor is valid — `%si_r` is live at the end of `@rep_loop`.
+
+The code is correct. Let me output it.
+
+export function l $packbits_decode(l %src, l %n, l %out, l %cap) {
+@start
+    jmp @loop
+@loop
+    %si =l phi @start 0, @read_hdr %si1, @lit_loop %si_ll, @rep_loop %si_r
+    %di =l phi @start 0, @read_hdr %di, @lit_loop %di_ll, @rep_loop %di_rl
+    %more =w csltl %si, %n
+    jnz %more, @read_hdr, @done
+@read_hdr
+    %hp =l add %src, %si
+    %h =w loadsb %hp
+    %si1 =l add %si, 1
+    %is_nop =w ceqw %h, -128
+    jnz %is_nop, @loop, @not_nop
+@not_nop
+    %is_lit =w csgtw %h, -1
+    jnz %is_lit, @literal, @repeat
+@literal
+    %hext =l extsw %h
+    %count =l add %hext, 1
+    %rem =l sub %n, %si1
+    %ok =w csgel %rem, %count
+    jnz %ok, @lit_loop, @err_src
+@lit_loop
+    %si_ll =l phi @literal %si1, @lit_write %si_lw
+    %di_ll =l phi @literal %di, @lit_write %di_lw
+    %liti =l phi @literal 0, @lit_write %liti1
+    %done_l =w csgel %liti, %count
+    jnz %done_l, @loop, @lit_body
+@lit_body
+    %cap_ok =w csltl %di_ll, %cap
+    jnz %cap_ok, @lit_write, @cap_exc
+@lit_write
+    %lsp =l add %src, %si_ll
+    %lb =w loadub %lsp
+    %ldp =l add %out, %di_ll
+    storeb %lb, %ldp
+    %si_lw =l add %si_ll, 1
+    %di_lw =l add %di_ll, 1
+    %liti1 =l add %liti, 1
+    jmp @lit_loop
+@repeat
+    %rem2 =l sub %n, %si1
+    %ok2 =w csgtl %rem2, 0
+    jnz %ok2, @rep_ok, @err_src
+@rep_ok
+    %rp =l add %src, %si1
+    %rb =w loadub %rp
+    %si_r =l add %si1, 1
+    %hext2 =l extsw %h
+    %rcount =l sub 1, %hext2
+    jmp @rep_loop
+@rep_loop
+    %di_rl =l phi @rep_ok %di, @rep_write %di_rw
+    %repi =l phi @rep_ok 0, @rep_write %repi1
+    %done_r =w csgel %repi, %rcount
+    jnz %done_r, @loop, @rep_body
+@rep_body
+    %cap_ok2 =w csltl %di_rl, %cap
+    jnz %cap_ok2, @rep_write, @cap_exc
+@rep_write
+    %rdp =l add %out, %di_rl
+    storeb %rb, %rdp
+    %di_rw =l add %di_rl, 1
+    %repi1 =l add %repi, 1
+    jmp @rep_loop
+@cap_exc
+    ret -1
+@err_src
+    ret -2
+@done
+    ret %di
+}

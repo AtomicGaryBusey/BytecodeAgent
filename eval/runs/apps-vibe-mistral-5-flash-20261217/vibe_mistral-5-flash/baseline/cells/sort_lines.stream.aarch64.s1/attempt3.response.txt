@@ -1,0 +1,277 @@
+// sort_lines: print the lines of standard input sorted in ascending
+// byte-wise (unsigned memcmp) order, each line followed by one newline.
+//
+// Linux AArch64 (ARMv8-A, little-endian), static executable.
+// No libc and no C runtime: _start is the entry point and every
+// system call is made directly with svc #0.
+//   x8 = 63 read, 64 write, 93 exit; args in x0-x2; result in x0.
+
+    .bss
+    .balign 16
+inbuf:                          // raw input, at most 32768 bytes
+    .zero 32768
+    .balign 16
+lines:                          // line table: 2048 entries {u64 off, u64 len}
+    .zero 32768
+    .balign 16
+tmpbuf:                         // merge-sort scratch, same layout as lines
+    .zero 32768
+    .balign 16
+outbuf:                         // assembled output, at most input size + 1
+    .zero 32784
+
+    .text
+    .globl _start
+
+// ------------------------------------------------------------------
+// _start -- entry point; never returns, ends with the exit syscall.
+//
+//   x19 = input length     x20 = line count     x21 = inbuf base
+//   x22 = lines base       x23 = scratch base   x24 = sort source
+//   x25 = sort destination x26 = run width
+// ------------------------------------------------------------------
+_start:
+    // ---- read all of stdin into inbuf; loop until read returns 0 ----
+    adrp x21, inbuf
+    add  x21, x21, :lo12:inbuf
+    mov  x19, #0                   // total bytes read so far
+read_loop:
+    mov  x2, #32768
+    sub  x2, x2, x19               // space left in inbuf
+    cbz  x2, read_done             // inbuf full: the input is complete
+    mov  x0, #0                    // fd 0 = stdin
+    add  x1, x21, x19              // buf = inbuf + total
+    mov  x8, #63                   // read
+    svc  #0
+    cmp  x0, #0
+    b.le read_done                 // 0 => end of input
+    add  x19, x19, x0
+    b    read_loop
+read_done:
+
+    // ---- split the input into lines; entry = {offset, length} ----
+    adrp x22, lines
+    add  x22, x22, :lo12:lines
+    mov  x20, #0                   // line count
+    mov  x4, #0                    // start offset of the current line
+    mov  x5, #0                    // scan index
+parse_loop:
+    cmp  x5, x19
+    b.ge parse_done
+    ldrb w6, [x21, x5]
+    cmp  w6, #10                   // 0x0A = '\n'
+    b.ne parse_next
+    sub  x7, x5, x4                // length of line [x4, x5)
+    add  x8, x22, x20, lsl #4      // &lines[x20]
+    str  x4, [x8]                  // offset
+    str  x7, [x8, #8]              // length
+    add  x20, x20, #1
+    add  x4, x5, #1                // next line starts after the newline
+parse_next:
+    add  x5, x5, #1
+    b    parse_loop
+parse_done:
+    cmp  x4, x19
+    b.ge parse_end                 // ended with '\n' (or empty input)
+    sub  x7, x19, x4               // final line, not newline-terminated
+    add  x8, x22, x20, lsl #4
+    str  x4, [x8]
+    str  x7, [x8, #8]
+    add  x20, x20, #1
+parse_end:
+
+    // ---- bottom-up merge sort of the line table ----
+    mov  x24, x22                  // src = lines
+    adrp x23, tmpbuf
+    add  x23, x23, :lo12:tmpbuf
+    mov  x25, x23                  // dst = tmpbuf
+    mov  x26, #1                   // width = 1
+    cmp  x20, #2
+    b.lt sort_done                 // 0 or 1 line: already sorted
+sort_outer:
+    cmp  x26, x20
+    b.ge sort_done
+    bl   merge_pass                // merge src into dst
+    mov  x27, x24                  // swap src <-> dst
+    mov  x24, x25
+    mov  x25, x27
+    add  x26, x26, x26             // width *= 2
+    b    sort_outer
+sort_done:
+    // x24 = sorted table base, x20 = line count
+
+    // ---- assemble the output in outbuf: each line + '\n' ----
+    adrp x23, outbuf
+    add  x23, x23, :lo12:outbuf
+    mov  x27, #0                   // line index
+    mov  x28, #0                   // output length
+out_loop:
+    cmp  x27, x20
+    b.ge out_build_done
+    add  x10, x24, x27, lsl #4     // &entry
+    ldr  x11, [x10]                // offset
+    ldr  x12, [x10, #8]            // length
+    add  x11, x21, x11             // src = inbuf + offset
+    mov  x13, #0                   // byte index within the line
+out_copy:
+    cmp  x13, x12
+    b.ge out_copy_done
+    ldrb w14, [x11, x13]
+    strb w14, [x23, x28]
+    add  x28, x28, #1
+    add  x13, x13, #1
+    b    out_copy
+out_copy_done:
+    mov  w14, #10                  // append '\n'
+    strb w14, [x23, x28]
+    add  x28, x28, #1
+    add  x27, x27, #1
+    b    out_loop
+out_build_done:
+
+    // ---- write the whole output to stdout, then exit(0) ----
+    mov  x0, #1                    // fd 1 = stdout
+    mov  x1, x23                   // buf = outbuf
+    mov  x2, x28                   // count = output length
+    bl   write_all
+    mov  x0, #0                    // exit status 0
+    mov  x8, #93                   // exit
+    svc  #0
+    b    halt
+
+// ------------------------------------------------------------------
+// merge_pass: one bottom-up merge pass over the line table.
+//   in : x24 = src base, x25 = dst base, x26 = width, x20 = n
+//   out: dst[0..n) holds the merged runs
+//   clobbers x0-x16, x27-x29; preserves x19-x26
+// ------------------------------------------------------------------
+merge_pass:
+    str  x30, [sp, #-16]!
+    mov  x27, #0                   // i = 0
+mp_outer:
+    cmp  x27, x20
+    b.ge mp_done
+    add  x28, x27, x26             // mid = min(i + width, n)
+    cmp  x28, x20
+    csel x28, x28, x20, lo
+    add  x29, x27, x26, lsl #1     // end = min(i + 2*width, n)
+    cmp  x29, x20
+    csel x29, x29, x20, lo
+    mov  x10, x27                  // left index
+    mov  x11, x28                  // right index
+    mov  x12, x27                  // output index
+mp_merge:
+    cmp  x10, x28
+    b.eq mp_copy_right             // left run exhausted
+    cmp  x11, x29
+    b.eq mp_copy_left              // right run exhausted
+    add  x0, x24, x10, lsl #4      // &src[left]
+    add  x1, x24, x11, lsl #4      // &src[right]
+    bl   cmp_lines                 // w0 = 1 if left > right, else 0
+    cbnz w0, mp_take_right
+    add  x13, x24, x10, lsl #4     // take the left entry
+    add  x14, x25, x12, lsl #4
+    ldp  x15, x16, [x13]
+    stp  x15, x16, [x14]
+    add  x10, x10, #1
+    add  x12, x12, #1
+    b    mp_merge
+mp_take_right:
+    add  x13, x24, x11, lsl #4     // take the right entry
+    add  x14, x25, x12, lsl #4
+    ldp  x15, x16, [x13]
+    stp  x15, x16, [x14]
+    add  x11, x11, #1
+    add  x12, x12, #1
+    b    mp_merge
+mp_copy_left:
+    cmp  x10, x28
+    b.eq mp_next
+    add  x13, x24, x10, lsl #4
+    add  x14, x25, x12, lsl #4
+    ldp  x15, x16, [x13]
+    stp  x15, x16, [x14]
+    add  x10, x10, #1
+    add  x12, x12, #1
+    b    mp_copy_left
+mp_copy_right:
+    cmp  x11, x29
+    b.eq mp_next
+    add  x13, x24, x11, lsl #4
+    add  x14, x25, x12, lsl #4
+    ldp  x15, x16, [x13]
+    stp  x15, x16, [x14]
+    add  x11, x11, #1
+    add  x12, x12, #1
+    b    mp_copy_right
+mp_next:
+    add  x27, x27, x26, lsl #1     // i += 2 * width
+    b    mp_outer
+mp_done:
+    ldr  x30, [sp], #16
+    ret
+
+// ------------------------------------------------------------------
+// cmp_lines: unsigned byte-wise comparison of two lines.
+//   in : x0 = &entryA, x1 = &entryB  (entry = {u64 offset, u64 length})
+//   out: w0 = 1 if A > B, 0 if A <= B
+//   clobbers x0, x2-x9; preserves every other register (reads x21)
+// ------------------------------------------------------------------
+cmp_lines:
+    ldr  x2, [x0]                  // offset A
+    ldr  x3, [x0, #8]              // length A
+    ldr  x4, [x1]                  // offset B
+    ldr  x5, [x1, #8]              // length B
+    add  x2, x21, x2               // ptr A = inbuf + offset A
+    add  x4, x21, x4               // ptr B = inbuf + offset B
+    cmp  x3, x5
+    csel x7, x3, x5, lo            // x7 = min(length A, length B)
+    mov  x6, #0                    // byte index
+cl_loop:
+    cmp  x6, x7
+    b.ge cl_prefix                 // all shared bytes are equal
+    ldrb w8, [x2, x6]
+    ldrb w9, [x4, x6]
+    add  x6, x6, #1
+    cmp  w8, w9
+    b.eq cl_loop
+    b.lo cl_le                     // byte A < byte B  => A < B
+    mov  w0, #1                    // byte A > byte B  => A > B
+    ret
+cl_prefix:
+    cmp  x3, x5
+    b.hi cl_gt                     // length A > length B => A > B
+cl_le:
+    mov  w0, #0                    // A <= B (equal, or A is a prefix of B)
+    ret
+cl_gt:
+    mov  w0, #1
+    ret
+
+// ------------------------------------------------------------------
+// write_all: write x2 bytes from x1 to fd x0, looping on short writes.
+//   clobbers x0, x1, x2, x8, x9
+// ------------------------------------------------------------------
+write_all:
+    mov  x9, x0                    // remember the fd
+    cmp  x2, #0
+    b.eq wa_done
+wa_loop:
+    mov  x0, x9                    // fd
+    mov  x8, #64                   // write
+    svc  #0                        // x0 = bytes written
+    cmp  x0, #0
+    b.le wa_err
+    add  x1, x1, x0                // advance the buffer
+    sub  x2, x2, x0                // bytes remaining
+    cbnz x2, wa_loop
+wa_done:
+    ret
+wa_err:
+    mov  x0, #1
+    mov  x8, #93                   // exit
+    svc  #0
+    b    halt
+
+halt:
+    b    halt

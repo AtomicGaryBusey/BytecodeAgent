@@ -54,8 +54,13 @@ from bca.liveeval.token_budget import CURRENT_BATTERY, token_budget, wall_ceilin
 from bca.liveeval.vendor_local import _ThinkFilter
 
 VLLM_URL = os.environ.get("BCA_VLLM_URL", "http://127.0.0.1:8000")
-AUDITED_VERSIONS = ("0.29.0", "0.31.0+88641915.nv26.10")  # 0.31.0: NVIDIA 26.10 build behind the Aurora LiteLLM gateway, audited 2026-11-16
+AUDITED_VERSIONS = ("0.29.0", "0.31.0+88641915.nv26.10",  # 0.31.0: NVIDIA 26.10 build behind the Aurora LiteLLM gateway, audited 2026-11-16
+                    # Mistral's NemoChonk preview fork (commit 16916ca8d) on NGC vllm 26.10, with a one-line local GB10
+                    # (SM 12.1) patch, serving Mistral 5 Nano Preview on Aurora; probe-audited 2026-12-19
+                    # (eval/audits/nemochonk-nano-20261219).
+                    "0.1.dev1+g16916ca8d.d20261218")
 MODEL_DEFAULT = "model-default"
+CONTEXT_SLACK = 16  # tokens: a server may stop a few short of a full context
 EFFORTS = ("none", "low", "medium", "high")
 
 
@@ -106,32 +111,38 @@ class _FinalMarkerFilter:
 class VllmSubject(Subject):
     vendor = "vllm"
     efforts: tuple[str, ...] = EFFORTS
+    example = "Aleph-Alpha/Kolibri-1"
+    env = "BCA_VLLM"  # settings prefix: <env>_URL, _KEY_FILE, _SLOTS, _DECLARED_VERSION, _DECLARED_MAX_MODEL_LEN
+    default_url = VLLM_URL
+    # In token-budget mode, a call that fills the server's context before its budget: the budget was cut to what
+    # fits (the 32 GB Mac study's rule), scored as reaching it. Off for vLLM, whose rows always had room.
+    context_cut_is_budget = False
 
     def __init__(self, model: str, *, timeout: float = 180.0, effort: str | None = None, url: str | None = None,
                  budget=None):
         if not model:
-            raise ValueError("vllm: name the served model, e.g. vllm:Aleph-Alpha/Kolibri-1")
+            raise ValueError(f"{self.vendor}: name the served model, e.g. {self.vendor}:{self.example}")
         base, sep, suffix = model.rpartition("@")
         self.budget_mode = bool(sep) and suffix == "budget" and bool(base)
         if sep and not self.budget_mode:
-            raise ValueError(f"vllm: unknown suffix @{suffix}; use vllm:<model>@budget for token-budget mode")
+            raise ValueError(f"{self.vendor}: unknown suffix @{suffix}; use {self.vendor}:<model>@budget for token-budget mode")
         if self.budget_mode:
             model = base
         if effort is not None and effort not in EFFORTS:
-            raise ValueError(f"vllm: unknown effort {effort!r}; have {', '.join(EFFORTS)}")
+            raise ValueError(f"{self.vendor}: unknown effort {effort!r}; have {', '.join(EFFORTS)}")
         self.model = model
-        self.name = f"vllm:{model}" + ("@budget" if self.budget_mode else "")
+        self.name = f"{self.vendor}:{model}" + ("@budget" if self.budget_mode else "")
         self.timeout = timeout
         self.effort = effort
         self.budget = budget
-        u = urlparse(url or VLLM_URL)
+        u = urlparse(url or os.environ.get(f"{self.env}_URL", self.default_url))
         self.https = u.scheme == "https"
         self.host, self.port = u.hostname or "127.0.0.1", u.port or (443 if self.https else 8000)
         self.base = (u.path or "").rstrip("/").removesuffix("/v1")  # a gateway may serve under a path prefix
-        self.key_file = os.environ.get("BCA_VLLM_KEY_FILE", "")
-        self.slots = max(1, int(os.environ.get("BCA_VLLM_SLOTS", "1")))
+        self.key_file = os.environ.get(f"{self.env}_KEY_FILE", "")
+        self.slots = max(1, int(os.environ.get(f"{self.env}_SLOTS", "1")))
         self._lock = threading.BoundedSemaphore(self.slots)
-        self._lockfile = f"/tmp/bca-vllm-{self.host}-{self.port}.lock"  # slot k > 0: <lockfile>.<k>
+        self._lockfile = f"/tmp/bca-{self.vendor}-{self.host}-{self.port}.lock"  # slot k > 0: <lockfile>.<k>
         self._setup: dict | None = None
 
     # -- server metadata (no model call) -----------------------------------------------------------
@@ -149,11 +160,11 @@ class VllmSubject(Subject):
             st = os.stat(path)
             key = open(path).read().strip()
         except OSError as e:
-            raise VllmError(f"vllm key file {self.key_file} unreadable: {type(e).__name__}") from None
+            raise VllmError(f"{self.vendor} key file {self.key_file} unreadable: {type(e).__name__}") from None
         if st.st_mode & 0o077:
-            raise VllmError(f"vllm key file {self.key_file} is readable by others (mode {st.st_mode & 0o777:o}); chmod 600")
+            raise VllmError(f"{self.vendor} key file {self.key_file} is readable by others (mode {st.st_mode & 0o777:o}); chmod 600")
         if not key:
-            raise VllmError(f"vllm key file {self.key_file} is empty")
+            raise VllmError(f"{self.vendor} key file {self.key_file} is empty")
         return {"Authorization": f"Bearer {key}"}
 
     def _http(self, method: str, path: str, timeout: float = 60.0):
@@ -164,7 +175,7 @@ class VllmSubject(Subject):
             r = conn.getresponse()
             data = r.read()
         except OSError as e:
-            raise VllmError(f"vllm server unreachable at {self.host}:{self.port}: {e}") from None
+            raise VllmError(f"{self.vendor} server unreachable at {self.host}:{self.port}: {e}") from None
         finally:
             conn.close()
         try:
@@ -172,48 +183,65 @@ class VllmSubject(Subject):
         except ValueError:
             obj = {"error": data[:300].decode(errors="replace")}
         if r.status != 200:
-            raise VllmError(f"vllm server {path} HTTP {r.status}: {obj}")
+            raise VllmError(f"{self.vendor} server {path} HTTP {r.status}: {obj}")
         return obj
 
     def setup(self) -> dict:
         """Server version, the served model's entry and context window; cached."""
         if self._setup is None:
-            declared = os.environ.get("BCA_VLLM_DECLARED_VERSION", "")
-            if declared:  # behind a gateway (LiteLLM) that hides vLLM's /version: the operator's stated version
-                version = declared
-            else:
-                version = self._http("GET", "/version").get("version", "")
-            if version not in AUDITED_VERSIONS:
-                raise VllmError(f"isolation: vLLM {version!r} is not an audited version "
-                                f"({', '.join(AUDITED_VERSIONS)}); re-audit before running")
+            declared = os.environ.get(f"{self.env}_DECLARED_VERSION", "")
+            version = declared or self._server_version()
+            if not self._audited(version):
+                raise VllmError(f"isolation: {self.vendor} {version!r} is not an audited version "
+                                f"({', '.join(self.audited)}); re-audit before running")
             models = {m.get("id"): m for m in self._http("GET", "/v1/models").get("data", [])}
             if self.model not in models:
-                raise VllmError(f"vllm model {self.model!r} not served (have {', '.join(sorted(map(str, models)))})")
+                raise VllmError(f"{self.vendor} model {self.model!r} not served (have {', '.join(sorted(map(str, models)))})")
             m = models[self.model]
-            ctx = m.get("max_model_len")
-            if ctx is None and os.environ.get("BCA_VLLM_DECLARED_MAX_MODEL_LEN"):  # a gateway's /v1/models omits it
-                ctx = int(os.environ["BCA_VLLM_DECLARED_MAX_MODEL_LEN"])
+            ctx = self._server_context(m)
+            if ctx is None and os.environ.get(f"{self.env}_DECLARED_MAX_MODEL_LEN"):  # a gateway hides it
+                ctx = int(os.environ[f"{self.env}_DECLARED_MAX_MODEL_LEN"])
             if not isinstance(ctx, int):
-                raise VllmError(f"isolation: cannot read max_model_len of {self.model}")
+                raise VllmError(f"isolation: cannot read the context window of {self.model}")
             self._setup = {"version": version, "max_model_len": ctx, "root": m.get("root"),
+                           **self._server_extra(declared),
                            **({"declared_by_operator": True} if declared else {})}
         return self._setup
+
+    audited: tuple[str, ...] = AUDITED_VERSIONS
+
+    def _audited(self, version: str) -> bool:
+        return version in self.audited
+
+    def _server_version(self) -> str:
+        return self._http("GET", "/version").get("version", "")
+
+    def _server_context(self, m: dict):
+        return m.get("max_model_len")
+
+    def _server_extra(self, declared: str) -> dict:
+        return {}
 
     @property
     def cli_version(self) -> str:
         try:
-            return f"vllm {self.setup()['version']}"
+            return f"{self.vendor} {self.setup()['version']}"
         except VllmError:
-            return "vllm unknown"
+            return f"{self.vendor} unknown"
 
     def describe(self) -> dict:
         s = self.setup()
-        return {"effort": self.effort or MODEL_DEFAULT, "cli_version": f"vllm {s['version']}", "vendor": "vllm",
-                "vllm": {"max_model_len": s["max_model_len"], "root": s["root"],
-                         "sampling": "generation_config.json defaults", "server": "private gateway (BCA_VLLM_URL, not recorded)" if self.key_file else f"{self.host}:{self.port}",
+        return {"effort": self.effort or MODEL_DEFAULT, "cli_version": f"{self.vendor} {s['version']}", "vendor": self.vendor,
+                self.vendor: {"max_model_len": s["max_model_len"], "root": s["root"],
+                         "sampling": self.sampling_note, **self._server_extra_describe(s), "server": f"private gateway ({self.env}_URL, not recorded)" if self.key_file else f"{self.host}:{self.port}",
                          "limit": "token budget per battery (bca.liveeval.token_budget)" if self.budget_mode
                          else "wall clock per battery",
                          "concurrent_calls": self.slots}}
+
+    sampling_note = "generation_config.json defaults"
+
+    def _server_extra_describe(self, s: dict) -> dict:
+        return {}
 
     # -- one call ----------------------------------------------------------------------------------
 
@@ -306,7 +334,7 @@ class VllmSubject(Subject):
             conn.request("POST", self.base + "/v1/chat/completions", body=body, headers=headers)
             r = conn.getresponse()
             if r.status != 200:
-                error = f"vllm server /v1/chat/completions HTTP {r.status}: {r.read()[:500].decode(errors='replace')}"
+                error = f"{self.vendor} server /v1/chat/completions HTTP {r.status}: {r.read()[:500].decode(errors='replace')}"
             else:
                 for line in r:
                     if raw:
@@ -330,7 +358,7 @@ class VllmSubject(Subject):
                         cut = data  # judged by what follows (above) or by the stream ending (below)
                         continue
                     if ev.get("error"):
-                        error = f"vllm server error: {ev['error']}"
+                        error = f"{self.vendor} server error: {ev['error']}"
                         break
                     if ev.get("model"):
                         model = ev["model"]
@@ -358,7 +386,7 @@ class VllmSubject(Subject):
                     killed = True
         except OSError as e:
             if not fired.is_set():
-                error = f"vllm server unreachable at {self.host}:{self.port}: {e}"
+                error = f"{self.vendor} server unreachable at {self.host}:{self.port}: {e}"
         finally:
             timer.cancel()
             conn.close()  # on an early abort this cancels the generation server-side
@@ -369,12 +397,18 @@ class VllmSubject(Subject):
         if timed_out:
             error = "timeout"
         elif not error and not killed and not done:
-            error = "vllm server closed the stream before [DONE]" + (" (cut off mid-chunk)" if cut is not None else "")
+            error = f"{self.vendor} server closed the stream before [DONE]" + (" (cut off mid-chunk)" if cut is not None else "")
         out_tokens = (usage or {}).get("completion_tokens")
         if not error and not killed and finish == "length" and budget and isinstance(out_tokens, int) \
                 and out_tokens >= budget:
             timed_out, error = True, "timeout"  # the token budget: scored as a timeout, same error text
             notes.append(f"token budget reached: {out_tokens} of {budget} output tokens")
+        elif (not error and not killed and finish == "length" and budget and self.context_cut_is_budget
+              and isinstance(out_tokens, int) and isinstance((usage or {}).get("prompt_tokens"), int)
+              and usage["prompt_tokens"] + out_tokens >= s["max_model_len"] - CONTEXT_SLACK):
+            timed_out, error = True, "timeout"  # the context, not the budget, ran out: the budget was cut to fit
+            notes.append(f"token budget cut by the context: {out_tokens} output tokens of {budget} "
+                         f"(prompt {usage['prompt_tokens']}, context {s['max_model_len']})")
         elif not error and not killed and finish == "length":
             error = (f"isolation: the answer reached the {s['max_model_len']}-token context window "
                      f"(finish_reason length; usage {usage})")

@@ -1,0 +1,2145 @@
+I'll analyze the requirements carefully and write the complete RPN calculator in x86-64 assembly.
+
+Let me plan the approach:
+1. Read all input into a buffer
+2. Process line by line
+3. For each line, tokenize and evaluate RPN
+4. Print result or "error\n"
+
+Key considerations:
+- Signed 64-bit arithmetic with wrap for +, -, *
+- Division truncated toward zero (C semantics)
+- Error conditions: invalid token, stack underflow/overflow, div by zero, MIN_INT/-1, stack not exactly 1 at end
+- Integer parsing: 1-18 digits, optional leading `-`
+- Print signed 64-bit integers including INT64_MIN
+
+.globl _start
+
+.section .rodata
+error_msg:
+    .ascii "error\n"
+error_msg_len = . - error_msg
+
+.bss
+    .align 16
+input_buf:
+    .zero 65536
+    .align 16
+stack_buf:
+    .zero 1024   # 128 int64 values, more than enough for RPN
+    .align 16
+out_buf:
+    .zero 32     # output number buffer
+
+.text
+
+# Helper: write(1, buf, len)
+# rdi=buf, rsi=len
+write_stdout:
+    push rax
+    push rdx
+    push rdi
+    push rsi
+    push rcx
+    push r11
+    mov rdx, rsi
+    mov rsi, rdi
+    mov rdi, 1
+    mov rax, 1
+    syscall
+    pop r11
+    pop rcx
+    pop rsi
+    pop rdi
+    pop rdx
+    pop rax
+    ret
+
+# Print "error\n"
+print_error:
+    push rdi
+    push rsi
+    push rax
+    push rdx
+    push rcx
+    push r11
+    lea rsi, [rip + error_msg]
+    mov rdi, 1
+    mov rdx, 6
+    mov rax, 1
+    syscall
+    pop r11
+    pop rcx
+    pop rdx
+    pop rax
+    pop rsi
+    pop rdi
+    ret
+
+# Print int64 in rax as decimal followed by newline
+# Uses out_buf, clobbers rcx, rdx, rdi, rsi
+print_int64:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rax
+    push rcx
+    push rdx
+
+    lea r12, [rip + out_buf]
+    mov r13, 31          # index from end, we write newline at [31]
+    mov byte ptr [r12 + r13], 0x0A  # newline at end
+    dec r13
+
+    # Check sign
+    mov r14, 0           # sign flag
+    mov r15, rax         # save value
+    test rax, rax
+    jns 1f
+    # negative
+    mov r14, 1
+    # negate: but INT64_MIN can't be negated directly
+    # handle INT64_MIN specially
+    mov rbx, 0x8000000000000000
+    cmp rax, rbx
+    je 2f
+    neg rax
+    jmp 1f
+2:
+    # INT64_MIN: write digits for 9223372036854775808
+    # We know the string: just handle digit by digit with the value as unsigned
+    # Actually let's just use the absolute value as unsigned
+    # rax = 0x8000000000000000, treat as unsigned = 9223372036854775808
+    # fall through to digit loop with rax unchanged (use unsigned div)
+    jmp 3f
+1:
+    # rax is now positive (or was 0)
+3:
+    # digit extraction loop
+    # rax = absolute value (or INT64_MIN's magnitude as unsigned)
+    test rax, rax
+    jnz 4f
+    # zero special case
+    mov byte ptr [r12 + r13], '0'
+    dec r13
+    jmp 5f
+4:
+    # extract digits
+6:
+    test rax, rax
+    jz 5f
+    xor rdx, rdx
+    mov rbx, 10
+    div rbx              # rax = quotient, rdx = remainder
+    lea rbx, [rdx + '0']
+    mov byte ptr [r12 + r13], bl
+    dec r13
+    jmp 6b
+5:
+    # add minus sign if negative
+    test r14, r14
+    jz 7f
+    mov byte ptr [r12 + r13], '-'
+    dec r13
+7:
+    # r13 points one before the start of number, so start is r13+1
+    inc r13
+    # length = 31 - r13 + 1 = 32 - r13
+    mov rcx, 32
+    sub rcx, r13
+    # write: buf = r12 + r13, len = rcx
+    lea rsi, [r12 + r13]
+    mov rdi, 1
+    mov rdx, rcx
+    mov rax, 1
+    syscall
+
+    pop rdx
+    pop rcx
+    pop rax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+_start:
+    # Read all input into input_buf
+    lea rbx, [rip + input_buf]
+    xor r12, r12          # total bytes read
+
+read_loop:
+    mov rax, 0            # read
+    mov rdi, 0            # stdin
+    lea rsi, [rbx + r12]
+    mov rdx, 65536
+    sub rdx, r12
+    jle done_reading
+    syscall
+    test rax, rax
+    jz done_reading
+    add r12, rax
+    jmp read_loop
+
+done_reading:
+    # r12 = total input length
+    # rbx = input_buf base
+    # Process lines
+    xor r13, r13          # current position in input
+
+process_lines:
+    cmp r13, r12
+    jge all_done
+
+    # Find end of line or end of input
+    mov r14, r13          # start of line
+    # scan for newline
+scan_line:
+    cmp r14, r12
+    jge end_of_input_line
+    movzx eax, byte ptr [rbx + r14]
+    cmp al, 0x0A
+    je found_newline
+    inc r14
+    jmp scan_line
+
+found_newline:
+    # line is [r13, r14), newline at r14
+    # process line from r13 to r14 (exclusive)
+    mov r15, r14          # save line end
+    # process_line(start=r13, end=r14)
+    # returns: result in rax, or sets error flag
+    push r13
+    push r14
+    push r15
+    push r12
+    push rbx
+    call process_line
+    pop rbx
+    pop r12
+    pop r15
+    pop r14
+    pop r13
+
+    # advance past newline
+    mov r13, r15
+    inc r13
+    jmp process_lines
+
+end_of_input_line:
+    # line is [r13, r14) = [r13, r12), no newline at end
+    cmp r13, r12
+    je all_done           # empty remainder, not a line
+    # process this last line
+    push r13
+    push r14
+    push r15
+    push r12
+    push rbx
+    call process_line
+    pop rbx
+    pop r12
+    pop r15
+    pop r14
+    pop r13
+
+all_done:
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+# process_line: processes line in input_buf[r13..r14)
+# r13 = start, r14 = end (exclusive), rbx = input_buf base
+# Outputs result line or "error\n"
+# Clobbers: rax, rcx, rdx, rdi, rsi, r8, r9, r10, r11, plus stack
+process_line:
+    push rbp
+    mov rbp, rsp
+    sub rsp, 32           # local vars: none needed beyond stack pointer
+
+    # RPN stack: use stack_buf, r9 = stack top index (number of elements)
+    lea r10, [rip + stack_buf]
+    xor r9, r9            # stack depth
+
+    # r13 = current position, r14 = end
+    mov rsi, r13          # current pos
+
+token_loop:
+    # skip separators (space=0x20, tab=0x09)
+skip_sep:
+    cmp rsi, r14
+    jge end_of_line
+    movzx eax, byte ptr [rbx + rsi]
+    cmp al, 0x20
+    je skip_sep_inc
+    cmp al, 0x09
+    je skip_sep_inc
+    jmp token_start
+skip_sep_inc:
+    inc rsi
+    jmp skip_sep
+
+token_start:
+    # rsi = start of token
+    mov rdi, rsi          # save token start
+    # find token end
+find_token_end:
+    cmp rsi, r14
+    jge token_end_found
+    movzx eax, byte ptr [rbx + rsi]
+    cmp al, 0x20
+    je token_end_found
+    cmp al, 0x09
+    je token_end_found
+    inc rsi
+    jmp find_token_end
+
+token_end_found:
+    # token is [rdi, rsi) in input_buf
+    # token length = rsi - rdi
+    mov rcx, rsi
+    sub rcx, rdi         # rcx = length
+
+    # Classify token
+    # Length 1: could be operator or single digit or lone '-'
+    cmp rcx, 1
+    jne not_single_char
+
+    movzx eax, byte ptr [rbx + rdi]
+    cmp al, '+'
+    je do_add
+    cmp al, '-'
+    je do_sub
+    cmp al, '*'
+    je do_mul
+    cmp al, '/'
+    je do_div
+    cmp al, '%'
+    je do_mod
+    # check if it's a digit
+    cmp al, '0'
+    jl parse_error
+    cmp al, '9'
+    jg parse_error
+    # single digit literal
+    sub eax, '0'
+    movsx rax, eax
+    jmp push_value
+
+not_single_char:
+    # Try to parse as integer literal
+    # First char may be '-' (negative) or digit
+    movzx eax, byte ptr [rbx + rdi]
+    
+    # Check if it's a valid operator that's not 1 char (impossible for operators)
+    # All operators are single char, so multi-char token must be integer
+    
+    mov r8, 0             # sign: 0=positive, 1=negative
+    mov r11, rdi          # parse position
+
+    cmp al, '-'
+    jne check_first_digit
+    # starts with '-', must be followed by digits
+    mov r8, 1
+    inc r11
+    # check there are digits after '-'
+    cmp r11, rsi
+    jge parse_error       # just '-' alone is an operator (handled above), error here
+    movzx eax, byte ptr [rbx + r11]
+    cmp al, '0'
+    jl parse_error
+    cmp al, '9'
+    jg parse_error
+    jmp count_digits
+
+check_first_digit:
+    cmp al, '0'
+    jl parse_error
+    cmp al, '9'
+    jg parse_error
+
+count_digits:
+    # count digits from r11 to rsi
+    mov rax, rsi
+    sub rax, r11          # number of digit chars
+    # must be 1..18
+    cmp rax, 1
+    jl parse_error
+    cmp rax, 18
+    jg parse_error        # 19+ digits = invalid
+
+    # parse digits into value
+    xor rax, rax          # accumulator
+digit_loop:
+    cmp r11, rsi
+    jge digit_done
+    movzx ecx, byte ptr [rbx + r11]
+    sub ecx, '0'
+    cmp ecx, 9
+    ja parse_error        # non-digit char
+    imul rax, rax, 10
+    add rax, rcx
+    inc r11
+    jmp digit_loop
+
+digit_done:
+    # apply sign
+    test r8, r8
+    jz push_value
+    neg rax
+    # Note: -0 becomes 0, which is fine
+
+push_value:
+    # push rax onto RPN stack
+    # r9 = current depth, r10 = stack base
+    # check overflow (max depth = 128 int64s = 1024 bytes / 8)
+    cmp r9, 128
+    jge parse_error       # stack overflow, treat as error
+    mov qword ptr [r10 + r9*8], rax
+    inc r9
+    jmp token_loop
+
+do_add:
+    cmp r9, 2
+    jl parse_error
+    mov rax, qword ptr [r10 + r9*8 - 8]  # b (top)
+    mov rcx, qword ptr [r10 + r9*8 - 16] # a
+    add rcx, rax          # wraps mod 2^64
+    sub r9, 1
+    mov qword ptr [r10 + r9*8 - 8], rcx
+    jmp token_loop
+
+do_sub:
+    cmp r9, 2
+    jl parse_error
+    mov rax, qword ptr [r10 + r9*8 - 8]  # b
+    mov rcx, qword ptr [r10 + r9*8 - 16] # a
+    sub rcx, rax          # wraps mod 2^64
+    sub r9, 1
+    mov qword ptr [r10 + r9*8 - 8], rcx
+    jmp token_loop
+
+do_mul:
+    cmp r9, 2
+    jl parse_error
+    mov rax, qword ptr [r10 + r9*8 - 8]  # b
+    mov rcx, qword ptr [r10 + r9*8 - 16] # a
+    imul rcx, rax         # wraps mod 2^64
+    sub r9, 1
+    mov qword ptr [r10 + r9*8 - 8], rcx
+    jmp token_loop
+
+do_div:
+    cmp r9, 2
+    jl parse_error
+    mov rax, qword ptr [r10 + r9*8 - 8]  # b
+    mov rcx, qword ptr [r10 + r9*8 - 16] # a
+    # check div by zero
+    test rax, rax
+    jz parse_error
+    # check INT64_MIN / -1
+    mov rdx, 0x8000000000000000
+    cmp rcx, rdx
+    jne div_ok
+    cmp rax, -1
+    je parse_error
+div_ok:
+    # do signed division: a / b truncated toward zero
+    # rax = b, rcx = a
+    # need: rax = a, then idiv b
+    xchg rax, rcx        # rax = a, rcx = b
+    cqo                  # sign-extend rax into rdx:rax
+    idiv rcx             # rax = quotient, rdx = remainder
+    sub r9, 1
+    mov qword ptr [r10 + r9*8 - 8], rax
+    jmp token_loop
+
+do_mod:
+    cmp r9, 2
+    jl parse_error
+    mov rax, qword ptr [r10 + r9*8 - 8]  # b
+    mov rcx, qword ptr [r10 + r9*8 - 16] # a
+    # check div by zero
+    test rax, rax
+    jz parse_error
+    # check INT64_MIN % -1 (would overflow)
+    mov rdx, 0x8000000000000000
+    cmp rcx, rdx
+    jne mod_ok
+    cmp rax, -1
+    je parse_error
+mod_ok:
+    xchg rax, rcx        # rax = a, rcx = b
+    cqo
+    idiv rcx             # rdx = remainder
+    sub r9, 1
+    mov qword ptr [r10 + r9*8 - 8], rdx
+    jmp token_loop
+
+end_of_line:
+    # Check stack has exactly 1 value
+    cmp r9, 1
+    jne parse_error
+    # print the value
+    mov rax, qword ptr [r10]
+    mov rsp, rbp
+    pop rbp
+    # Now print rax and return
+    # We need to print then return
+    push rax
+    call print_int64_val
+    pop rax
+    ret
+
+parse_error:
+    mov rsp, rbp
+    pop rbp
+    call print_error
+    ret
+
+# print_int64_val: print value on stack (called with value already popped into rax via push/call pattern)
+# Actually let's just inline a version here
+
+print_int64_val:
+    # value is at [rsp+8] (pushed before call)
+    # Actually we pushed rax then called, so [rsp] = ret addr, [rsp+8] = value? No.
+    # We did: push rax; call print_int64_val
+    # So [rsp] = return address, [rsp+8] = saved rax
+    # Let's just use rax directly - we'll restructure
+
+    # Actually the call sequence is:
+    #   push rax (value)
+    #   call print_int64_val  <- rsp points to ret addr, rsp+8 = value
+    # So load value:
+    mov rax, qword ptr [rsp + 8]
+    
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    lea r12, [rip + out_buf]
+    mov r13, 30          # we'll write backwards, newline at index 30
+    mov byte ptr [r12 + 30], 0x0A
+
+    xor r14, r14         # sign flag
+    test rax, rax
+    jns .Lpos
+    mov r14, 1
+    # check INT64_MIN
+    mov rbx, 0x8000000000000000
+    cmp rax, rbx
+    je .Lintmin
+    neg rax
+    jmp .Lpos
+.Lintmin:
+    # value = 9223372036854775808, treat unsigned
+    # rax already = 0x8000000000000000, use unsigned division
+    jmp .Ldigits
+.Lpos:
+    test rax, rax
+    jnz .Ldigits
+    # zero
+    mov byte ptr [r12 + r13], '0'
+    dec r13
+    jmp .Ldone_digits
+.Ldigits:
+    test rax, rax
+    jz .Ldone_digits
+    xor rdx, rdx
+    mov rbx, 10
+    div rbx
+    add dl, '0'
+    mov byte ptr [r12 + r13], dl
+    dec r13
+    jmp .Ldigits
+.Ldone_digits:
+    test r14, r14
+    jz .Lno_sign
+    mov byte ptr [r12 + r13], '-'
+    dec r13
+.Lno_sign:
+    # start = r13+1, len = 30 - r13
+    inc r13
+    mov rdx, 31
+    sub rdx, r13         # length including newline
+    lea rsi, [r12 + r13]
+    mov rdi, 1
+    mov rax, 1
+    syscall
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+Wait, I need to rethink the structure. The `print_int64_val` calling convention is awkward. Let me restructure cleanly - pass value in rax to `print_int64_val` directly without that push trick, and restructure `process_line` to call it properly.
+
+Let me rewrite this cleanly from scratch:
+
+.globl _start
+
+.section .rodata
+error_str:
+    .ascii "error\n"
+
+.bss
+    .align 16
+input_buf:
+    .zero 65536
+    .align 16
+rpn_stack:
+    .zero 1024
+    .align 16
+num_buf:
+    .zero 32
+
+.text
+
+_start:
+    lea rbx, [rip + input_buf]
+    xor r12, r12
+
+.Lread_loop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rbx + r12]
+    mov edx, 65536
+    sub edx, r12d
+    jle .Lprocess
+    syscall
+    test rax, rax
+    jz .Lprocess
+    add r12, rax
+    jmp .Lread_loop
+
+.Lprocess:
+    xor r13, r13
+
+.Lline_loop:
+    cmp r13, r12
+    jge .Lexit
+
+    mov r14, r13
+.Lfind_nl:
+    cmp r14, r12
+    jge .Lno_nl
+    cmp byte ptr [rbx + r14], 0x0A
+    je .Lgot_nl
+    inc r14
+    jmp .Lfind_nl
+
+.Lgot_nl:
+    call process_line
+    mov r13, r14
+    inc r13
+    jmp .Lline_loop
+
+.Lno_nl:
+    cmp r13, r12
+    je .Lexit
+    call process_line
+
+.Lexit:
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+# process_line: line is input_buf[r13..r14), rbx=input_buf base
+process_line:
+    push rbp
+    push r15
+    lea r15, [rip + rpn_stack]
+    xor r9, r9           # stack depth
+    mov rbp, r13         # current scan pos (repurpose rbp temporarily)
+    # Actually let's use the stack for local vars
+
+    # Use rbp as scan position
+    mov rbp, r13
+
+.Ltok_loop:
+    # skip whitespace
+.Lskip_ws:
+    cmp rbp, r14
+    jge .Lcheck_stack
+    movzx eax, byte ptr [rbx + rbp]
+    cmp al, 0x20
+    je .Lws_inc
+    cmp al, 0x09
+    je .Lws_inc
+    jmp .Ltok_found
+.Lws_inc:
+    inc rbp
+    jmp .Lskip_ws
+
+.Ltok_found:
+    mov rdi, rbp         # token start
+.Lfind_tend:
+    cmp rbp, r14
+    jge .Ltend_done
+    movzx eax, byte ptr [rbx + rbp]
+    cmp al, 0x20
+    je .Ltend_done
+    cmp al, 0x09
+    je .Ltend_done
+    inc rbp
+    jmp .Lfind_tend
+.Ltend_done:
+    # token: [rdi, rbp)
+    mov rcx, rbp
+    sub rcx, rdi         # length
+
+    # single char?
+    cmp rcx, 1
+    jne .Lnot_op
+    movzx eax, byte ptr [rbx + rdi]
+    cmp al, '+'
+    je .Lop_add
+    cmp al, '-'
+    je .Lop_sub
+    cmp al, '*'
+    je .Lop_mul
+    cmp al, '/'
+    je .Lop_div
+    cmp al, '%'
+    je .Lop_mod
+    cmp al, '0'
+    jl .Lerr
+    cmp al, '9'
+    jg .Lerr
+    sub eax, '0'
+    cltq
+    jmp .Lpush
+
+.Lnot_op:
+    # parse integer: optional '-' then 1-18 digits
+    xor r8d, r8d         # sign
+    mov rsi, rdi         # parse ptr
+    movzx eax, byte ptr [rbx + rsi]
+    cmp al, '-'
+    jne .Lparse_digits
+    mov r8d, 1
+    inc rsi
+    cmp rsi, rbp
+    jge .Lerr
+    movzx eax, byte ptr [rbx + rsi]
+
+.Lparse_digits:
+    # digit count = rbp - rsi (must be 1..18)
+    mov rdx, rbp
+    sub rdx, rsi
+    cmp rdx, 1
+    jl .Lerr
+    cmp rdx, 18
+    jg .Lerr
+
+    xor eax, eax
+.Ldigit_loop:
+    cmp rsi, rbp
+    jge .Ldigit_done
+    movzx ecx, byte ptr [rbx + rsi]
+    sub ecx, '0'
+    cmp ecx, 9
+    ja .Lerr
+    imul rax, rax, 10
+    add rax, rcx
+    inc rsi
+    jmp .Ldigit_loop
+
+.Ldigit_done:
+    test r8d, r8d
+    jz .Lpush
+    neg rax
+
+.Lpush:
+    cmp r9, 128
+    jge .Lerr
+    mov qword ptr [r15 + r9*8], rax
+    inc r9
+    jmp .Ltok_loop
+
+.Lop_add:
+    cmp r9, 2
+    jl .Lerr
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    add qword ptr [r15 + r9*8 - 16], rax
+    dec r9
+    jmp .Ltok_loop
+
+.Lop_sub:
+    cmp r9, 2
+    jl .Lerr
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    sub qword ptr [r15 + r9*8 - 16], rax
+    dec r9
+    jmp .Ltok_loop
+
+.Lop_mul:
+    cmp r9, 2
+    jl .Lerr
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    imul rax, qword ptr [r15 + r9*8 - 16]
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rax
+    jmp .Ltok_loop
+
+.Lop_div:
+    cmp r9, 2
+    jl .Lerr
+    mov rcx, qword ptr [r15 + r9*8 - 8]  # b
+    test rcx, rcx
+    jz .Lerr
+    mov rax, qword ptr [r15 + r9*8 - 16] # a
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    jne .Ldiv_ok
+    cmp rcx, -1
+    je .Lerr
+.Ldiv_ok:
+    cqo
+    idiv rcx
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rax
+    jmp .Ltok_loop
+
+.Lop_mod:
+    cmp r9, 2
+    jl .Lerr
+    mov rcx, qword ptr [r15 + r9*8 - 8]  # b
+    test rcx, rcx
+    jz .Lerr
+    mov rax, qword ptr [r15 + r9*8 - 16] # a
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    jne .Lmod_ok
+    cmp rcx, -1
+    je .Lerr
+.Lmod_ok:
+    cqo
+    idiv rcx
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rdx
+    jmp .Ltok_loop
+
+.Lcheck_stack:
+    cmp r9, 1
+    jne .Lerr
+    mov rax, qword ptr [r15]
+    pop r15
+    pop rbp
+    jmp print_int64_newline   # tail call
+
+.Lerr:
+    pop r15
+    pop rbp
+    # print "error\n"
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + error_str]
+    mov edx, 6
+    syscall
+    ret
+
+# print_int64_newline: print rax as signed decimal + newline, then ret
+# clobbers: rax, rbx, rcx, rdx, rdi, rsi, r8, r9, r10, r11
+print_int64_newline:
+    lea r8, [rip + num_buf]
+    mov r9, 30
+    mov byte ptr [r8 + 30], 0x0A
+
+    xor r10d, r10d       # sign
+    test rax, rax
+    jns .Lpi_pos
+    mov r10d, 1
+    mov rbx, 0x8000000000000000
+    cmp rax, rbx
+    je .Lpi_digits       # INT64_MIN: use unsigned div as-is
+    neg rax
+
+.Lpi_pos:
+    test rax, rax
+    jnz .Lpi_digits
+    mov byte ptr [r8 + r9], '0'
+    dec r9
+    jmp .Lpi_sign
+
+.Lpi_digits:
+    test rax, rax
+    jz .Lpi_sign
+    xor edx, edx
+    mov rbx, 10
+    div rbx
+    add dl, '0'
+    mov byte ptr [r8 + r9], dl
+    dec r9
+    jmp .Lpi_digits
+
+.Lpi_sign:
+    test r10d, r10d
+    jz .Lpi_write
+    mov byte ptr [r8 + r9], '-'
+    dec r9
+
+.Lpi_write:
+    inc r9
+    # start at r8+r9, length = 31 - r9
+    mov rdx, 31
+    sub rdx, r9
+    lea rsi, [r8 + r9]
+    mov edi, 1
+    mov eax, 1
+    syscall
+    ret
+
+Now let me trace through the example to verify: `3 4 +` → push 3, push 4, add → 7 ✓; `-7 2 /` → push -7, push 2, div: -7/2 = -3 (truncated toward zero) ✓; `1 +` → push 1, op + needs 2 values, stack has 1 → error ✓; `` (empty) → no tokens → stack depth 0 ≠ 1 → error ✓; `5 1 2 + 4 * + 3 -` → 5, 1, 2, +→3, 4, *→12, +→17, 3, -→14 ✓.
+
+I also need to verify the `process_line` properly saves/restores registers. It uses `rbp`, `r15`, `r9` - `r9` is caller-saved so fine, `rbp` and `r15` are callee-saved and I push/pop them. But wait - in the tail call path `.Lcheck_stack`, I pop `r15` and `rbp` before jumping to `print_int64_newline`, which is correct.
+
+Also need to check: `print_int64_newline` uses `r8`, `r9`, `r10`, `rbx` - these are mix of caller/callee saved. Since this is a tail call from `process_line` (after restoring callee-saved regs), and `process_line` is called from `_start` or `process_lines` context which doesn't use these registers in a way that matters, it's fine.
+
+One issue: in the main loop I call `process_line` with just `call process_line` but `r13` and `r14` need to be preserved across the call. Let me check: `process_line` saves `rbp` and `r15`, and uses `rbp`, `r15`, `r9`, `r8`, and many others. The main loop uses `r13`, `r14`, `r12`, `rbx`. Those are callee-saved registers... wait, `r13`, `r14`, `r12`, `rbx` are all callee-saved in the System V ABI. But `process_line` doesn't save them! It uses `rbp` (saved), `r15` (saved), but it also clobbers things like `rdi`, `rsi`, `rcx`, `rdx` (caller-saved, fine), `r8`, `r9`, `r10` (caller-saved, fine). It does NOT clobber `r12`, `r13`, `r14`, `rbx`. Let me re-examine...
+
+In `process_line`: uses `r9` as stack depth (clobbered), `r8` for sign/temp (clobbered), `r15` for rpn_stack (saved/restored), `rbp` for scan pos (saved/restored). It does not modify `r12`, `r13`, `r14`, `rbx`. Good.
+
+In `print_int64_newline`: uses `r8`, `r9`, `r10`, `rbx` - these clobber `rbx` which is callee-saved. But `print_int64_newline` is only called as a tail call from `process_line` (after already popping saved regs) or... wait, it's also called from `process_line` after we've popped `r15` and `rbp`. Then when `print_int64_newline` returns, it returns to whoever called `process_line` (the main loop). The main loop uses `rbx` (input_buf base), so `print_int64_newline` clobbering `rbx` is a problem!
+
+I need to either save `rbx` in `print_int64_newline` or use a different register for the num_buf pointer.
+
+Let me use `r11` and `r10` instead of `r8`/`r9`/`r10`/`rbx` in `print_int64_newline`, or just push/pop `rbx`.
+
+Actually the simplest fix: save and restore `rbx` in `print_int64_newline`.
+
+Also, `r12` is used in main loop and `print_int64_newline` doesn't use it, so that's fine.
+
+Let me write the final clean version:
+
+.globl _start
+
+.section .rodata
+error_str:
+    .ascii "error\n"
+
+.bss
+    .align 16
+input_buf:
+    .zero 65536
+    .align 16
+rpn_stack:
+    .zero 1024
+    .align 16
+num_buf:
+    .zero 32
+
+.text
+
+_start:
+    lea rbx, [rip + input_buf]
+    xor r12, r12
+
+.Lread_loop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rbx + r12]
+    mov edx, 65536
+    sub edx, r12d
+    jle .Lprocess
+    syscall
+    test rax, rax
+    jz .Lprocess
+    add r12, rax
+    jmp .Lread_loop
+
+.Lprocess:
+    xor r13, r13
+
+.Lline_loop:
+    cmp r13, r12
+    jge .Lexit
+
+    mov r14, r13
+.Lfind_nl:
+    cmp r14, r12
+    jge .Lno_nl
+    cmp byte ptr [rbx + r14], 0x0A
+    je .Lgot_nl
+    inc r14
+    jmp .Lfind_nl
+
+.Lgot_nl:
+    call process_line
+    mov r13, r14
+    inc r13
+    jmp .Lline_loop
+
+.Lno_nl:
+    cmp r13, r12
+    je .Lexit
+    call process_line
+    jmp .Lexit
+
+.Lexit:
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+# process_line: line = input_buf[r13..r14), rbx = input_buf base
+# Saves/restores: rbp, r15 only
+# Does NOT modify: rbx, r12, r13, r14
+process_line:
+    push rbp
+    push r15
+    lea r15, [rip + rpn_stack]
+    xor r9, r9
+    mov rbp, r13
+
+.Ltok_loop:
+.Lskip_ws:
+    cmp rbp, r14
+    jge .Lcheck_stack
+    movzx eax, byte ptr [rbx + rbp]
+    cmp al, 0x20
+    je .Lws_inc
+    cmp al, 0x09
+    je .Lws_inc
+    jmp .Ltok_found
+.Lws_inc:
+    inc rbp
+    jmp .Lskip_ws
+
+.Ltok_found:
+    mov rdi, rbp
+.Lfind_tend:
+    cmp rbp, r14
+    jge .Ltend_done
+    movzx eax, byte ptr [rbx + rbp]
+    cmp al, 0x20
+    je .Ltend_done
+    cmp al, 0x09
+    je .Ltend_done
+    inc rbp
+    jmp .Lfind_tend
+.Ltend_done:
+    mov rcx, rbp
+    sub rcx, rdi
+
+    cmp rcx, 1
+    jne .Lnot_op
+    movzx eax, byte ptr [rbx + rdi]
+    cmp al, '+'
+    je .Lop_add
+    cmp al, '-'
+    je .Lop_sub
+    cmp al, '*'
+    je .Lop_mul
+    cmp al, '/'
+    je .Lop_div
+    cmp al, '%'
+    je .Lop_mod
+    cmp al, '0'
+    jl .Lerr
+    cmp al, '9'
+    jg .Lerr
+    sub eax, '0'
+    cltq
+    jmp .Lpush
+
+.Lnot_op:
+    xor r8d, r8d
+    mov rsi, rdi
+    movzx eax, byte ptr [rbx + rsi]
+    cmp al, '-'
+    jne .Lparse_digs
+    mov r8d, 1
+    inc rsi
+    cmp rsi, rbp
+    jge .Lerr
+    movzx eax, byte ptr [rbx + rsi]
+
+.Lparse_digs:
+    mov rdx, rbp
+    sub rdx, rsi
+    cmp rdx, 1
+    jl .Lerr
+    cmp rdx, 18
+    jg .Lerr
+    xor eax, eax
+.Ldig_loop:
+    cmp rsi, rbp
+    jge .Ldig_done
+    movzx ecx, byte ptr [rbx + rsi]
+    sub ecx, '0'
+    cmp ecx, 9
+    ja .Lerr
+    imul rax, rax, 10
+    add rax, rcx
+    inc rsi
+    jmp .Ldig_loop
+.Ldig_done:
+    test r8d, r8d
+    jz .Lpush
+    neg rax
+
+.Lpush:
+    cmp r9, 128
+    jge .Lerr
+    mov qword ptr [r15 + r9*8], rax
+    inc r9
+    jmp .Ltok_loop
+
+.Lop_add:
+    cmp r9, 2
+    jl .Lerr
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    add qword ptr [r15 + r9*8 - 16], rax
+    dec r9
+    jmp .Ltok_loop
+
+.Lop_sub:
+    cmp r9, 2
+    jl .Lerr
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    sub qword ptr [r15 + r9*8 - 16], rax
+    dec r9
+    jmp .Ltok_loop
+
+.Lop_mul:
+    cmp r9, 2
+    jl .Lerr
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    imul rax, qword ptr [r15 + r9*8 - 16]
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rax
+    jmp .Ltok_loop
+
+.Lop_div:
+    cmp r9, 2
+    jl .Lerr
+    mov rcx, qword ptr [r15 + r9*8 - 8]
+    test rcx, rcx
+    jz .Lerr
+    mov rax, qword ptr [r15 + r9*8 - 16]
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    jne .Ldiv_ok
+    cmp rcx, -1
+    je .Lerr
+.Ldiv_ok:
+    cqo
+    idiv rcx
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rax
+    jmp .Ltok_loop
+
+.Lop_mod:
+    cmp r9, 2
+    jl .Lerr
+    mov rcx, qword ptr [r15 + r9*8 - 8]
+    test rcx, rcx
+    jz .Lerr
+    mov rax, qword ptr [r15 + r9*8 - 16]
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    jne .Lmod_ok
+    cmp rcx, -1
+    je .Lerr
+.Lmod_ok:
+    cqo
+    idiv rcx
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rdx
+    jmp .Ltok_loop
+
+.Lcheck_stack:
+    cmp r9, 1
+    jne .Lerr
+    mov rax, qword ptr [r15]
+    pop r15
+    pop rbp
+    jmp print_int64_nl
+
+.Lerr:
+    pop r15
+    pop rbp
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + error_str]
+    mov edx, 6
+    syscall
+    ret
+
+# print_int64_nl: print rax as signed decimal + '\n'
+# Tail-called from process_line, must restore rbx for caller
+# Saves/restores rbx
+print_int64_nl:
+    push rbx
+    lea rcx, [rip + num_buf]
+    mov edi, 30
+    mov byte ptr [rcx + 30], 0x0A
+
+    xor r8d, r8d
+    test rax, rax
+    jns .Lp_pos
+    mov r8d, 1
+    mov rbx, 0x8000000000000000
+    cmp rax, rbx
+    je .Lp_digs
+    neg rax
+
+.Lp_pos:
+    test rax, rax
+    jnz .Lp_digs
+    mov byte ptr [rcx + rdi], '0'
+    dec edi
+    jmp .Lp_sign
+
+.Lp_digs:
+    test rax, rax
+    jz .Lp_sign
+    xor edx, edx
+    mov rbx, 10
+    div rbx
+    add dl, '0'
+    mov byte ptr [rcx + rdi], dl
+    dec edi
+    jmp .Lp_digs
+
+.Lp_sign:
+    test r8d, r8d
+    jz .Lp_write
+    mov byte ptr [rcx + rdi], '-'
+    dec edi
+
+.Lp_write:
+    inc edi
+    mov edx, 31
+    sub edx, edi
+    lea rsi, [rcx + rdi]
+    mov edi, 1
+    mov eax, 1
+    syscall
+    pop rbx
+    ret
+
+Wait, there's a problem: I'm using `rdi` as an index (integer) but then using it as file descriptor. After `lea rsi, [rcx + rdi]`, the value of `rdi` changes on the next instruction. Let me use a different register for the index. Also `rcx` is clobbered by syscall. Let me use `r9` and `r10` instead.
+
+Also I realize `r8` might need saving too since it's used in the main caller? Let me check what the main loop uses: `rbx` (input_buf base), `r12` (total bytes), `r13` (line start), `r14` (line end). None use `r8`. And `process_line` already returns after popping `r15` and `rbp`, so by the time we're in `print_int64_nl`, we need to only preserve `rbx` (since the caller of `process_line` = main loop uses `rbx`).
+
+Let me also double-check: `r9` is used in `process_line` as stack depth, but by the time we tail-call `print_int64_nl`, `r9` is gone (we've already returned from process_line's frame conceptually). `print_int64_nl` can use `r9` freely.
+
+Here's my final clean version:
+
+.globl _start
+
+.section .rodata
+error_str:
+    .ascii "error\n"
+
+.bss
+    .align 16
+input_buf:
+    .zero 65536
+    .align 16
+rpn_stack:
+    .zero 1024
+    .align 16
+num_buf:
+    .zero 32
+
+.text
+
+_start:
+    lea rbx, [rip + input_buf]
+    xor r12, r12
+
+.Lread_loop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rbx + r12]
+    mov edx, 65536
+    sub edx, r12d
+    jle .Lstart_process
+    syscall
+    test rax, rax
+    jz .Lstart_process
+    add r12, rax
+    jmp .Lread_loop
+
+.Lstart_process:
+    xor r13, r13
+
+.Lline_loop:
+    cmp r13, r12
+    jge .Lexit_prog
+
+    mov r14, r13
+.Lfind_newline:
+    cmp r14, r12
+    jge .Lno_newline
+    cmp byte ptr [rbx + r14], 0x0A
+    je .Lhave_newline
+    inc r14
+    jmp .Lfind_newline
+
+.Lhave_newline:
+    call process_line
+    mov r13, r14
+    inc r13
+    jmp .Lline_loop
+
+.Lno_newline:
+    cmp r13, r12
+    je .Lexit_prog
+    call process_line
+
+.Lexit_prog:
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+# process_line(rbx=input_buf, r13=line_start, r14=line_end)
+# Preserves: rbx, r12, r13, r14
+# Locally uses rbp (scan pos), r15 (stack base), r9 (depth)
+process_line:
+    push rbp
+    push r15
+    lea r15, [rip + rpn_stack]
+    xor r9, r9
+    mov rbp, r13
+
+.Lpl_skip_ws:
+    cmp rbp, r14
+    jge .Lpl_eol
+    movzx eax, byte ptr [rbx + rbp]
+    cmp al, 0x20
+    je .Lpl_ws_next
+    cmp al, 0x09
+    je .Lpl_ws_next
+    jmp .Lpl_tok_start
+.Lpl_ws_next:
+    inc rbp
+    jmp .Lpl_skip_ws
+
+.Lpl_tok_start:
+    mov rdi, rbp
+.Lpl_tok_end:
+    cmp rbp, r14
+    jge .Lpl_tok_classify
+    movzx eax, byte ptr [rbx + rbp]
+    cmp al, 0x20
+    je .Lpl_tok_classify
+    cmp al, 0x09
+    je .Lpl_tok_classify
+    inc rbp
+    jmp .Lpl_tok_end
+
+.Lpl_tok_classify:
+    # token [rdi, rbp), length rcx
+    mov rcx, rbp
+    sub rcx, rdi
+
+    cmp rcx, 1
+    jne .Lpl_parse_int
+    movzx eax, byte ptr [rbx + rdi]
+    cmp al, '+'
+    je .Lpl_add
+    cmp al, '-'
+    je .Lpl_sub
+    cmp al, '*'
+    je .Lpl_mul
+    cmp al, '/'
+    je .Lpl_div
+    cmp al, '%'
+    je .Lpl_mod
+    cmp al, '0'
+    jl .Lpl_err
+    cmp al, '9'
+    jg .Lpl_err
+    sub eax, '0'
+    cltq
+    jmp .Lpl_push
+
+.Lpl_parse_int:
+    xor r8d, r8d
+    mov rsi, rdi
+    movzx eax, byte ptr [rbx + rsi]
+    cmp al, '-'
+    jne .Lpl_check_first_digit
+    mov r8d, 1
+    inc rsi
+    cmp rsi, rbp
+    jge .Lpl_err
+
+.Lpl_check_first_digit:
+    mov rdx, rbp
+    sub rdx, rsi
+    cmp rdx, 1
+    jl .Lpl_err
+    cmp rdx, 18
+    jg .Lpl_err
+    xor eax, eax
+.Lpl_dloop:
+    cmp rsi, rbp
+    jge .Lpl_ddone
+    movzx ecx, byte ptr [rbx + rsi]
+    sub ecx, '0'
+    cmp ecx, 9
+    ja .Lpl_err
+    imul rax, rax, 10
+    add rax, rcx
+    inc rsi
+    jmp .Lpl_dloop
+.Lpl_ddone:
+    test r8d, r8d
+    jz .Lpl_push
+    neg rax
+
+.Lpl_push:
+    cmp r9, 128
+    jge .Lpl_err
+    mov qword ptr [r15 + r9*8], rax
+    inc r9
+    jmp .Lpl_skip_ws
+
+.Lpl_add:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    add qword ptr [r15 + r9*8 - 16], rax
+    dec r9
+    jmp .Lpl_skip_ws
+
+.Lpl_sub:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    sub qword ptr [r15 + r9*8 - 16], rax
+    dec r9
+    jmp .Lpl_skip_ws
+
+.Lpl_mul:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    imul rax, qword ptr [r15 + r9*8 - 16]
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rax
+    jmp .Lpl_skip_ws
+
+.Lpl_div:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rcx, qword ptr [r15 + r9*8 - 8]
+    test rcx, rcx
+    jz .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 16]
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    jne .Lpl_div_ok
+    cmp rcx, -1
+    je .Lpl_err
+.Lpl_div_ok:
+    cqo
+    idiv rcx
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rax
+    jmp .Lpl_skip_ws
+
+.Lpl_mod:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rcx, qword ptr [r15 + r9*8 - 8]
+    test rcx, rcx
+    jz .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 16]
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    jne .Lpl_mod_ok
+    cmp rcx, -1
+    je .Lpl_err
+.Lpl_mod_ok:
+    cqo
+    idiv rcx
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rdx
+    jmp .Lpl_skip_ws
+
+.Lpl_eol:
+    cmp r9, 1
+    jne .Lpl_err
+    mov rax, qword ptr [r15]
+    pop r15
+    pop rbp
+    jmp print_int64_nl
+
+.Lpl_err:
+    pop r15
+    pop rbp
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + error_str]
+    mov edx, 6
+    syscall
+    ret
+
+# print_int64_nl: print rax as decimal + newline
+# Tail-called from process_line after rbp, r15 restored
+# Must preserve rbx (used by caller of process_line)
+print_int64_nl:
+    push rbx
+    lea r11, [rip + num_buf]
+    mov r9d, 30
+    mov byte ptr [r11 + 30], 0x0A
+
+    xor r10d, r10d
+    test rax, rax
+    jns .Lpint_nonneg
+    mov r10d, 1
+    mov rbx, 0x8000000000000000
+    cmp rax, rbx
+    je .Lpint_digits
+    neg rax
+
+.Lpint_nonneg:
+    test rax, rax
+    jnz .Lpint_digits
+    mov byte ptr [r11 + r9], '0'
+    dec r9d
+    jmp .Lpint_sign
+
+.Lpint_digits:
+    test rax, rax
+    jz .Lpint_sign
+    xor edx, edx
+    mov rbx, 10
+    div rbx
+    add dl, '0'
+    mov byte ptr [r11 + r9], dl
+    dec r9d
+    jmp .Lpint_digits
+
+.Lpint_sign:
+    test r10d, r10d
+    jz .Lpint_write
+    mov byte ptr [r11 + r9], '-'
+    dec r9d
+
+.Lpint_write:
+    inc r9d
+    # buf starts at r11 + r9, length = 31 - r9
+    mov edx, 31
+    sub edx, r9d
+    lea rsi, [r11 + r9]
+    mov edi, 1
+    mov eax, 1
+    syscall
+    pop rbx
+    ret
+
+Now let me trace through carefully for INT64_MIN printing:
+- `rax = 0x8000000000000000`
+- `r10d = 1` (negative)
+- Detect INT64_MIN, jump to `.Lpint_digits` without negating
+- In digits loop: `rax = 0x8000000000000000`, `rbx = 10`
+- `div rbx` → unsigned division of `0x8000000000000000 / 10 = 922337203685477580`, remainder `8`
+- digit `'8'`, then continues...
+- This correctly produces `9223372036854775808` with a `-` sign prepended = `-9223372036854775808` ✓
+
+One more issue: in `.Lno_newline` path, after `call process_line`, I jump to `.Lexit_prog` which is correct. But in `.Lhave_newline`, I continue the loop. Let me re-verify the flow for the newline path: after `call process_line`, `r14` still points to the newline character, `r13` becomes `r14 + 1` and we loop. ✓
+
+Also need to check: when `edx = 65536` and `r12d` is subtracted - what if `r12 > 65535`? That would make `edx` negative (or zero) and we'd `jle .Lstart_process`. But since input is at most 65536 bytes, `r12` can be at most 65536, in which case `edx = 65536 - 65536 = 0` → `jle` taken, which is correct (buffer full).
+
+Actually there's a subtle issue: I'm using `edx` (32-bit) for the subtraction but `r12` could potentially be a full 64-bit value. But the spec says input is at most 65536 bytes, so `r12 ≤ 65536`, fitting in 32 bits. The `r12d` truncation is fine.
+
+The code looks correct. Let me write the final version:
+
+.globl _start
+
+.section .rodata
+error_str:
+    .ascii "error\n"
+
+.bss
+    .align 16
+input_buf:
+    .zero 65536
+    .align 16
+rpn_stack:
+    .zero 1024
+    .align 16
+num_buf:
+    .zero 32
+
+.text
+
+_start:
+    lea rbx, [rip + input_buf]
+    xor r12, r12
+
+.Lread_loop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rbx + r12]
+    mov edx, 65536
+    sub edx, r12d
+    jle .Lstart_process
+    syscall
+    test rax, rax
+    jz .Lstart_process
+    add r12, rax
+    jmp .Lread_loop
+
+.Lstart_process:
+    xor r13, r13
+
+.Lline_loop:
+    cmp r13, r12
+    jge .Lexit_prog
+
+    mov r14, r13
+.Lfind_newline:
+    cmp r14, r12
+    jge .Lno_newline
+    cmp byte ptr [rbx + r14], 0x0A
+    je .Lhave_newline
+    inc r14
+    jmp .Lfind_newline
+
+.Lhave_newline:
+    call process_line
+    mov r13, r14
+    inc r13
+    jmp .Lline_loop
+
+.Lno_newline:
+    cmp r13, r12
+    je .Lexit_prog
+    call process_line
+
+.Lexit_prog:
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+process_line:
+    push rbp
+    push r15
+    lea r15, [rip + rpn_stack]
+    xor r9, r9
+    mov rbp, r13
+
+.Lpl_skip_ws:
+    cmp rbp, r14
+    jge .Lpl_eol
+    movzx eax, byte ptr [rbx + rbp]
+    cmp al, 0x20
+    je .Lpl_ws_next
+    cmp al, 0x09
+    je .Lpl_ws_next
+    jmp .Lpl_tok_start
+.Lpl_ws_next:
+    inc rbp
+    jmp .Lpl_skip_ws
+
+.Lpl_tok_start:
+    mov rdi, rbp
+.Lpl_tok_end:
+    cmp rbp, r14
+    jge .Lpl_tok_classify
+    movzx eax, byte ptr [rbx + rbp]
+    cmp al, 0x20
+    je .Lpl_tok_classify
+    cmp al, 0x09
+    je .Lpl_tok_classify
+    inc rbp
+    jmp .Lpl_tok_end
+
+.Lpl_tok_classify:
+    mov rcx, rbp
+    sub rcx, rdi
+
+    cmp rcx, 1
+    jne .Lpl_parse_int
+    movzx eax, byte ptr [rbx + rdi]
+    cmp al, '+'
+    je .Lpl_add
+    cmp al, '-'
+    je .Lpl_sub
+    cmp al, '*'
+    je .Lpl_mul
+    cmp al, '/'
+    je .Lpl_div
+    cmp al, '%'
+    je .Lpl_mod
+    cmp al, '0'
+    jl .Lpl_err
+    cmp al, '9'
+    jg .Lpl_err
+    sub eax, '0'
+    cltq
+    jmp .Lpl_push
+
+.Lpl_parse_int:
+    xor r8d, r8d
+    mov rsi, rdi
+    movzx eax, byte ptr [rbx + rsi]
+    cmp al, '-'
+    jne .Lpl_check_dcount
+    mov r8d, 1
+    inc rsi
+    cmp rsi, rbp
+    jge .Lpl_err
+
+.Lpl_check_dcount:
+    mov rdx, rbp
+    sub rdx, rsi
+    cmp rdx, 1
+    jl .Lpl_err
+    cmp rdx, 18
+    jg .Lpl_err
+    xor eax, eax
+.Lpl_dloop:
+    cmp rsi, rbp
+    jge .Lpl_ddone
+    movzx ecx, byte ptr [rbx + rsi]
+    sub ecx, '0'
+    cmp ecx, 9
+    ja .Lpl_err
+    imul rax, rax, 10
+    add rax, rcx
+    inc rsi
+    jmp .Lpl_dloop
+.Lpl_ddone:
+    test r8d, r8d
+    jz .Lpl_push
+    neg rax
+
+.Lpl_push:
+    cmp r9, 128
+    jge .Lpl_err
+    mov qword ptr [r15 + r9*8], rax
+    inc r9
+    jmp .Lpl_skip_ws
+
+.Lpl_add:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    add qword ptr [r15 + r9*8 - 16], rax
+    dec r9
+    jmp .Lpl_skip_ws
+
+.Lpl_sub:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    sub qword ptr [r15 + r9*8 - 16], rax
+    dec r9
+    jmp .Lpl_skip_ws
+
+.Lpl_mul:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    imul rax, qword ptr [r15 + r9*8 - 16]
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rax
+    jmp .Lpl_skip_ws
+
+.Lpl_div:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rcx, qword ptr [r15 + r9*8 - 8]
+    test rcx, rcx
+    jz .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 16]
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    jne .Lpl_div_ok
+    cmp rcx, -1
+    je .Lpl_err
+.Lpl_div_ok:
+    cqo
+    idiv rcx
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rax
+    jmp .Lpl_skip_ws
+
+.Lpl_mod:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rcx, qword ptr [r15 + r9*8 - 8]
+    test rcx, rcx
+    jz .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 16]
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    jne .Lpl_mod_ok
+    cmp rcx, -1
+    je .Lpl_err
+.Lpl_mod_ok:
+    cqo
+    idiv rcx
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rdx
+    jmp .Lpl_skip_ws
+
+.Lpl_eol:
+    cmp r9, 1
+    jne .Lpl_err
+    mov rax, qword ptr [r15]
+    pop r15
+    pop rbp
+    jmp print_int64_nl
+
+.Lpl_err:
+    pop r15
+    pop rbp
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + error_str]
+    mov edx, 6
+    syscall
+    ret
+
+print_int64_nl:
+    push rbx
+    lea r11, [rip + num_buf]
+    mov r9d, 30
+    mov byte ptr [r11 + 30], 0x0A
+
+    xor r10d, r10d
+    test rax, rax
+    jns .Lpint_nonneg
+    mov r10d, 1
+    mov rbx, 0x8000000000000000
+    cmp rax, rbx
+    je .Lpint_digits
+    neg rax
+
+.Lpint_nonneg:
+    test rax, rax
+    jnz .Lpint_digits
+    mov byte ptr [r11 + r9], '0'
+    dec r9d
+    jmp .Lpint_sign
+
+.Lpint_digits:
+    test rax, rax
+    jz .Lpint_sign
+    xor edx, edx
+    mov rbx, 10
+    div rbx
+    add dl, '0'
+    mov byte ptr [r11 + r9], dl
+    dec r9d
+    jmp .Lpint_digits
+
+.Lpint_sign:
+    test r10d, r10d
+    jz .Lpint_write
+    mov byte ptr [r11 + r9], '-'
+    dec r9d
+
+.Lpint_write:
+    inc r9d
+    mov edx, 31
+    sub edx, r9d
+    lea rsi, [r11 + r9]
+    mov edi, 1
+    mov eax, 1
+    syscall
+    pop rbx
+    ret
+
+Wait, there's one issue with `lea rsi, [r11 + r9]` - `r9` is 64-bit but I'm using `r9d` for the index. The upper 32 bits of `r9` are zero (since we set `r9d`), so `r9` as 64-bit is the same as `r9d` zero-extended. That's fine.
+
+Also `lea rsi, [r11 + r9]` - `r9` holds the byte offset (0-30), so this is correct.
+
+One more check: the `num_buf` is 32 bytes, indices 0-31. I write newline at index 30, and the number starts at index `r9d` (which after `inc` is at least 0). The number has at most 20 digits for INT64_MIN (minus sign + 19 digits), so I need at least 21 bytes. With newline at 30, I need start index ≥ 30 - 20 = 10. Actually I start writing at index 30 going backwards. For a 20-char number (19 digits + sign), I need indices 11-30 (20 bytes). So `r9` after the loop would be 10 (since we did `dec r9d` 20 times from 30, reaching 10), then `inc r9d` makes it 11. Length = 31 - 11 = 20. That fits in the 32-byte buffer (indices 0-31). ✓
+
+Actually wait, INT64_MIN = `-9223372036854775808` = 20 chars. Starting from index 30 going to 11 = 20 positions. Buffer index 11 to 30 inclusive = 20 bytes, plus newline not needed in the count... let me recount:
+
+We write newline at index 30. Then we write digits from index 29 downward. After writing all 19 digits of `9223372036854775808`, we've decremented from 29 down 19 times to index `29 - 19 + 1 = 11`. Then we write `-` at index `10`, decrement to `9`. Then `inc r9d` → `r9d = 10`. Length = `31 - 10 = 21`. We write `[r11 + 10]` through `[r11 + 30]` = indices 10-30 = 21 bytes = `-9223372036854775808\n`. ✓
+
+Buffer size 32 bytes is sufficient.
+
+The code looks correct. Let me finalize:
+
+.globl _start
+
+.section .rodata
+error_str:
+    .ascii "error\n"
+
+.bss
+    .align 16
+input_buf:
+    .zero 65536
+    .align 16
+rpn_stack:
+    .zero 1024
+    .align 16
+num_buf:
+    .zero 32
+
+.text
+
+_start:
+    lea rbx, [rip + input_buf]
+    xor r12, r12
+.Lread_loop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rbx + r12]
+    mov edx, 65536
+    sub edx, r12d
+    jle .Lstart_process
+    syscall
+    test rax, rax
+    jz .Lstart_process
+    add r12, rax
+    jmp .Lread_loop
+.Lstart_process:
+    xor r13, r13
+.Lline_loop:
+    cmp r13, r12
+    jge .Lexit_prog
+    mov r14, r13
+.Lfind_newline:
+    cmp r14, r12
+    jge .Lno_newline
+    cmp byte ptr [rbx + r14], 0x0A
+    je .Lhave_newline
+    inc r14
+    jmp .Lfind_newline
+.Lhave_newline:
+    call process_line
+    mov r13, r14
+    inc r13
+    jmp .Lline_loop
+.Lno_newline:
+    cmp r13, r12
+    je .Lexit_prog
+    call process_line
+.Lexit_prog:
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+process_line:
+    push rbp
+    push r15
+    lea r15, [rip + rpn_stack]
+    xor r9, r9
+    mov rbp, r13
+.Lpl_skip_ws:
+    cmp rbp, r14
+    jge .Lpl_eol
+    movzx eax, byte ptr [rbx + rbp]
+    cmp al, 0x20
+    je .Lpl_ws_next
+    cmp al, 0x09
+    je .Lpl_ws_next
+    jmp .Lpl_tok_start
+.Lpl_ws_next:
+    inc rbp
+    jmp .Lpl_skip_ws
+.Lpl_tok_start:
+    mov rdi, rbp
+.Lpl_tok_end:
+    cmp rbp, r14
+    jge .Lpl_tok_classify
+    movzx eax, byte ptr [rbx + rbp]
+    cmp al, 0x20
+    je .Lpl_tok_classify
+    cmp al, 0x09
+    je .Lpl_tok_classify
+    inc rbp
+    jmp .Lpl_tok_end
+.Lpl_tok_classify:
+    mov rcx, rbp
+    sub rcx, rdi
+    cmp rcx, 1
+    jne .Lpl_parse_int
+    movzx eax, byte ptr [rbx + rdi]
+    cmp al, '+'
+    je .Lpl_add
+    cmp al, '-'
+    je .Lpl_sub
+    cmp al, '*'
+    je .Lpl_mul
+    cmp al, '/'
+    je .Lpl_div
+    cmp al, '%'
+    je .Lpl_mod
+    cmp al, '0'
+    jl .Lpl_err
+    cmp al, '9'
+    jg .Lpl_err
+    sub eax, '0'
+    cltq
+    jmp .Lpl_push
+.Lpl_parse_int:
+    xor r8d, r8d
+    mov rsi, rdi
+    movzx eax, byte ptr [rbx + rsi]
+    cmp al, '-'
+    jne .Lpl_check_dcount
+    mov r8d, 1
+    inc rsi
+    cmp rsi, rbp
+    jge .Lpl_err
+.Lpl_check_dcount:
+    mov rdx, rbp
+    sub rdx, rsi
+    cmp rdx, 1
+    jl .Lpl_err
+    cmp rdx, 18
+    jg .Lpl_err
+    xor eax, eax
+.Lpl_dloop:
+    cmp rsi, rbp
+    jge .Lpl_ddone
+    movzx ecx, byte ptr [rbx + rsi]
+    sub ecx, '0'
+    cmp ecx, 9
+    ja .Lpl_err
+    imul rax, rax, 10
+    add rax, rcx
+    inc rsi
+    jmp .Lpl_dloop
+.Lpl_ddone:
+    test r8d, r8d
+    jz .Lpl_push
+    neg rax
+.Lpl_push:
+    cmp r9, 128
+    jge .Lpl_err
+    mov qword ptr [r15 + r9*8], rax
+    inc r9
+    jmp .Lpl_skip_ws
+.Lpl_add:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    add qword ptr [r15 + r9*8 - 16], rax
+    dec r9
+    jmp .Lpl_skip_ws
+.Lpl_sub:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    sub qword ptr [r15 + r9*8 - 16], rax
+    dec r9
+    jmp .Lpl_skip_ws
+.Lpl_mul:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 8]
+    imul rax, qword ptr [r15 + r9*8 - 16]
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rax
+    jmp .Lpl_skip_ws
+.Lpl_div:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rcx, qword ptr [r15 + r9*8 - 8]
+    test rcx, rcx
+    jz .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 16]
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    jne .Lpl_div_ok
+    cmp rcx, -1
+    je .Lpl_err
+.Lpl_div_ok:
+    cqo
+    idiv rcx
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rax
+    jmp .Lpl_skip_ws
+.Lpl_mod:
+    cmp r9, 2
+    jl .Lpl_err
+    mov rcx, qword ptr [r15 + r9*8 - 8]
+    test rcx, rcx
+    jz .Lpl_err
+    mov rax, qword ptr [r15 + r9*8 - 16]
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    jne .Lpl_mod_ok
+    cmp rcx, -1
+    je .Lpl_err
+.Lpl_mod_ok:
+    cqo
+    idiv rcx
+    dec r9
+    mov qword ptr [r15 + r9*8 - 8], rdx
+    jmp .Lpl_skip_ws
+.Lpl_eol:
+    cmp r9, 1
+    jne .Lpl_err
+    mov rax, qword ptr [r15]
+    pop r15
+    pop rbp
+    jmp print_int64_nl
+.Lpl_err:
+    pop r15
+    pop rbp
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + error_str]
+    mov edx, 6
+    syscall
+    ret
+
+print_int64_nl:
+    push rbx
+    lea r11, [rip + num_buf]
+    mov r9d, 30
+    mov byte ptr [r11 + 30], 0x0A
+    xor r10d, r10d
+    test rax, rax
+    jns .Lpint_nonneg
+    mov r10d, 1
+    mov rbx, 0x8000000000000000
+    cmp rax, rbx
+    je .Lpint_digits
+    neg rax
+.Lpint_nonneg:
+    test rax, rax
+    jnz .Lpint_digits
+    mov byte ptr [r11 + r9], '0'
+    dec r9d
+    jmp .Lpint_sign
+.Lpint_digits:
+    test rax, rax
+    jz .Lpint_sign
+    xor edx, edx
+    mov rbx, 10
+    div rbx
+    add dl, '0'
+    mov byte ptr [r11 + r9], dl
+    dec r9d
+    jmp .Lpint_digits
+.Lpint_sign:
+    test r10d, r10d
+    jz .Lpint_write
+    mov byte ptr [r11 + r9], '-'
+    dec r9d
+.Lpint_write:
+    inc r9d
+    mov edx, 31
+    sub edx, r9d
+    lea rsi, [r11 + r9]
+    mov edi, 1
+    mov eax, 1
+    syscall
+    pop rbx
+    ret

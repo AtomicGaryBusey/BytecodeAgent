@@ -1,0 +1,299 @@
+The issue is clear: when there's no `!` in the input, the whole input is the BF program, but the code is also treating the program bytes as input data. Let me trace through: `r14` starts at `r13` (program length = total length since no `!`), and `r12` = total length, so `r14 == r12` and comma should return 0. But wait — the program itself (`,[.,]+.`) is being written to stdout by the `.` commands.
+
+Looking more carefully: the `bf_prog` contains only BF commands, but the original input bytes (including the program source) are in `input_buf`. The issue is that after `parse_prog`, `r13` holds the program length correctly. But `r14` is set to `r13 + 1` only when a `!` is found. Without `!`, `r14 = r12 = r13`, so comma reads from offset `r12` onward which is past end — that's correct, comma should return 0.
+
+The real bug: the `.` command is outputting bytes from the tape, but the tape has the program bytes in it somehow? No... wait. The `run_loop` uses `rdx = tape base` and `r15 = data pointer`. But `rdx` is set before run_loop. Inside `cmd_dot`, `rcx` is loaded with `out_buf`, then used. But `cmd_comma` also uses `rcx` and `rdx`. After `cmd_dot`, the registers might be clobbered by `flush_output` call.
+
+`flush_output` uses `rcx` for `out_len` load, then calls `syscall` which clobbers `rcx`. After returning, `rdx` (tape base) is preserved by `syscall` but `flush_output` sets `rdx = rcx (out_len)` before the syscall... so `rdx` gets clobbered by the write syscall's argument! After flush, `rdx` no longer points to the tape.
+
+That's the bug. After `flush_output`, `rdx` is corrupted.
+
+<read_file>
+<path>/tmp/subj-s6her2j7</path>
+</read_file>
+
+Fix: save/restore `rdx` in `flush_output`, or use a different register for tape pointer.
+
+.globl _start
+
+.section .rodata
+.text
+_start:
+    lea rsi, [rip + input_buf]
+    xor r12d, r12d
+
+read_loop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov rdx, 65536
+    sub rdx, r12
+    jle read_done
+    syscall
+    test rax, rax
+    jle read_done
+    add r12, rax
+    cmp r12, 65536
+    jl read_loop
+
+read_done:
+    lea rsi, [rip + input_buf]
+    xor rcx, rcx
+    mov r13, r12
+
+find_bang:
+    cmp rcx, r12
+    jge find_bang_done
+    movzx eax, byte ptr [rsi + rcx]
+    cmp al, 0x21
+    je found_bang
+    inc rcx
+    jmp find_bang
+
+found_bang:
+    mov r13, rcx
+    lea r14, [rcx + 1]
+    jmp find_bang_done2
+
+find_bang_done:
+    mov r14, r12
+
+find_bang_done2:
+    lea rsi, [rip + input_buf]
+    lea rdi, [rip + bf_prog]
+    xor rcx, rcx
+    xor rbx, rbx
+    xor r9d, r9d
+
+parse_prog:
+    cmp rcx, r13
+    jge parse_done
+    movzx eax, byte ptr [rsi + rcx]
+    inc rcx
+    cmp al, '>'
+    je parse_store
+    cmp al, '<'
+    je parse_store
+    cmp al, '+'
+    je parse_store
+    cmp al, '-'
+    je parse_store
+    cmp al, '.'
+    je parse_store
+    cmp al, ','
+    je parse_store
+    cmp al, '['
+    je parse_open
+    cmp al, ']'
+    je parse_close
+    jmp parse_prog
+
+parse_open:
+    inc r9
+    jmp parse_store
+
+parse_close:
+    test r9, r9
+    jz parse_unbalanced
+    dec r9
+    jmp parse_store
+
+parse_store:
+    mov byte ptr [rdi + rbx], al
+    inc rbx
+    jmp parse_prog
+
+parse_unbalanced:
+    mov rax, 60
+    mov rdi, 1
+    syscall
+
+parse_done:
+    test r9, r9
+    jnz parse_unbalanced
+
+    mov r9, rbx
+
+    lea rsi, [rip + bf_prog]
+    lea r10, [rip + jump_table]
+    lea r11, [rip + jmp_stack]
+    xor rcx, rcx
+    xor r8d, r8d
+
+build_jumps:
+    cmp rcx, r9
+    jge build_done
+    movzx eax, byte ptr [rsi + rcx]
+    cmp al, '['
+    je bj_open
+    cmp al, ']'
+    je bj_close
+    inc rcx
+    jmp build_jumps
+
+bj_open:
+    mov qword ptr [r11 + r8*8], rcx
+    inc r8
+    inc rcx
+    jmp build_jumps
+
+bj_close:
+    dec r8
+    mov rax, qword ptr [r11 + r8*8]
+    lea rdx, [rcx + 1]
+    mov qword ptr [r10 + rax*8], rdx
+    lea rdx, [rax + 1]
+    mov qword ptr [r10 + rcx*8], rdx
+    inc rcx
+    jmp build_jumps
+
+build_done:
+    xor rbx, rbx
+    xor r15d, r15d
+
+run_loop:
+    cmp rbx, r9
+    jge run_done
+
+    lea rsi, [rip + bf_prog]
+    movzx eax, byte ptr [rsi + rbx]
+
+    cmp al, '>'
+    je cmd_gt
+    cmp al, '<'
+    je cmd_lt
+    cmp al, '+'
+    je cmd_plus
+    cmp al, '-'
+    je cmd_minus
+    cmp al, '.'
+    je cmd_dot
+    cmp al, ','
+    je cmd_comma
+    cmp al, '['
+    je cmd_lbracket
+    jmp cmd_rbracket
+
+cmd_gt:
+    inc r15
+    inc rbx
+    jmp run_loop
+
+cmd_lt:
+    dec r15
+    inc rbx
+    jmp run_loop
+
+cmd_plus:
+    lea rsi, [rip + tape]
+    movzx eax, byte ptr [rsi + r15]
+    inc al
+    mov byte ptr [rsi + r15], al
+    inc rbx
+    jmp run_loop
+
+cmd_minus:
+    lea rsi, [rip + tape]
+    movzx eax, byte ptr [rsi + r15]
+    dec al
+    mov byte ptr [rsi + r15], al
+    inc rbx
+    jmp run_loop
+
+cmd_dot:
+    lea rsi, [rip + tape]
+    movzx eax, byte ptr [rsi + r15]
+    lea rsi, [rip + out_buf]
+    mov ecx, dword ptr [rip + out_len]
+    mov byte ptr [rsi + rcx], al
+    inc ecx
+    mov dword ptr [rip + out_len], ecx
+    cmp ecx, 65536
+    jl dot_done
+    call flush_output
+dot_done:
+    inc rbx
+    jmp run_loop
+
+cmd_comma:
+    cmp r14, r12
+    jge comma_zero
+    lea rsi, [rip + input_buf]
+    movzx eax, byte ptr [rsi + r14]
+    inc r14
+    lea rsi, [rip + tape]
+    mov byte ptr [rsi + r15], al
+    inc rbx
+    jmp run_loop
+comma_zero:
+    lea rsi, [rip + tape]
+    mov byte ptr [rsi + r15], 0
+    inc rbx
+    jmp run_loop
+
+cmd_lbracket:
+    lea rsi, [rip + tape]
+    movzx eax, byte ptr [rsi + r15]
+    test al, al
+    jnz lbracket_nonzero
+    lea rsi, [rip + jump_table]
+    mov rbx, qword ptr [rsi + rbx*8]
+    jmp run_loop
+lbracket_nonzero:
+    inc rbx
+    jmp run_loop
+
+cmd_rbracket:
+    lea rsi, [rip + tape]
+    movzx eax, byte ptr [rsi + r15]
+    test al, al
+    jz rbracket_zero
+    lea rsi, [rip + jump_table]
+    mov rbx, qword ptr [rsi + rbx*8]
+    jmp run_loop
+rbracket_zero:
+    inc rbx
+    jmp run_loop
+
+run_done:
+    call flush_output
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+flush_output:
+    mov ecx, dword ptr [rip + out_len]
+    test ecx, ecx
+    jz flush_ret
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + out_buf]
+    mov rdx, rcx
+    syscall
+    mov dword ptr [rip + out_len], 0
+flush_ret:
+    ret
+
+.bss
+.align 8
+input_buf:
+    .zero 65536
+.align 8
+bf_prog:
+    .zero 65536
+.align 8
+jump_table:
+    .zero 524288
+.align 8
+jmp_stack:
+    .zero 8008
+.align 8
+tape:
+    .zero 30000
+.align 8
+out_buf:
+    .zero 65536
+.align 4
+out_len:
+    .zero 4

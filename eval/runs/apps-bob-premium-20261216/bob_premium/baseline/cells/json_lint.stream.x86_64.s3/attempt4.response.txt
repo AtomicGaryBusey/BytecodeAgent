@@ -1,0 +1,703 @@
+.globl _start
+
+.section .rodata
+msg_ok:     .ascii "ok\n"
+msg_ok_len = . - msg_ok
+msg_err:    .ascii "error at "
+msg_err_len = . - msg_err
+msg_nl:     .ascii "\n"
+msg_nl_len = . - msg_nl
+
+.bss
+.align 16
+input_buf:  .zero 65536
+.align 8
+out_buf:    .zero 32
+.align 8
+# stack-based nesting, but we use the actual call stack for recursion
+# depth counter in a bss variable
+depth:      .zero 8
+# current position in input
+pos:        .zero 8
+# total bytes read
+input_len:  .zero 8
+
+.text
+
+_start:
+    # read all input into input_buf
+    mov rbx, 0          # bytes read so far
+read_loop:
+    mov rax, 0          # read
+    mov rdi, 0          # stdin
+    lea rsi, [rip + input_buf]
+    add rsi, rbx
+    mov rdx, 65536
+    sub rdx, rbx
+    syscall
+    test rax, rax
+    jz read_done
+    add rbx, rax
+    jmp read_loop
+read_done:
+    mov qword ptr [rip + input_len], rbx
+    mov qword ptr [rip + pos], 0
+    mov qword ptr [rip + depth], 0
+
+    # skip leading whitespace
+    call skip_ws
+
+    # parse value
+    call parse_value
+    test rax, rax
+    jz .start_error
+
+    # skip trailing whitespace
+    call skip_ws
+
+    # check we consumed everything
+    mov rax, qword ptr [rip + pos]
+    mov rbx, qword ptr [rip + input_len]
+    cmp rax, rbx
+    jne .start_trailing
+
+    # success
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_ok]
+    mov rdx, msg_ok_len
+    syscall
+    mov rax, 60
+    mov rdi, 0
+    syscall
+
+.start_trailing:
+    # error at current pos (extra bytes after value)
+    # pos already points to the offending byte
+    jmp print_error
+
+.start_error:
+    jmp print_error
+
+print_error:
+    # print "error at N\n" where N = pos
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_err]
+    mov rdx, msg_err_len
+    syscall
+
+    # convert pos to decimal
+    mov rax, qword ptr [rip + pos]
+    lea rdi, [rip + out_buf]
+    call uint64_to_dec
+    # rax = pointer to start, rdx = length
+    mov rsi, rax
+    mov rax, 1
+    mov rdi, 1
+    syscall
+
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + msg_nl]
+    mov rdx, msg_nl_len
+    syscall
+
+    mov rax, 60
+    mov rdi, 1
+    syscall
+
+# uint64_to_dec: rax = number, rdi = buffer (32 bytes)
+# returns rax = pointer to start of string, rdx = length
+uint64_to_dec:
+    push rbx
+    push rcx
+    push r8
+    mov rbx, rdi
+    # write digits from end
+    lea rcx, [rdi + 30]
+    mov byte ptr [rcx], 0
+    mov r8, rcx
+    # special case zero
+    test rax, rax
+    jnz .u2d_loop
+    dec rcx
+    mov byte ptr [rcx], 0x30
+    jmp .u2d_done
+.u2d_loop:
+    test rax, rax
+    jz .u2d_done
+    xor rdx, rdx
+    mov r9, 10
+    div r9
+    add dl, 0x30
+    dec rcx
+    mov byte ptr [rcx], dl
+    jmp .u2d_loop
+.u2d_done:
+    mov rax, rcx
+    mov rdx, r8
+    sub rdx, rcx
+    pop r8
+    pop rcx
+    pop rbx
+    ret
+
+# skip_ws: advances pos over whitespace bytes
+skip_ws:
+    push rbx
+    mov rbx, qword ptr [rip + pos]
+    mov rcx, qword ptr [rip + input_len]
+    lea rdx, [rip + input_buf]
+.sw_loop:
+    cmp rbx, rcx
+    jge .sw_done
+    movzx eax, byte ptr [rdx + rbx]
+    cmp al, 0x20
+    je .sw_next
+    cmp al, 0x09
+    je .sw_next
+    cmp al, 0x0A
+    je .sw_next
+    cmp al, 0x0D
+    je .sw_next
+    jmp .sw_done
+.sw_next:
+    inc rbx
+    jmp .sw_loop
+.sw_done:
+    mov qword ptr [rip + pos], rbx
+    pop rbx
+    ret
+
+# peek: returns current byte in al, or -1 (rax=-1) if at end
+peek:
+    mov rax, qword ptr [rip + pos]
+    mov rcx, qword ptr [rip + input_len]
+    cmp rax, rcx
+    jge .peek_eof
+    lea rdx, [rip + input_buf]
+    movzx eax, byte ptr [rdx + rax]
+    ret
+.peek_eof:
+    mov rax, -1
+    ret
+
+# advance: increment pos
+advance:
+    inc qword ptr [rip + pos]
+    ret
+
+# parse_value: returns rax=1 on success, rax=0 on error (pos=error location)
+parse_value:
+    push rbx
+    # check depth limit
+    mov rax, qword ptr [rip + depth]
+    cmp rax, 1000
+    jge .pv_error
+
+    call peek
+    cmp rax, -1
+    je .pv_error
+
+    cmp al, 0x7B    # {
+    je .pv_object
+    cmp al, 0x5B    # [
+    je .pv_array
+    cmp al, 0x22    # "
+    je .pv_string
+    cmp al, 0x2D    # -
+    je .pv_number
+    cmp al, 0x74    # t
+    je .pv_true
+    cmp al, 0x66    # f
+    je .pv_false
+    cmp al, 0x6E    # n
+    je .pv_null
+    # digit 1-9 or 0
+    cmp al, 0x30
+    je .pv_number
+    cmp al, 0x31
+    jl .pv_error
+    cmp al, 0x39
+    jle .pv_number
+    jmp .pv_error
+
+.pv_object:
+    call parse_object
+    jmp .pv_ret
+.pv_array:
+    call parse_array
+    jmp .pv_ret
+.pv_string:
+    call parse_string
+    jmp .pv_ret
+.pv_number:
+    call parse_number
+    jmp .pv_ret
+.pv_true:
+    call parse_true
+    jmp .pv_ret
+.pv_false:
+    call parse_false
+    jmp .pv_ret
+.pv_null:
+    call parse_null
+    jmp .pv_ret
+.pv_error:
+    xor rax, rax
+.pv_ret:
+    pop rbx
+    ret
+
+# parse_object: returns rax=1 success, rax=0 error
+parse_object:
+    push rbx
+    push r12
+    push r13
+
+    call peek
+    cmp al, 0x7B
+    jne .po_error
+    call advance
+
+    inc qword ptr [rip + depth]
+
+    call skip_ws
+    call peek
+    cmp al, 0x7D    # }
+    je .po_close
+
+    # parse first member
+    call parse_string
+    test rax, rax
+    jz .po_error_depth
+
+    call skip_ws
+    call peek
+    cmp al, 0x3A    # :
+    jne .po_error_depth
+    call advance
+
+    call skip_ws
+    call parse_value
+    test rax, rax
+    jz .po_error_depth
+
+.po_more:
+    call skip_ws
+    call peek
+    cmp al, 0x7D
+    je .po_close
+    cmp al, 0x2C    # ,
+    jne .po_error_depth
+    call advance
+
+    call skip_ws
+    call parse_string
+    test rax, rax
+    jz .po_error_depth
+
+    call skip_ws
+    call peek
+    cmp al, 0x3A
+    jne .po_error_depth
+    call advance
+
+    call skip_ws
+    call parse_value
+    test rax, rax
+    jz .po_error_depth
+    jmp .po_more
+
+.po_close:
+    call peek
+    cmp al, 0x7D
+    jne .po_error_depth
+    call advance
+    dec qword ptr [rip + depth]
+    mov rax, 1
+    jmp .po_ret
+
+.po_error_depth:
+    dec qword ptr [rip + depth]
+    xor rax, rax
+    jmp .po_ret
+
+.po_error:
+    xor rax, rax
+.po_ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# parse_array: returns rax=1 success, rax=0 error
+parse_array:
+    push rbx
+    push r12
+
+    call peek
+    cmp al, 0x5B
+    jne .pa_error
+    call advance
+
+    inc qword ptr [rip + depth]
+
+    call skip_ws
+    call peek
+    cmp al, 0x5D    # ]
+    je .pa_close
+
+    call parse_value
+    test rax, rax
+    jz .pa_error_depth
+
+.pa_more:
+    call skip_ws
+    call peek
+    cmp al, 0x5D
+    je .pa_close
+    cmp al, 0x2C    # ,
+    jne .pa_error_depth
+    call advance
+
+    call skip_ws
+    call parse_value
+    test rax, rax
+    jz .pa_error_depth
+    jmp .pa_more
+
+.pa_close:
+    call peek
+    cmp al, 0x5D
+    jne .pa_error_depth
+    call advance
+    dec qword ptr [rip + depth]
+    mov rax, 1
+    jmp .pa_ret
+
+.pa_error_depth:
+    dec qword ptr [rip + depth]
+    xor rax, rax
+    jmp .pa_ret
+
+.pa_error:
+    xor rax, rax
+.pa_ret:
+    pop r12
+    pop rbx
+    ret
+
+# parse_string: returns rax=1 success, rax=0 error
+parse_string:
+    push rbx
+
+    call peek
+    cmp al, 0x22
+    jne .ps_error
+    call advance
+
+.ps_loop:
+    call peek
+    cmp rax, -1
+    je .ps_error
+    cmp al, 0x22    # closing "
+    je .ps_close
+    cmp al, 0x5C    # backslash
+    je .ps_escape
+    # regular char: must be 0x20-0xFF except " and backslash
+    # check for control chars 0x00-0x1F
+    cmp al, 0x20
+    jb .ps_error
+    call advance
+    jmp .ps_loop
+
+.ps_close:
+    call advance
+    mov rax, 1
+    jmp .ps_ret
+
+.ps_escape:
+    call advance    # consume backslash
+    call peek
+    cmp rax, -1
+    je .ps_error
+    cmp al, 0x22    # "
+    je .ps_esc_ok
+    cmp al, 0x5C    # backslash
+    je .ps_esc_ok
+    cmp al, 0x2F    # /
+    je .ps_esc_ok
+    cmp al, 0x62    # b
+    je .ps_esc_ok
+    cmp al, 0x66    # f
+    je .ps_esc_ok
+    cmp al, 0x6E    # n
+    je .ps_esc_ok
+    cmp al, 0x72    # r
+    je .ps_esc_ok
+    cmp al, 0x74    # t
+    je .ps_esc_ok
+    cmp al, 0x75    # u
+    je .ps_esc_u
+    jmp .ps_error
+
+.ps_esc_ok:
+    call advance
+    jmp .ps_loop
+
+.ps_esc_u:
+    call advance    # consume 'u'
+    # need 4 hex digits
+    mov rbx, 4
+.ps_hex_loop:
+    test rbx, rbx
+    jz .ps_loop
+    call peek
+    cmp rax, -1
+    je .ps_error
+    call is_hex_digit
+    test rax, rax
+    jz .ps_error
+    call advance
+    dec rbx
+    jmp .ps_hex_loop
+
+.ps_error:
+    xor rax, rax
+.ps_ret:
+    pop rbx
+    ret
+
+# is_hex_digit: al = char, returns rax=1 if hex digit, 0 otherwise
+is_hex_digit:
+    cmp al, 0x30    # '0'
+    jb .ihd_no
+    cmp al, 0x39    # '9'
+    jle .ihd_yes
+    cmp al, 0x41    # 'A'
+    jb .ihd_no
+    cmp al, 0x46    # 'F'
+    jle .ihd_yes
+    cmp al, 0x61    # 'a'
+    jb .ihd_no
+    cmp al, 0x66    # 'f'
+    jle .ihd_yes
+.ihd_no:
+    xor rax, rax
+    ret
+.ihd_yes:
+    mov rax, 1
+    ret
+
+# parse_number: returns rax=1 success, rax=0 error
+parse_number:
+    push rbx
+
+    call peek
+    cmp al, 0x2D    # -
+    jne .pn_int
+    call advance
+
+.pn_int:
+    call peek
+    cmp rax, -1
+    je .pn_error
+    cmp al, 0x30    # 0
+    je .pn_zero
+    cmp al, 0x31
+    jb .pn_error
+    cmp al, 0x39
+    ja .pn_error
+    # digit 1-9, consume more digits
+    call advance
+.pn_digits:
+    call peek
+    cmp rax, -1
+    je .pn_frac_check_done
+    cmp al, 0x30
+    jb .pn_frac_check
+    cmp al, 0x39
+    ja .pn_frac_check
+    call advance
+    jmp .pn_digits
+
+.pn_zero:
+    call advance
+    jmp .pn_frac_check
+
+.pn_frac_check_done:
+    mov rax, 1
+    jmp .pn_ret
+
+.pn_frac_check:
+    call peek
+    cmp rax, -1
+    je .pn_ok
+    cmp al, 0x2E    # .
+    je .pn_frac
+    cmp al, 0x65    # e
+    je .pn_exp
+    cmp al, 0x45    # E
+    je .pn_exp
+    jmp .pn_ok
+
+.pn_frac:
+    call advance    # consume '.'
+    # must have at least one digit
+    call peek
+    cmp rax, -1
+    je .pn_error
+    cmp al, 0x30
+    jb .pn_error
+    cmp al, 0x39
+    ja .pn_error
+    call advance
+.pn_frac_digits:
+    call peek
+    cmp rax, -1
+    je .pn_ok
+    cmp al, 0x30
+    jb .pn_exp_check
+    cmp al, 0x39
+    ja .pn_exp_check
+    call advance
+    jmp .pn_frac_digits
+
+.pn_exp_check:
+    call peek
+    cmp rax, -1
+    je .pn_ok
+    cmp al, 0x65    # e
+    je .pn_exp
+    cmp al, 0x45    # E
+    je .pn_exp
+    jmp .pn_ok
+
+.pn_exp:
+    call advance    # consume e/E
+    call peek
+    cmp rax, -1
+    je .pn_error
+    cmp al, 0x2B    # +
+    je .pn_exp_sign
+    cmp al, 0x2D    # -
+    je .pn_exp_sign
+    jmp .pn_exp_digits_first
+
+.pn_exp_sign:
+    call advance
+.pn_exp_digits_first:
+    call peek
+    cmp rax, -1
+    je .pn_error
+    cmp al, 0x30
+    jb .pn_error
+    cmp al, 0x39
+    ja .pn_error
+    call advance
+.pn_exp_digits:
+    call peek
+    cmp rax, -1
+    je .pn_ok
+    cmp al, 0x30
+    jb .pn_ok
+    cmp al, 0x39
+    ja .pn_ok
+    call advance
+    jmp .pn_exp_digits
+
+.pn_ok:
+    mov rax, 1
+    jmp .pn_ret
+.pn_error:
+    xor rax, rax
+.pn_ret:
+    pop rbx
+    ret
+
+# parse_true: returns rax=1 on success, 0 on error
+parse_true:
+    push rbx
+    lea rbx, [rip + lit_true]
+    mov rcx, 4
+    call match_literal
+    pop rbx
+    ret
+
+# parse_false: returns rax=1 on success, 0 on error
+parse_false:
+    push rbx
+    lea rbx, [rip + lit_false]
+    mov rcx, 5
+    call match_literal
+    pop rbx
+    ret
+
+# parse_null: returns rax=1 on success, 0 on error
+parse_null:
+    push rbx
+    lea rbx, [rip + lit_null]
+    mov rcx, 4
+    call match_literal
+    pop rbx
+    ret
+
+# match_literal: rbx=pointer to expected bytes, rcx=length
+# advances pos if matches, returns rax=1 on success, 0 on error
+match_literal:
+    push r12
+    push r13
+    push r14
+    mov r12, rbx        # literal pointer
+    mov r13, rcx        # length
+    mov r14, 0          # index
+
+.ml_loop:
+    cmp r14, r13
+    jge .ml_ok
+    # peek at pos+r14
+    mov rax, qword ptr [rip + pos]
+    add rax, r14
+    mov rcx, qword ptr [rip + input_len]
+    cmp rax, rcx
+    jge .ml_error_at_end
+    lea rdx, [rip + input_buf]
+    movzx eax, byte ptr [rdx + rax]
+    movzx ecx, byte ptr [r12 + r14]
+    cmp al, cl
+    jne .ml_error
+    inc r14
+    jmp .ml_loop
+
+.ml_ok:
+    # advance pos by r13
+    add qword ptr [rip + pos], r13
+    mov rax, 1
+    jmp .ml_ret
+
+.ml_error_at_end:
+    # pos should be at end (all matched so far)
+    mov rax, qword ptr [rip + pos]
+    add rax, r14
+    mov qword ptr [rip + pos], rax
+    xor rax, rax
+    jmp .ml_ret
+
+.ml_error:
+    # set pos to pos+r14 (first mismatch)
+    mov rax, qword ptr [rip + pos]
+    add rax, r14
+    mov qword ptr [rip + pos], rax
+    xor rax, rax
+.ml_ret:
+    pop r14
+    pop r13
+    pop r12
+    ret
+
+.section .rodata
+lit_true:   .ascii "true"
+lit_false:  .ascii "false"
+lit_null:   .ascii "null"

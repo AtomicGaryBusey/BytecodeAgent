@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from model_names import NEW_NAMES, in_progress, is_local  # noqa: E402
 recs = {}
 for f in sorted(glob.glob("eval/runs/*/**/results.jsonl", recursive=True) + glob.glob("eval/runs/*/results.jsonl")):
-    if "/vibe_" in f or "/muse_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
+    if "/vibe_" in f or "/muse_" in f or "/bob_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
         continue
     if "smoke" in f or "untuned-trial" in f: continue  # the untuned Kolibri wall-clock trial is not reported
     if in_progress(f): continue  # a battery still running or paused: unreported until complete
@@ -21,6 +21,8 @@ for f in sorted(glob.glob("eval/runs/*/**/results.jsonl", recursive=True) + glob
             label = "local:" + (r.get("model") or subj[6:]) + ("" if think is None else "@think" if think else "@nothink")
         elif subj.startswith("vllm_"):  # vLLM-served open-weight models sit with the local ones
             label = "local:vllm:" + (r.get("model") or subj[5:])
+        elif subj.startswith("llamacpp_"):  # llama-server GGUF models (the 32 GB Mac study's own table)
+            label = "local:llamacpp:" + (r.get("model") or subj[9:])
         elif subj.startswith("claude-"): label = subj
         else: label = r.get("model") or subj
         bat = r.get("battery") or ("round2" if "round2" in rd else "round1")

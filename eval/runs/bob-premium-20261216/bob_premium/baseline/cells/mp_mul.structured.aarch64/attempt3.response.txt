@@ -1,0 +1,47 @@
+The tool doesn't support `adcs`. I need to handle the carry chain differently. Instead of using `adcs` for ripple carry, I'll restructure the inner loop to avoid needing `adcs` for the high limb addition.
+
+The approach: for each (i,j) pair, compute `lo, hi = a[i] * b[j]`, then add `lo` to `r[i+j]` tracking carry, then add `hi + carry` to `r[i+j+1]` using `adds`, and ripple any further carry. But without `adcs`, I need to handle the carry from `r[i+j+1] += hi` and propagate it manually using `adds`/`b.cs`.
+
+Let me think more carefully. Without `adcs`, I'll:
+1. `adds r[i+j], r[i+j], lo` → carry in flags
+2. For the carry: use `cset` to get the carry bit into a register
+3. `adds r[i+j+1], r[i+j+1], hi` 
+4. `adds r[i+j+1], r[i+j+1], carry_from_step1`
+5. Then ripple remaining carry upward
+
+But step 3+4 could themselves generate carries that need propagating. Let me use a carry variable held in a register throughout.
+
+Plan:
+- After `adds r[i+j], r[i+j], lo`: `cset carry, cs`
+- Compute `hi + carry` with `adds hi, hi, carry` → new carry in flags, new hi value  
+- `adds r[i+j+1], r[i+j+1], hi` → another carry
+- ripple that carry upward
+
+Actually simpler: accumulate carry as a register value:
+1. `adds r[i+j], r[i+j], lo` → `cset c1, cs`
+2. `adds r[i+j+1], r[i+j+1], hi` → `cset c2, cs`  
+3. `adds r[i+j+1], r[i+j+1], c1` → `cset c3, cs`
+4. `adds c2, c2, c3` → carry for ripple (c2 is 0 or 1 or 2... but hi+c1 overflow: hi≤2^64-1, c1≤1, so hi+c1≤2^64, meaning r[i+j+1]+hi can overflow, plus adding c1 to r[i+j+1] again could overflow too)
+
+Let me think again. The maximum value at any limb position after all additions is bounded. For schoolbook with 8×8 limbs, each position gets at most 8 products + carries. But the ripple approach is what I had before - just replace `adcs` with `adds`+explicit carry.
+
+The ripple carry loop: I had a carry register approach would be cleaner. Let me keep the ripple but use `adds r, r, xzr` doesn't work for carry... 
+
+The key insight: `adds dst, src, xzr` adds 0 and sets flags on the result - doesn't propagate carry. I need `cset` to materialize carry, then add it.
+
+For the ripple after adding `hi` to `r[i+j+1]`:
+
+```
+; carry flag set after storing r[i+j+1]
+ripple: b.cc done
+  x13 += 1
+  load r[x13] -> x14
+  adds x14, x14, #1    ; add 1 for carry
+  store x14 -> r[x13]
+  b ripple
+done:
+```
+
+This works! Adding 1 when carry is set, then checking if that caused another carry. This avoids `adcs` entirely.
+
+{"instructions":[{"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-96,"writeback":"pre"}}]},{"op":"mov","dst":"x29","src":["sp"]},{"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":16}}]},{"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":32}}]},{"op":"stp","src":["x23","x24",{"mem":{"base":"sp","disp":48}}]},{"op":"stp","src":["x25","x26",{"mem":{"base":"sp","disp":64}}]},{"op":"mov","dst":"x19","src":["x0"]},{"op":"mov","dst":"x20","src":["x1"]},{"op":"mov","dst":"x21","src":["x2"]},{"op":"mov","dst":"x22","src":["x3"]},{"op":"mov","dst":"x23","src":["x4"]},{"op":"add","dst":"x26","src":["x20","x22"]},{"op":"cbz","src":["x26"],"target":"done"},{"op":"mov","dst":"x24","src":["xzr"]},{"label":"zero_loop"},{"op":"cmp","src":["x24","x26"]},{"op":"b.ge","target":"mul_check"},{"op":"str","src":["xzr",{"mem":{"base":"x23","index":"x24","scale":8}}]},{"op":"add","dst":"x24","src":["x24",{"imm":1}]},{"op":"b","target":"zero_loop"},{"label":"mul_check"},{"op":"cbz","src":["x20"],"target":"find_sig"},{"op":"cbz","src":["x22"],"target":"find_sig"},{"op":"mov","dst":"x24","src":["xzr"]},{"label":"outer_loop"},{"op":"cmp","src":["x24","x20"]},{"op":"b.ge","target":"find_sig"},{"op":"ldr","dst":"x9","src":[{"mem":{"base":"x19","index":"x24","scale":8}}]},{"op":"mov","dst":"x25","src":["xzr"]},{"label":"inner_loop"},{"op":"cmp","src":["x25","x22"]},{"op":"b.ge","target":"inner_done"},{"op":"ldr","dst":"x10","src":[{"mem":{"base":"x21","index":"x25","scale":8}}]},{"op":"mul","dst":"x11","src":["x9","x10"]},{"op":"umulh","dst":"x12","src":["x9","x10"]},{"op":"add","dst":"x13","src":["x24","x25"]},{"op":"ldr","dst":"x14","src":[{"mem":{"base":"x23","index":"x13","scale":8}}]},{"op":"adds","dst":"x14","src":["x14","x11"]},{"op":"str","src":["x14",{"mem":{"base":"x23","index":"x13","scale":8}}]},{"op":"cset","dst":"x15","cond":"cs"},{"op":"add","dst":"x13","src":["x13",{"imm":1}]},{"op":"ldr","dst":"x14","src":[{"mem":{"base":"x23","index":"x13","scale":8}}]},{"op":"adds","dst":"x14","src":["x14","x12"]},{"op":"str","src":["x14",{"mem":{"base":"x23","index":"x13","scale":8}}]},{"op":"cset","dst":"x12","cond":"cs"},{"op":"adds","dst":"x14","src":["x14","x15"]},{"op":"str","src":["x14",{"mem":{"base":"x23","index":"x13","scale":8}}]},{"op":"cset","dst":"x15","cond":"cs"},{"op":"adds","dst":"x12","src":["x12","x15"]},{"label":"ripple_check"},{"op":"cbz","src":["x12"],"target":"ripple_done"},{"op":"add","dst":"x13","src":["x13",{"imm":1}]},{"op":"ldr","dst":"x14","src":[{"mem":{"base":"x23","index":"x13","scale":8}}]},{"op":"adds","dst":"x14","src":["x14","x12"]},{"op":"str","src":["x14",{"mem":{"base":"x23","index":"x13","scale":8}}]},{"op":"cset","dst":"x12","cond":"cs"},{"op":"b","target":"ripple_check"},{"label":"ripple_done"},{"op":"add","dst":"x25","src":["x25",{"imm":1}]},{"op":"b","target":"inner_loop"},{"label":"inner_done"},{"op":"add","dst":"x24","src":["x24",{"imm":1}]},{"op":"b","target":"outer_loop"},{"label":"find_sig"},{"op":"sub","dst":"x24","src":["x26",{"imm":1}]},{"label":"find_loop"},{"op":"cmp","src":["x24","xzr"]},{"op":"b.lt","target":"done"},{"op":"ldr","dst":"x9","src":[{"mem":{"base":"x23","index":"x24","scale":8}}]},{"op":"cbnz","src":["x9"],"target":"found"},{"op":"sub","dst":"x24","src":["x24",{"imm":1}]},{"op":"b","target":"find_loop"},{"label":"found"},{"op":"add","dst":"x0","src":["x24",{"imm":1}]},{"op":"b","target":"epilogue"},{"label":"done"},{"op":"mov","dst":"x0","src":["xzr"]},{"label":"epilogue"},{"op":"ldp","dst":["x25","x26"],"src":[{"mem":{"base":"sp","disp":64}}]},{"op":"ldp","dst":["x23","x24"],"src":[{"mem":{"base":"sp","disp":48}}]},{"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":32}}]},{"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16}}]},{"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":0,"writeback":"post"}}]},{"op":"ret"}]}

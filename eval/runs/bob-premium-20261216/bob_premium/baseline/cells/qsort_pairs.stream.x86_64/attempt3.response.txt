@@ -1,0 +1,215 @@
+Let me analyze the failure. The error is at `call qsort_pairs` with an invalid memory write, suggesting stack misalignment. Let me trace the stack:
+
+At entry: rsp is 8 mod 16.
+- push rbp: rsp -= 8 → 0 mod 16
+- push rbx: rsp -= 8 → 8 mod 16  
+- push r12: rsp -= 8 → 0 mod 16
+- push r13: rsp -= 8 → 8 mod 16
+- push r14: rsp -= 8 → 0 mod 16
+- push r15: rsp -= 8 → 8 mod 16
+- sub rsp, 8: rsp -= 8 → 0 mod 16
+
+So at the point of `call qsort_pairs`, rsp is 0 mod 16. The `call` pushes return address (8 bytes), making rsp 8 mod 16 at the callee entry. That's correct per ABI ("rsp is 8 mod 16 at entry").
+
+Wait, actually the ABI requires rsp to be **16-byte aligned at the call instruction** (before call pushes return address). So rsp must be 0 mod 16 at the call. That seems fine.
+
+The issue might be that `lea rdi, [rcx*8]; lea rdi, [r12 + rdi*2]` - rcx was recomputed as `r14+1` but r14 was set to rbx which is j. After the left recursion call, r14, r12, r13 should be preserved (they're callee-saved). But r14 was saved as the split point `j` before the recursive call... Let me check: r14 is callee-saved and we save/restore it, so after `call qsort_pairs` returns, r14 still holds j. That should be fine.
+
+Actually wait - I see the problem in the swap section: `mov r14, qword ptr [rdx]` and `mov r15, qword ptr [rdx + 8]` - but r14 and r15 are being used as temporaries for the swap AND as saved values. After the swap loop completes, r14 gets overwritten with `mov r14, rbx` (the split point j). That's fine since r15 is set to left_count after.
+
+Let me re-examine: the `lea rcx, [rax*8]` / `lea rcx, [r12 + rcx*2]` pattern - when rax=0, rcx=0, then rcx = r12+0 = r12. For rax=1: rcx=8, then rcx=r12+16. That's correct (record size=16).
+
+The real issue: `lea rdx, [rbx*8]; lea rdx, [r12 + rdx*2]` - when rbx=1 (n=2, j starts at 1): rdx=8, rdx=r12+16. That accesses record[1] which is at byte offset 16. For n=2, valid indices are 0 and 1, so offset 16 is valid (a[2] and a[3]). That should be fine.
+
+Let me reconsider. For n=2: after pivot selection, the median-of-3 picks mid=1. Then partition starts with i=0, j=1. The issue might be that after swapping, i gets incremented to 1 and j decremented to 0, so i>=j and we go to partition_done with rbx=0. Then left_count = 0+1 = 1, right_count = 2-1 = 1. Both <= 1, so we skip both and return. But the array might not be sorted!
+
+The Hoare partition problem: when all elements equal the pivot or when n=2 with pivot at index 1 (last), the partition might not work correctly.
+
+Let me rewrite with a cleaner Lomuto-style partition or a more careful Hoare partition. I'll use a 3-way partition to handle equal elements correctly.
+qsort_pairs:
+    push    rbp
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     r12, rdi
+    mov     r13, rsi
+    cmp     r13, 1
+    jle     .Lreturn
+    # pivot: median of first, middle, last
+    mov     r14, r13
+    shr     r14, 1
+    # r14 = mid index
+    # pointers: p0 = r12 (record 0), pm = r12+r14*16 (record mid), pl = r12+(n-1)*16 (record last)
+    lea     rax, [r14 + r14]
+    lea     rbp, [r12 + rax*8]       # pm = r12 + mid*16
+    mov     rax, r13
+    dec     rax
+    lea     rax, [rax + rax]
+    lea     rbx, [r12 + rax*8]       # pl = r12 + (n-1)*16
+    # sort (r12, rbp, rbx) so median ends up at rbp
+    # compare r12 and rbp
+    mov     rax, qword ptr [r12]
+    mov     rcx, qword ptr [rbp]
+    cmp     rax, rcx
+    jl      .Lp_01_ok
+    jg      .Lp_01_swap
+    mov     rax, qword ptr [r12 + 8]
+    mov     rcx, qword ptr [rbp + 8]
+    cmp     rax, rcx
+    jle     .Lp_01_ok
+.Lp_01_swap:
+    mov     rax, qword ptr [r12]
+    mov     rcx, qword ptr [r12 + 8]
+    mov     rdx, qword ptr [rbp]
+    mov     r8,  qword ptr [rbp + 8]
+    mov     qword ptr [r12],     rdx
+    mov     qword ptr [r12 + 8], r8
+    mov     qword ptr [rbp],     rax
+    mov     qword ptr [rbp + 8], rcx
+.Lp_01_ok:
+    # compare rbp and rbx
+    mov     rax, qword ptr [rbp]
+    mov     rcx, qword ptr [rbx]
+    cmp     rax, rcx
+    jl      .Lp_12_ok
+    jg      .Lp_12_swap
+    mov     rax, qword ptr [rbp + 8]
+    mov     rcx, qword ptr [rbx + 8]
+    cmp     rax, rcx
+    jle     .Lp_12_ok
+.Lp_12_swap:
+    mov     rax, qword ptr [rbp]
+    mov     rcx, qword ptr [rbp + 8]
+    mov     rdx, qword ptr [rbx]
+    mov     r8,  qword ptr [rbx + 8]
+    mov     qword ptr [rbp],     rdx
+    mov     qword ptr [rbp + 8], r8
+    mov     qword ptr [rbx],     rax
+    mov     qword ptr [rbx + 8], rcx
+.Lp_12_ok:
+    # compare r12 and rbp again
+    mov     rax, qword ptr [r12]
+    mov     rcx, qword ptr [rbp]
+    cmp     rax, rcx
+    jl      .Lp_01b_ok
+    jg      .Lp_01b_swap
+    mov     rax, qword ptr [r12 + 8]
+    mov     rcx, qword ptr [rbp + 8]
+    cmp     rax, rcx
+    jle     .Lp_01b_ok
+.Lp_01b_swap:
+    mov     rax, qword ptr [r12]
+    mov     rcx, qword ptr [r12 + 8]
+    mov     rdx, qword ptr [rbp]
+    mov     r8,  qword ptr [rbp + 8]
+    mov     qword ptr [r12],     rdx
+    mov     qword ptr [r12 + 8], r8
+    mov     qword ptr [rbp],     rax
+    mov     qword ptr [rbp + 8], rcx
+.Lp_01b_ok:
+    # pivot is now at rbp (record[mid])
+    # pivot key/value into r10/r11 (caller-saved, no calls during partition)
+    mov     r10, qword ptr [rbp]
+    mov     r11, qword ptr [rbp + 8]
+    # Lomuto-like partition: i scans from 0 to n-1
+    # lt = number of records strictly less than pivot (goes to [0..lt-1])
+    # gt = number of records strictly greater than pivot (goes to [n-gt..n-1])
+    # equal records go to middle
+    # Use Dutch National Flag (3-way partition)
+    # lo = index of first unprocessed, hi = index of last unprocessed
+    # lt = 0: everything in [0..lt-1] < pivot
+    # gt = n-1: everything in [gt+1..n-1] > pivot
+    # i = 0: current scan index
+    xor     rax, rax           # lt = 0
+    xor     rbp, rbp           # i = 0 (reuse rbp, we don't need mid pointer anymore)
+    mov     rbx, r13
+    dec     rbx                # gt = n-1
+.Ldnf_loop:
+    cmp     rbp, rbx
+    jg      .Ldnf_done
+    # compare record[i] with pivot
+    lea     rcx, [rbp + rbp]
+    lea     rcx, [r12 + rcx*8]   # ptr to record[i]
+    mov     rdx, qword ptr [rcx]       # key[i]
+    cmp     rdx, r10
+    jl      .Ldnf_less
+    jg      .Ldnf_greater
+    # equal key, compare value
+    mov     rdx, qword ptr [rcx + 8]
+    cmp     rdx, r11
+    jl      .Ldnf_less
+    jg      .Ldnf_greater
+    # equal: advance i
+    inc     rbp
+    jmp     .Ldnf_loop
+.Ldnf_less:
+    # swap record[i] with record[lt], lt++, i++
+    lea     rcx, [rbp + rbp]
+    lea     rcx, [r12 + rcx*8]        # record[i]
+    lea     rdx, [rax + rax]
+    lea     rdx, [r12 + rdx*8]        # record[lt]
+    mov     r8,  qword ptr [rcx]
+    mov     r9,  qword ptr [rcx + 8]
+    mov     r14, qword ptr [rdx]
+    mov     r15, qword ptr [rdx + 8]
+    mov     qword ptr [rcx],     r14
+    mov     qword ptr [rcx + 8], r15
+    mov     qword ptr [rdx],     r8
+    mov     qword ptr [rdx + 8], r9
+    inc     rax
+    inc     rbp
+    jmp     .Ldnf_loop
+.Ldnf_greater:
+    # swap record[i] with record[gt], gt--
+    lea     rcx, [rbp + rbp]
+    lea     rcx, [r12 + rcx*8]        # record[i]
+    lea     rdx, [rbx + rbx]
+    lea     rdx, [r12 + rdx*8]        # record[gt]
+    mov     r8,  qword ptr [rcx]
+    mov     r9,  qword ptr [rcx + 8]
+    mov     r14, qword ptr [rdx]
+    mov     r15, qword ptr [rdx + 8]
+    mov     qword ptr [rcx],     r14
+    mov     qword ptr [rcx + 8], r15
+    mov     qword ptr [rdx],     r8
+    mov     qword ptr [rdx + 8], r9
+    dec     rbx
+    # do NOT increment i, re-examine record[i]
+    jmp     .Ldnf_loop
+.Ldnf_done:
+    # left partition: [0..lt-1], count = rax (= lt)
+    # equal partition: [lt..gt], already sorted (all equal)
+    # right partition: [gt+1..n-1], count = r13-rbx-1 = r13-(gt+1)
+    # save lt in r14, gt+1 in r15
+    mov     r14, rax           # lt = left count
+    mov     r15, rbx
+    inc     r15                # r15 = gt+1 = start of right partition
+    # right count = r13 - r15
+    # recurse on left if lt > 1
+    cmp     r14, 1
+    jle     .Lskip_left
+    mov     rdi, r12
+    mov     rsi, r14
+    call    qsort_pairs
+.Lskip_left:
+    # recurse on right if right_count > 1
+    mov     rsi, r13
+    sub     rsi, r15           # right_count
+    cmp     rsi, 1
+    jle     .Lreturn
+    lea     rdi, [r15 + r15]
+    lea     rdi, [r12 + rdi*8]
+    call    qsort_pairs
+.Lreturn:
+    xor     eax, eax
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    pop     rbp
+    ret

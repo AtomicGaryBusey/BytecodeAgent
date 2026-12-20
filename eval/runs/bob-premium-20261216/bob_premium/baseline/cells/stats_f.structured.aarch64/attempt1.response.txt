@@ -1,0 +1,59 @@
+Looking at the specification:
+
+- `x0` = pointer to array `a`
+- `x1` = `n` (number of elements)
+- `x2` = pointer to function `f`
+- `x3` = pointer to `out`
+
+I need to:
+1. Save callee-saved registers and set up frame
+2. Loop: for each `a[i]`, call `f(a[i])`, track min/max/sum and count odds
+3. Store results to `out[0..2]`, return count
+
+Register allocation (callee-saved across calls):
+- `x19` = pointer to `a`
+- `x20` = `n` (count down or use index)
+- `x21` = pointer to `f`
+- `x22` = pointer to `out`
+- `x23` = current index `i`
+- `x24` = min
+- `x25` = max
+- `x26` = sum
+- `x27` = odd count
+- `x28` = `n` (original, for loop bound)
+
+For the first element, initialize min and max to `y[0]`, then loop from index 1 handling min/max/sum/odd. Actually simpler: initialize min=INT64_MAX, max=INT64_MIN, sum=0, count=0, loop all n elements.
+
+- `x24` = min (initialize to 0x7FFFFFFFFFFFFFFF)
+- `x25` = max (initialize to 0x8000000000000000)
+
+Let me construct the JSON:
+
+{"instructions":[{"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-64,"writeback":"pre"}}]},{"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":16}}]},{"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":32}}]},{"op":"stp","src":["x23","x24",{"mem":{"base":"sp","disp":48}}]},{"op":"add","dst":"x29","src":["sp",{"imm":0}]},{"op":"stp","src":["x25","x26",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},{"op":"stp","src":["x27","x28",{"mem":{"base":"sp","disp":-16,"writeback":"pre"}}]},{"op":"mov","dst":"x19","src":["x0"]},{"op":"mov","dst":"x20","src":["x1"]},{"op":"mov","dst":"x21","src":["x2"]},{"op":"mov","dst":"x22","src":["x3"]},{"op":"mov","dst":"x23","src":[{"imm":0}]},{"op":"movz","dst":"x24","src":[{"imm":65535,"lsl":48}]},{"op":"movk","dst":"x24","src":[{"imm":65535,"lsl":32}]},{"op":"movk","dst":"x24","src":[{"imm":65535,"lsl":16}]},{"op":"movk","dst":"x24","src":[{"imm":65534,"lsl":0}]},{"op":"movz","dst":"x25","src":[{"imm":32768,"lsl":48}]},{"op":"mov","dst":"x26","src":[{"imm":0}]},{"op":"mov","dst":"x27","src":[{"imm":0}]},{"label":"loop"},{"op":"cmp","src":["x23","x20"]},{"op":"b.ge","target":"done"},{"op":"ldr","dst":"x0","src":[{"mem":{"base":"x19","index":"x23","scale":8}}]},{"op":"blr","src":["x21"]},{"op":"cmp","src":["x0","x24"]},{"op":"csel","op":"csel","dst":"x24","src":["x0","x24"],"cond":"lt"},{"op":"cmp","src":["x0","x25"]},{"op":"csel","dst":"x25","src":["x0","x25"],"cond":"gt"},{"op":"add","dst":"x26","src":["x26","x0"]},{"op":"tst","src":["x0",{"imm":1}]},{"op":"csinc","dst":"x27","src":["x27","x27"],"cond":"eq"},{"op":"add","dst":"x23","src":["x23",{"imm":1}]},{"op":"b","target":"loop"},{"label":"done"},{"op":"str","src":["x24",{"mem":{"base":"x22","disp":0}}]},{"op":"str","src":["x25",{"mem":{"base":"x22","disp":8}}]},{"op":"str","src":["x26",{"mem":{"base":"x22","disp":16}}]},{"op":"mov","dst":"x0","src":["x27"]},{"op":"ldp","dst":["x27","x28"],"src":[{"mem":{"base":"sp","disp":0,"writeback":"post"}}]},{"op":"ldp","dst":["x25","x26"],"src":[{"mem":{"base":"sp","disp":16,"writeback":"post"}}]},{"op":"ldp","dst":["x23","x24"],"src":[{"mem":{"base":"sp","disp":48}}]},{"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":32}}]},{"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16}}]},{"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":0,"writeback":"post"}}]},{"op":"ret"}]}
+
+Wait, I'm making a mess of the stack layout. Let me redo this carefully with a clean, fixed frame.
+
+Frame: allocate 80 bytes total (sp aligned to 16).
+- `[sp+0]`: x29, x30
+- `[sp+16]`: x19, x20
+- `[sp+32]`: x21, x22
+- `[sp+48]`: x23, x24
+- `[sp+64]`: x25, x26
+- `[sp+80-16]`... need 96 bytes for x27 too. Let me use 96 bytes.
+- `[sp+80]`: x27, x28
+
+96 bytes total, 16-byte aligned.
+
+Also `tst` - I need to check if that's supported. The schema shows `tst` under "compare". Good.
+
+For `csel` with `lt` on signed comparison: after `cmp x0, x24`, `lt` means x0 < x24 (signed), so select x0.
+
+Let me also re-check: `movk` for INT64_MAX = 0x7FFFFFFFFFFFFFFF: movz x24, #0x7fff, lsl #48; movk x24, #0xffff, lsl #32; movk x24, #0xffff, lsl #16; movk x24, #0xffff. That gives 0x7FFFFFFFFFFFFFFF. ✓
+
+INT64_MIN = 0x8000000000000000: movz x25, #0x8000, lsl #48. ✓
+
+Now `csinc x27, x27, x27, eq` — when tst result is zero (even), condition eq is true, so result = x27+1... wait no. `csinc dst, src0, src1, cond`: if cond then src0 else src1+1. I want to increment when odd (ne after tst). So `csinc x27, x27, x27, ne` would give: if ne (odd) then x27 else x27+1 — that's wrong. I want: if odd (ne) then x27+1 else x27. That's `csinc x27, x27, x27, eq` — if eq (even) then x27 else x27+1. Yes that's correct!
+
+Let me emit this properly:
+
+{"instructions":[{"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-96,"writeback":"pre"}}]},{"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":16}}]},{"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":32}}]},{"op":"stp","src":["x23","x24",{"mem":{"base":"sp","disp":48}}]},{"op":"stp","src":["x25","x26",{"mem":{"base":"sp","disp":64}}]},{"op":"stp","src":["x27","x28",{"mem":{"base":"sp","disp":80}}]},{"op":"add","dst":"x29","src":["sp",{"imm":0}]},{"op":"mov","dst":"x19","src":["x0"]},{"op":"mov","dst":"x20","src":["x1"]},{"op":"mov","dst":"x21","src":["x2"]},{"op":"mov","dst":"x22","src":["x3"]},{"op":"mov","dst":"x23","src":[{"imm":0}]},{"op":"movz","dst":"x24","src":[{"imm":32767,"lsl":48}]},{"op":"movk","dst":"x24","src":[{"imm":65535,"lsl":32}]},{"op":"movk","dst":"x24","src":[{"imm":65535,"lsl":16}]},{"op":"movk","dst":"x24","src":[{"imm":65535}]},{"op":"movz","dst":"x25","src":[{"imm":32768,"lsl":48}]},{"op":"mov","dst":"x26","src":[{"imm":0}]},{"op":"mov","dst":"x27","src":[{"imm":0}]},{"label":"loop"},{"op":"cmp","src":["x23","x20"]},{"op":"b.ge","target":"done"},{"op":"ldr","dst":"x0","src":[{"mem":{"base":"x19","index":"x23","scale":8}}]},{"op":"blr","src":["x21"]},{"op":"cmp","src":["x0","x24"]},{"op":"csel","dst":"x24","src":["x0","x24"],"cond":"lt"},{"op":"cmp","src":["x0","x25"]},{"op":"csel","dst":"x25","src":["x0","x25"],"cond":"gt"},{"op":"add","dst":"x26","src":["x26","x0"]},{"op":"tst","src":["x0",{"imm":1}]},{"op":"csinc","dst":"x27","src":["x27","x27"],"cond":"eq"},{"op":"add","dst":"x23","src":["x23",{"imm":1}]},{"op":"b","target":"loop"},{"label":"done"},{"op":"str","src":["x24",{"mem":{"base":"x22","disp":0}}]},{"op":"str","src":["x25",{"mem":{"base":"x22","disp":8}}]},{"op":"str","src":["x26",{"mem":{"base":"x22","disp":16}}]},{"op":"mov","dst":"x0","src":["x27"]},{"op":"ldp","dst":["x27","x28"],"src":[{"mem":{"base":"sp","disp":80}}]},{"op":"ldp","dst":["x25","x26"],"src":[{"mem":{"base":"sp","disp":64}}]},{"op":"ldp","dst":["x23","x24"],"src":[{"mem":{"base":"sp","disp":48}}]},{"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":32}}]},{"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16}}]},{"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":0}}]},{"op":"add","dst":"sp","src":["sp",{"imm":96}]},{"op":"ret"}]}

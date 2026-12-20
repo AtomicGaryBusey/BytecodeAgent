@@ -136,8 +136,10 @@ _FATAL_RE = re.compile(
     r"(?:status|error|code|http)[\"':= ]{0,4}40[134]\b|\b40[134] (?:unauthorized|forbidden)|authenticat|unauthori[sz]ed|forbidden|invalid[ _-]?api[ _-]?key|x-api-key|not logged in|"
     r"/login|oauth token|not_found_error|permission_error|invalid model|model[^\n]{0,40}not (?:found|exist|available|"
     r"supported)|unknown model|no such model|credits? balance|"
+    r"invalid or expired api key|bob api key is required|license agreement is required|"  # IBM Bob Shell 2.1.0 (COBOL Agent, 2026-12-15)
+    r"budget exceeded|over your budget allowance|"  # Bob: the plan's Bobcoins are spent (COBOL Agent, seen live 2026-12-16)
     r"local server unreachable|not an audited version|"  # vendor_local: the Ollama server is down or changed
-    r"vllm server unreachable|vllm model [^\n]{0,80} not served|"  # vendor_vllm: likewise for the vLLM server
+    r"(?:vllm|llamacpp) server unreachable|(?:vllm|llamacpp) model [^\n]{0,80} not served|"  # vendor_vllm: likewise for the vLLM server
     r"^foundry: |^fireworks: |^cerebras: |^mistral: |^apple: |spend cap reached|fm is paused to protect this mac|"  # the Mac's governor says: do not retry  # vendor_foundry: Azure setup/auth errors; the per-deployment spend cap
     # a subscription's usage window is spent: retrying in minutes cannot help; resume the run later
     r"usage limit|hit your (?:weekly |daily )?limit|exceeded your current (?:token )?quota|exceeded_current_quota|"

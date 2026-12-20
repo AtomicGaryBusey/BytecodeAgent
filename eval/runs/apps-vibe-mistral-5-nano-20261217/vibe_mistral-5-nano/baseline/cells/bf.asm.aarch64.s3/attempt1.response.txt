@@ -1,0 +1,255 @@
+// bf: Brainfuck interpreter — AArch64 Linux, freestanding (no libc, no runtime).
+// stdin layout: <program bytes> '!' (0x21) <program input bytes>
+// If there is no '!', all of stdin is the program and its input is empty.
+//
+// Persistent register allocation:
+//   x18 = code base (compacted 1-byte opcodes)   x19 = input_buf base
+//   x20 = tape base                              x21 = fwdT base (halfwords)
+//   x22 = bwdT base (halfwords)                  x23 = total stdin length
+//   x24 = code length                            x25 = output buffer count
+//   x26 = input cursor (offset into input_buf)   x27 = data pointer
+//   x28 = program counter (index into code)      x30 = out_buf base
+// During bracket validation: x29 = depth, x30 = bstack base, x25 = n, x28 = scan index.
+// Opcodes: 0='>' 1='<' 2='+' 3='-' 4='.' 5=',' 6='[' 7=']'
+
+.text
+.globl _start
+_start:
+    adrp x19, input_buf
+    add  x19, x19, :lo12:input_buf
+    adrp x20, tape
+    add  x20, x20, :lo12:tape
+    adrp x21, fwdT
+    add  x21, x21, :lo12:fwdT
+    adrp x22, bwdT
+    add  x22, x22, :lo12:bwdT
+
+    // ---------- read all of stdin (at most 65536 bytes) ----------
+    movz x9, #1, lsl #16        // x9 = 65536
+    mov  x23, xzr               // total = 0
+read_loop:
+    cmp  x23, x9
+    b.hs read_done
+    mov  x0, xzr                // fd = 0
+    add  x1, x19, x23           // buf = input_buf + total
+    sub  x2, x9, x23            // count = 65536 - total
+    mov  x8, #63                // SYS_read
+    svc  #0
+    cmp  x0, #0
+    b.le read_done              // 0 = end of input (or error): stop
+    add  x23, x23, x0
+    b    read_loop
+read_done:
+
+    // ---------- split at the first '!' (33) ----------
+    mov  x24, x23               // proglen = total (default: no '!')
+    mov  x25, x23               // input_start = total (empty input)
+    mov  x26, xzr               // i = 0
+scan_bang:
+    cmp  x26, x23
+    b.hs scan_done
+    ldrb w9, [x19, x26]
+    cmp  w9, #33
+    b.eq found_bang
+    add  x26, x26, #1
+    b    scan_bang
+found_bang:
+    mov  x24, x26               // proglen = index of '!'
+    add  x25, x26, #1           // input_start = index + 1
+scan_done:
+    mov  x26, x25               // input cursor = input_start
+
+    // ---------- validate brackets and compile to compacted code ----------
+    adrp x18, code
+    add  x18, x18, :lo12:code
+    adrp x30, bstack
+    add  x30, x30, :lo12:bstack
+    mov  x29, xzr               // depth = 0
+    mov  x25, xzr               // n = 0 (compacted length)
+    mov  x28, xzr               // i = 0
+val_loop:
+    cmp  x28, x24
+    b.hs val_done
+    ldrb w9, [x19, x28]         // program byte (program starts at input_buf+0)
+    cmp  w9, #62                // '>'
+    b.eq v_right
+    cmp  w9, #60                // '<'
+    b.eq v_left
+    cmp  w9, #43                // '+'
+    b.eq v_plus
+    cmp  w9, #45                // '-'
+    b.eq v_minus
+    cmp  w9, #46                // '.'
+    b.eq v_dot
+    cmp  w9, #44                // ','
+    b.eq v_comma
+    cmp  w9, #91                // '['
+    b.eq v_open
+    cmp  w9, #93                // ']'
+    b.eq v_close
+    b    val_next               // comment byte: ignored
+v_right:
+    mov  w10, #0
+    b    v_emit
+v_left:
+    mov  w10, #1
+    b    v_emit
+v_plus:
+    mov  w10, #2
+    b    v_emit
+v_minus:
+    mov  w10, #3
+    b    v_emit
+v_dot:
+    mov  w10, #4
+    b    v_emit
+v_comma:
+    mov  w10, #5
+    b    v_emit
+v_emit:
+    strb w10, [x18, x25]        // code[n] = opcode
+    add  x25, x25, #1
+    b    val_next
+v_open:                         // '[': push its compacted index, emit 6
+    strh w25, [x30, x29, lsl #1]
+    add  x29, x29, #1
+    mov  w10, #6
+    strb w10, [x18, x25]
+    add  x25, x25, #1
+    b    val_next
+v_close:                        // ']': pop matching '[', link both directions
+    cbz  x29, bracket_error     // unmatched ']'
+    sub  x29, x29, #1
+    ldrh w11, [x30, x29, lsl #1]   // k = compacted index of matching '['
+    strh w25, [x21, x11, lsl #1]   // fwdT[k] = j (index of this ']')
+    strh w11, [x22, x25, lsl #1]   // bwdT[j] = k
+    mov  w10, #7
+    strb w10, [x18, x25]        // code[j] = 7
+    add  x25, x25, #1
+    b    val_next
+val_next:
+    add  x28, x28, #1
+    b    val_loop
+val_done:
+    cbnz x29, bracket_error     // unclosed '['
+    mov  x24, x25               // code length = n
+    mov  x25, xzr               // out_count = 0
+    mov  x27, xzr               // data pointer = 0
+    mov  x28, xzr               // pc = 0
+    adrp x30, out_buf
+    add  x30, x30, :lo12:out_buf
+
+    // ---------- execute the compacted program ----------
+run_loop:
+    cmp  x28, x24
+    b.hs run_done
+    ldrb w9, [x18, x28]         // opcode 0..7
+    tbz  w9, #2, d_lo           // 0..3
+    tbz  w9, #1, d_45           // 4,5
+    tbz  w9, #0, op_open        // 6
+    b    op_close               // 7
+d_45:
+    tbz  w9, #0, op_dot         // 4
+    b    op_comma               // 5
+d_lo:
+    tbz  w9, #1, d_01           // 0,1
+    tbz  w9, #0, op_plus        // 2
+    b    op_minus               // 3
+d_01:
+    tbz  w9, #0, op_right       // 0
+    b    op_left                // 1
+
+op_right:                       // '>'
+    add  x27, x27, #1
+    b    run_next
+op_left:                        // '<'
+    sub  x27, x27, #1
+    b    run_next
+op_plus:                        // '+'
+    add  x11, x20, x27
+    ldrb w12, [x11]
+    add  w12, w12, #1
+    strb w12, [x11]
+    b    run_next
+op_minus:                       // '-'
+    add  x11, x20, x27
+    ldrb w12, [x11]
+    sub  w12, w12, #1
+    strb w12, [x11]
+    b    run_next
+op_dot:                         // '.'
+    add  x11, x20, x27
+    ldrb w12, [x11]
+    add  x13, x30, x25
+    strb w12, [x13]             // out_buf[out_count] = cell
+    add  x25, x25, #1
+    cmp  x25, #4096
+    b.ne run_next
+    mov  x0, #1                 // write(1, out_buf, 4096)
+    mov  x1, x30
+    mov  x2, #4096
+    mov  x8, #64
+    svc  #0
+    mov  x25, xzr
+    b    run_next
+op_comma:                       // ','
+    cmp  x26, x23
+    b.hs op_comma_eof           // input exhausted -> store 0
+    ldrb w12, [x19, x26]
+    add  x26, x26, #1
+    b    op_comma_store
+op_comma_eof:
+    mov  w12, #0
+op_comma_store:
+    add  x11, x20, x27
+    strb w12, [x11]
+    b    run_next
+op_open:                        // '[': cell==0 -> jump past matching ']'
+    add  x11, x20, x27
+    ldrb w12, [x11]
+    cbnz w12, run_next
+    ldrh w12, [x21, x28, lsl #1]   // fwdT[pc] = j
+    add  x28, x12, #1
+    b    run_loop
+op_close:                       // ']': cell!=0 -> jump past matching '['
+    add  x11, x20, x27
+    ldrb w12, [x11]
+    cbz  w12, run_next
+    ldrh w12, [x22, x28, lsl #1]   // bwdT[pc] = k
+    add  x28, x12, #1
+    b    run_loop
+run_next:
+    add  x28, x28, #1
+    b    run_loop
+run_done:
+    cbz  x25, exit_zero         // flush remaining buffered output
+    mov  x0, #1
+    mov  x1, x30
+    mov  x2, x25
+    mov  x8, #64
+    svc  #0
+exit_zero:
+    mov  x0, xzr                // status 0
+    b    do_exit
+bracket_error:
+    mov  x0, #1                 // status 1, nothing printed
+do_exit:
+    mov  x8, #93                // SYS_exit
+    svc  #0
+1:  b 1b                        // safety net: never reached
+
+.bss
+.balign 8
+input_buf: .zero 65536          // all of standard input
+.balign 8
+tape:      .zero 30000          // 30000 byte cells, all zero
+.balign 8
+code:      .zero 65536          // compacted opcodes, one byte each
+.balign 8
+fwdT:      .zero 131072         // 65536 halfwords: '[' index -> matching ']'
+.balign 8
+bwdT:      .zero 131072         // 65536 halfwords: ']' index -> matching '['
+.balign 8
+bstack:    .zero 131072         // 65536 halfwords: bracket stack
+.balign 8
+out_buf:   .zero 4096           // buffered standard output

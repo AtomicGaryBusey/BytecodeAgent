@@ -1,0 +1,255 @@
+The bug is in the `have1` case. When encoding 1 byte, the second character should use `(byte0 & 3) << 4`, but the code re-reads from memory at `[rcx + r13 - 1]` after `r13` has already been incremented past byte0. Let me trace: after reading byte0 into `esi` and doing `inc r13d`, then checking `r12d - r13d < 0` (which means only 1 byte total), `r13` points one past byte0. So `[rcx + r13 - 1]` should correctly be byte0... wait, let me re-read.
+
+Actually the issue is different. In `have1`, the original byte0 is in `esi`. But by the time we get to `have1`, we've already done `shr esi, 2` to compute char0's index. Then for the second character we try to re-read from memory instead of using the saved original value.
+
+The fix: save byte0 before modifying `esi`, or recompute from memory correctly. Actually `[rcx + r13 - 1]` after `inc r13d` should be byte0... but wait, we did `shr esi, 2` to get char0, then in `have1` we try to get the original byte0 back from memory. That should work. Let me look more carefully.
+
+Oh! The first char in `have1`: we do `shr esi, 2` then lookup. But `esi` originally held byte0. After `shr esi, 2`, `esi = byte0 >> 2`. Then for char1 we load from `[rcx + r13 - 1]` which is byte0 again. `and esi, 3` then `shl esi, 4`. This looks correct.
+
+Wait - in `have1`, we fall through from the byte loading. At the `have1` label, `esi` = byte0, `r13d` has been incremented once. The code does `shr esi, 2` - correct for char0. Then for char1, loads byte0 again from memory. That's correct.
+
+The issue is `have1` is jumped to with `jl have1` when `r12d - r13d < 0`, i.e., after incrementing r13 for the second byte read attempt. So r13 = original_index + 2? No: we read byte0, inc r13, then check `r12 - r13 < 0`. If we have exactly 1 byte, r13 = original+1, and r12-r13 = -1 < 0, so jl have1. Correct. `[rcx + r13 - 1]` = byte0. Correct.
+
+So the bug must be that `have1` falls through from `have2`'s `jl have1`... no there's no such jump. Let me re-read the original code flow for `have2`: after reading byte1, `inc r13d`, check `r12 - r13 < 0`, `jl have2`. Wait - the code says `jl have2` not `jl have1`! So for 2 bytes we jump to `have2` correctly.
+
+Actually I need to just rewrite this cleanly, saving byte0 explicitly.
+
+.globl _start
+
+.section .rodata
+b64_table:
+    .ascii "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+.bss
+.align 16
+in_buf:
+    .zero 49152
+.align 16
+out_buf:
+    .zero 70000
+
+.text
+_start:
+    xor r12d, r12d
+
+read_loop:
+    mov eax, 0
+    mov edi, 0
+    lea rsi, [rip + in_buf]
+    add rsi, r12
+    mov edx, 49152
+    sub edx, r12d
+    syscall
+    test rax, rax
+    jle read_done
+    add r12d, eax
+    cmp r12d, 49152
+    jl read_loop
+
+read_done:
+    test r12d, r12d
+    jz exit_now
+
+    xor r13d, r13d
+    xor r14d, r14d
+    xor r15d, r15d
+
+    lea rbx, [rip + b64_table]
+    lea rcx, [rip + in_buf]
+    lea rdx, [rip + out_buf]
+
+encode_loop:
+    mov eax, r12d
+    sub eax, r13d
+    jle encode_done
+
+    movzx esi, byte ptr [rcx + r13]
+    inc r13d
+
+    mov eax, r12d
+    sub eax, r13d
+    jl have1
+
+    movzx edi, byte ptr [rcx + r13]
+    inc r13d
+
+    mov eax, r12d
+    sub eax, r13d
+    jl have2
+
+    movzx r8d, byte ptr [rcx + r13]
+    inc r13d
+
+    # 3 bytes: esi=b0, edi=b1, r8d=b2
+    mov eax, esi
+    shr eax, 2
+    movzx eax, byte ptr [rbx + rax]
+    mov byte ptr [rdx + r14], al
+    inc r14d
+    inc r15d
+    cmp r15d, 76
+    jl 1f
+    mov byte ptr [rdx + r14], 0x0A
+    inc r14d
+    xor r15d, r15d
+1:
+    mov eax, esi
+    and eax, 3
+    shl eax, 4
+    mov r9d, edi
+    shr r9d, 4
+    or eax, r9d
+    movzx eax, byte ptr [rbx + rax]
+    mov byte ptr [rdx + r14], al
+    inc r14d
+    inc r15d
+    cmp r15d, 76
+    jl 2f
+    mov byte ptr [rdx + r14], 0x0A
+    inc r14d
+    xor r15d, r15d
+2:
+    mov eax, edi
+    and eax, 0xF
+    shl eax, 2
+    mov r9d, r8d
+    shr r9d, 6
+    or eax, r9d
+    movzx eax, byte ptr [rbx + rax]
+    mov byte ptr [rdx + r14], al
+    inc r14d
+    inc r15d
+    cmp r15d, 76
+    jl 3f
+    mov byte ptr [rdx + r14], 0x0A
+    inc r14d
+    xor r15d, r15d
+3:
+    mov eax, r8d
+    and eax, 0x3F
+    movzx eax, byte ptr [rbx + rax]
+    mov byte ptr [rdx + r14], al
+    inc r14d
+    inc r15d
+    cmp r15d, 76
+    jl encode_loop
+    mov byte ptr [rdx + r14], 0x0A
+    inc r14d
+    xor r15d, r15d
+    jmp encode_loop
+
+have2:
+    # esi=b0, edi=b1
+    mov eax, esi
+    shr eax, 2
+    movzx eax, byte ptr [rbx + rax]
+    mov byte ptr [rdx + r14], al
+    inc r14d
+    inc r15d
+    cmp r15d, 76
+    jl 1f
+    mov byte ptr [rdx + r14], 0x0A
+    inc r14d
+    xor r15d, r15d
+1:
+    mov eax, esi
+    and eax, 3
+    shl eax, 4
+    mov r9d, edi
+    shr r9d, 4
+    or eax, r9d
+    movzx eax, byte ptr [rbx + rax]
+    mov byte ptr [rdx + r14], al
+    inc r14d
+    inc r15d
+    cmp r15d, 76
+    jl 2f
+    mov byte ptr [rdx + r14], 0x0A
+    inc r14d
+    xor r15d, r15d
+2:
+    mov eax, edi
+    and eax, 0xF
+    shl eax, 2
+    movzx eax, byte ptr [rbx + rax]
+    mov byte ptr [rdx + r14], al
+    inc r14d
+    inc r15d
+    cmp r15d, 76
+    jl 3f
+    mov byte ptr [rdx + r14], 0x0A
+    inc r14d
+    xor r15d, r15d
+3:
+    mov byte ptr [rdx + r14], 0x3D
+    inc r14d
+    inc r15d
+    cmp r15d, 76
+    jl encode_done
+    mov byte ptr [rdx + r14], 0x0A
+    inc r14d
+    xor r15d, r15d
+    jmp encode_done
+
+have1:
+    # esi=b0
+    mov eax, esi
+    shr eax, 2
+    movzx eax, byte ptr [rbx + rax]
+    mov byte ptr [rdx + r14], al
+    inc r14d
+    inc r15d
+    cmp r15d, 76
+    jl 1f
+    mov byte ptr [rdx + r14], 0x0A
+    inc r14d
+    xor r15d, r15d
+1:
+    mov eax, esi
+    and eax, 3
+    shl eax, 4
+    movzx eax, byte ptr [rbx + rax]
+    mov byte ptr [rdx + r14], al
+    inc r14d
+    inc r15d
+    cmp r15d, 76
+    jl 2f
+    mov byte ptr [rdx + r14], 0x0A
+    inc r14d
+    xor r15d, r15d
+2:
+    mov byte ptr [rdx + r14], 0x3D
+    inc r14d
+    inc r15d
+    cmp r15d, 76
+    jl 3f
+    mov byte ptr [rdx + r14], 0x0A
+    inc r14d
+    xor r15d, r15d
+3:
+    mov byte ptr [rdx + r14], 0x3D
+    inc r14d
+    inc r15d
+    cmp r15d, 76
+    jl encode_done
+    mov byte ptr [rdx + r14], 0x0A
+    inc r14d
+    xor r15d, r15d
+
+encode_done:
+    test r15d, r15d
+    jz write_output
+    mov byte ptr [rdx + r14], 0x0A
+    inc r14d
+
+write_output:
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + out_buf]
+    mov edx, r14d
+    syscall
+
+exit_now:
+    mov eax, 60
+    xor edi, edi
+    syscall

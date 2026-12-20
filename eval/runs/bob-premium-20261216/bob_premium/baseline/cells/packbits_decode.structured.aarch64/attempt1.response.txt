@@ -1,0 +1,107 @@
+Looking at the specification carefully:
+
+- `src` = x0, `n` = x1, `out` = x2, `cap` = x3
+- Returns `int64_t`: number of bytes written, -1 (cap overflow), or -2 (src underrun)
+
+Let me plan the register allocation:
+- x19 = src pointer (current position)
+- x20 = src end (src + n)
+- x21 = out pointer (current position)
+- x22 = out end (out + cap)
+- x23 = output bytes written count
+
+Algorithm:
+1. Compute src_end = src + n, out_end = out + cap
+2. Loop: if src_ptr >= src_end, done (return written count)
+3. Read header byte h (signed)
+4. If h == -128: continue (nop)
+5. If h >= 0: literal run, need h+1 more src bytes; check src_ptr + h + 1 <= src_end; copy h+1 bytes, checking cap each
+6. If h < 0 (and != -128): repeat run, need 1 more src byte; check src_ptr + 1 <= src_end; write byte (1-h) times, checking cap each
+
+For the cap check: if out_ptr >= out_end, write nothing more and return -1.
+
+Let me implement this carefully:
+
+{"instructions":[{"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-48,"writeback":"pre"}}]},{"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":16}}]},{"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":32}}]},{"op":"str","src":["x23",{"mem":{"base":"sp","disp":8}}]},{"op":"mov","dst":"x29","src":["sp"]},{"op":"mov","dst":"x19","src":["x0"],"comment":"x19 = src ptr"},{"op":"add","dst":"x20","src":["x0",{"reg":"x1","shift":"lsl","amount":0}],"comment":"x20 = src_end = src + n"},{"op":"mov","dst":"x21","src":["x2"],"comment":"x21 = out ptr"},{"op":"add","dst":"x22","src":["x2",{"reg":"x3","shift":"lsl","amount":0}],"comment":"x22 = out_end = out + cap"},{"op":"mov","dst":"x23","src":[{"imm":0}],"comment":"x23 = bytes written"},{"label":"loop_top"},{"op":"cmp","src":["x19","x20"]},{"op":"b.ge","target":"done"},{"op":"ldrb","dst":"w9","src":[{"mem":{"base":"x19","disp":0,"writeback":"post"}}],"comment":"w9 = header byte (unsigned load)"},{"op":"sxtb","dst":"w9","src":["w9"],"comment":"sign-extend to signed byte - but sxtb is not in the schema, use sbfx"},{"label":"after_header"}],"comment":"need sbfx instead"}
+
+Wait, `sxtb` is not in the schema. I need to use `sbfx` - but that's also not listed. Let me think about how to sign-extend an 8-bit value with available ops.
+
+I can use `lsl` by 56 then `asr` by 56 to sign-extend:
+
+```
+lsl w_tmp, w9, #24
+asr w_tmp, w_tmp, #24
+```
+
+Or using 32-bit shifts: shift left by 24, then arithmetic right by 24.
+
+Let me also reconsider: I need `ldrb` which gives unsigned, then sign-extend using shifts.
+
+Also I note `ldrb` with post-increment writeback - let me check if that's supported. The mem schema has `writeback: "pre"|"post"` and `disp`. For post-increment: `[x19], #1` → `{"base":"x19","disp":1,"writeback":"post"}`.
+
+Let me also reconsider `str` with single src - the schema says stores need `src` with 2 elements (value + mem).
+
+Let me also reconsider saving x23: I'll use `stp` for x23 paired with something.
+
+Let me redo the prologue more carefully and write the full solution:
+
+{"instructions":[{"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-48,"writeback":"pre"}}]},{"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":16}}]},{"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":32}}]},{"op":"stp","src":["x23","xzr",{"mem":{"base":"sp","disp":8}}]},{"op":"mov","dst":"x29","src":["sp"]},{"op":"mov","dst":"x19","src":["x0"]},{"op":"add","dst":"x20","src":["x0","x1"]},{"op":"mov","dst":"x21","src":["x2"]},{"op":"add","dst":"x22","src":["x2","x3"]},{"op":"mov","dst":"x23","src":[{"imm":0}]},{"label":"loop_top"},{"op":"cmp","src":["x19","x20"]},{"op":"b.ge","target":"done"},{"op":"ldrb","dst":"w9","src":[{"mem":{"base":"x19","disp":1,"writeback":"post"}}]},{"op":"lsl","dst":"w9","src":["w9",{"imm":24}]},{"op":"asr","dst":"w9","src":["w9",{"imm":24}]},{"op":"cmp","src":["w9",{"imm":0}]},{"op":"b.lt","target":"check_neg"},{"comment_nop - h >= 0, literal run, need h+1 bytes"},{"op":"add","dst":"x10","src":["x19",{"imm":0}]},{"op":"add","dst":"x10","src":["x10",{"reg":"x9","shift":"lsl","amount":0}]},{"op":"add","dst":"x10","src":["x10",{"imm":1}]},{"op":"cmp","src":["x10","x20"]},{"op":"b.gt","target":"err_src"},{"op":"add","dst":"x11","src":["x9",{"imm":1}]},{"label":"lit_loop"},{"op":"cbz","src":["x11"],"target":"loop_top"},{"op":"cmp","src":["x21","x22"]},{"op":"b.ge","target":"cap_full"},{"op":"ldrb","dst":"w12","src":[{"mem":{"base":"x19","disp":1,"writeback":"post"}}]},{"op":"strb","src":["w12",{"mem":{"base":"x21","disp":1,"writeback":"post"}}]},{"op":"add","dst":"x23","src":["x23",{"imm":1}]},{"op":"sub","dst":"x11","src":["x11",{"imm":1}]},{"op":"b","target":"lit_loop"},{"label":"check_neg"},{"op":"cmn","src":["w9",{"imm":128}]},{"op":"b.eq","target":"loop_top"},{"op":"cmp","src":["x19","x20"]},{"op":"b.ge","target":"err_src"},{"op":"ldrb","dst":"w12","src":[{"mem":{"base":"x19","disp":1,"writeback":"post"}}]},{"op":"neg","dst":"w11","src":["w9"]},{"op":"add","dst":"x11","src":["x11",{"imm":1}]},{"label":"rep_loop"},{"op":"cbz","src":["x11"],"target":"loop_top"},{"op":"cmp","src":["x21","x22"]},{"op":"b.ge","target":"cap_full"},{"op":"strb","src":["w12",{"mem":{"base":"x21","disp":1,"writeback":"post"}}]},{"op":"add","dst":"x23","src":["x23",{"imm":1}]},{"op":"sub","dst":"x11","src":["x11",{"imm":1}]},{"op":"b","target":"rep_loop"},{"label":"done"},{"op":"mov","dst":"x0","src":["x23"]},{"op":"b","target":"epilog"},{"label":"err_src"},{"op":"mov","dst":"x0","src":[{"imm":-2}]},{"op":"b","target":"epilog"},{"label":"cap_full"},{"op":"mov","dst":"x0","src":[{"imm":-1}]},{"label":"epilog"},{"op":"ldp","dst":["x23","x9"],"src":[{"mem":{"base":"sp","disp":8}}]},{"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16}}]},{"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":32}}]},{"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":0}}]},{"op":"add","dst":"sp","src":["sp",{"imm":48}]},{"op":"ret"}]}
+
+Hmm, there are several issues I need to fix:
+1. Can't have a comment as an instruction
+2. `neg` on w register - need to check syntax  
+3. `cmn` with immediate - need to verify
+4. The `stp` for `x23/xzr` - restoring `x9` from that slot is wrong, should restore `x23` only
+5. The cap_full case: need to consume remaining src bytes in lit/rep loops before returning (actually spec says just stop writing - remaining src is NOT consumed, we just return -1 immediately)
+
+Looking at the spec again for cap_full: "write exactly the first cap bytes... return -1". So when cap is full we return -1 immediately without consuming more source. The loops handle this correctly - when `out_ptr >= out_end` we jump to `cap_full` and return.
+
+But there's a subtlety: when we're in `lit_loop` or `rep_loop` and hit cap_full, we need the src pointer to have been advanced correctly. For `lit_loop`, we've been advancing `x19` as we read each byte. If cap fills mid-literal, we stop. That's fine per spec.
+
+For the `err_src` check in the literal case: we check `src_ptr + (h+1) > src_end` before writing any output. The check is `x10 = x19 + h + 1`, and `x10 > x20` means error. This is `cmp x10, x20; b.gt err_src`. That's correct.
+
+Let me also reconsider the `neg` instruction for `w11 = -w9`. The `neg` op takes a register src. With `w9` being a negative signed value (like -3), `neg w11, w9` = `w11 = 3`. Then `add x11, x11, #1` = 4 (count = 1 - h = 1 - (-3) = 4). That's correct.
+
+But wait: `neg` dst and src must match in width. I'll use w registers for this.
+
+Also, there's an issue with `cmn w9, #128`: the value 128 as a 32-bit immediate in `cmn` (which is `adds wzr, w9, #128`). If w9 = -128 (0xFFFFFF80), then `w9 + 128 = 0`, so Z flag is set. This should work.
+
+Actually, let me reconsider. `cmn w9, #128` checks if `w9 == -128`. That's correct for detecting the NOP case.
+
+Let me also check the `add x10, x19, ...` for overflow check in literal: I need `x10 = x19 + (x9 as 64-bit zero-extended) + 1`. Since `h >= 0` at this point (0..127), `w9` is positive, so `x9` (64-bit) has the right value from the sign-extension we did (it's still 0..127 since we signed-extended to 32-bit and it's positive, and 32→64 extension for positive is zero-extension). Actually after `asr w9, w9, #24`, w9 holds the signed byte as a 32-bit value. When we use `x9` as a 64-bit register, it's the zero-extension of `w9`. Since w9 is 0..127 here, x9 = 0..127. Good.
+
+Let me now write the clean final version. I'll also fix the epilogue to use `ldp` with correct frame slots and `add sp, sp, #48`.
+
+Actually for the epilogue, since I used `stp x29,x30 [sp,#-48]!`, those are at [sp+0]. The `stp x19,x20 [sp,#16]` are at [sp+16]. `stp x21,x22 [sp,#32]` at [sp+32]. And `stp x23,xzr [sp,#8]` at [sp+8]. To restore, I need:
+
+```
+ldp x29, x30, [sp, #0]
+ldp x23, xzr, [sp, #8]  -- but can't load into xzr
+ldp x19, x20, [sp, #16]
+ldp x21, x22, [sp, #32]
+add sp, sp, #48
+```
+
+For loading x23 alone, I can do `ldr x23, [sp, #8]` instead of using ldp with xzr.
+
+Let me finalize the layout and write the complete solution:
+
+{"instructions":[{"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-48,"writeback":"pre"}}]},{"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":16}}]},{"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":32}}]},{"op":"str","src":["x23",{"mem":{"base":"sp","disp":8}}]},{"op":"mov","dst":"x29","src":["sp"]},{"op":"mov","dst":"x19","src":["x0"]},{"op":"add","dst":"x20","src":["x0","x1"]},{"op":"mov","dst":"x21","src":["x2"]},{"op":"add","dst":"x22","src":["x2","x3"]},{"op":"mov","dst":"x23","src":[{"imm":0}]},{"label":"loop_top"},{"op":"cmp","src":["x19","x20"]},{"op":"b.ge","target":"done"},{"op":"ldrb","dst":"w9","src":[{"mem":{"base":"x19","disp":1,"writeback":"post"}}]},{"op":"lsl","dst":"w9","src":["w9",{"imm":24}]},{"op":"asr","dst":"w9","src":["w9",{"imm":24}]},{"op":"cmp","src":["w9",{"imm":0}]},{"op":"b.lt","target":"check_neg"},{"op":"add","dst":"x10","src":["x19","x9"]},{"op":"add","dst":"x10","src":["x10",{"imm":1}]},{"op":"cmp","src":["x10","x20"]},{"op":"b.gt","target":"err_src"},{"op":"add","dst":"x11","src":["x9",{"imm":1}]},{"label":"lit_loop"},{"op":"cbz","src":["x11"],"target":"loop_top"},{"op":"cmp","src":["x21","x22"]},{"op":"b.ge","target":"cap_full"},{"op":"ldrb","dst":"w12","src":[{"mem":{"base":"x19","disp":1,"writeback":"post"}}]},{"op":"strb","src":["w12",{"mem":{"base":"x21","disp":1,"writeback":"post"}}]},{"op":"add","dst":"x23","src":["x23",{"imm":1}]},{"op":"sub","dst":"x11","src":["x11",{"imm":1}]},{"op":"b","target":"lit_loop"},{"label":"check_neg"},{"op":"cmn","src":["w9",{"imm":128}]},{"op":"b.eq","target":"loop_top"},{"op":"cmp","src":["x19","x20"]},{"op":"b.ge","target":"err_src"},{"op":"ldrb","dst":"w12","src":[{"mem":{"base":"x19","disp":1,"writeback":"post"}}]},{"op":"neg","dst":"w11","src":["w9"]},{"op":"add","dst":"x11","src":["x11",{"imm":1}]},{"label":"rep_loop"},{"op":"cbz","src":["x11"],"target":"loop_top"},{"op":"cmp","src":["x21","x22"]},{"op":"b.ge","target":"cap_full"},{"op":"strb","src":["w12",{"mem":{"base":"x21","disp":1,"writeback":"post"}}]},{"op":"add","dst":"x23","src":["x23",{"imm":1}]},{"op":"sub","dst":"x11","src":["x11",{"imm":1}]},{"op":"b","target":"rep_loop"},{"label":"done"},{"op":"mov","dst":"x0","src":["x23"]},{"op":"b","target":"epilog"},{"label":"err_src"},{"op":"mov","dst":"x0","src":[{"imm":-2}]},{"op":"b","target":"epilog"},{"label":"cap_full"},{"op":"mov","dst":"x0","src":[{"imm":-1}]},{"label":"epilog"},{"op":"ldr","dst":"x23","src":[{"mem":{"base":"sp","disp":8}}]},{"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16}}]},{"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":32}}]},{"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":0}}]},{"op":"add","dst":"sp","src":["sp",{"imm":48}]},{"op":"ret"}]}
+
+Now let me check: the `add x10, x19, x9` - this uses x9 which is the sign-extended h (0..127). Since h>=0 at this point, x9 as 64-bit = x9 (w9 zero-extended). That's correct.
+
+The `neg w11, w9` with `w9` being e.g. -3: gives w11=3. Then `add x11, x11, #1` = 4. Count = 1-h = 1-(-3) = 4. Correct. But wait: `add x11, x11, #1` uses x11 which is the zero-extension of w11. w11=3, so x11=3, x11+1=4. Correct.
+
+One concern: in `lit_loop`, when cap fills mid-literal, we jump to `cap_full` while the remaining literal bytes in src have NOT been read. The src pointer x19 only advanced by bytes we actually read. This is fine per spec - we just return -1.
+
+Similarly for `rep_loop` - we read the repeat byte once before the loop, so that's fine.
+
+The `str x23, [sp, #8]` - single store. The schema shows `str` takes `src` with 2 elements: value and mem. Let me verify the str schema: `"src":{"type":"array","items":{"anyOf":[reg, mem]},"minItems":2,"maxItems":2}`. Yes. So `{"op":"str","src":["x23",{"mem":{"base":"sp","disp":8}}]}` is correct.
+
+Let me also double-check: does `ldrb w9, [x19], #1` work? The schema has `"writeback":"post"` with `disp` = the post-index offset. So `{"mem":{"base":"x19","disp":1,"writeback":"post"}}` should encode as `ldrb w9, [x19], #1`. Yes.
+
+The `strb w12, [x21], #1`: `{"mem":{"base":"x21","disp":1,"writeback":"post"}}`. Correct.
+
+I think the solution is correct. Let me emit it:
+
+{"instructions":[{"op":"stp","src":["x29","x30",{"mem":{"base":"sp","disp":-48,"writeback":"pre"}}]},{"op":"stp","src":["x19","x20",{"mem":{"base":"sp","disp":16}}]},{"op":"stp","src":["x21","x22",{"mem":{"base":"sp","disp":32}}]},{"op":"str","src":["x23",{"mem":{"base":"sp","disp":8}}]},{"op":"mov","dst":"x29","src":["sp"]},{"op":"mov","dst":"x19","src":["x0"]},{"op":"add","dst":"x20","src":["x0","x1"]},{"op":"mov","dst":"x21","src":["x2"]},{"op":"add","dst":"x22","src":["x2","x3"]},{"op":"mov","dst":"x23","src":[{"imm":0}]},{"label":"loop_top"},{"op":"cmp","src":["x19","x20"]},{"op":"b.ge","target":"done"},{"op":"ldrb","dst":"w9","src":[{"mem":{"base":"x19","disp":1,"writeback":"post"}}]},{"op":"lsl","dst":"w9","src":["w9",{"imm":24}]},{"op":"asr","dst":"w9","src":["w9",{"imm":24}]},{"op":"cmp","src":["w9",{"imm":0}]},{"op":"b.lt","target":"check_neg"},{"op":"add","dst":"x10","src":["x19","x9"]},{"op":"add","dst":"x10","src":["x10",{"imm":1}]},{"op":"cmp","src":["x10","x20"]},{"op":"b.gt","target":"err_src"},{"op":"add","dst":"x11","src":["x9",{"imm":1}]},{"label":"lit_loop"},{"op":"cbz","src":["x11"],"target":"loop_top"},{"op":"cmp","src":["x21","x22"]},{"op":"b.ge","target":"cap_full"},{"op":"ldrb","dst":"w12","src":[{"mem":{"base":"x19","disp":1,"writeback":"post"}}]},{"op":"strb","src":["w12",{"mem":{"base":"x21","disp":1,"writeback":"post"}}]},{"op":"add","dst":"x23","src":["x23",{"imm":1}]},{"op":"sub","dst":"x11","src":["x11",{"imm":1}]},{"op":"b","target":"lit_loop"},{"label":"check_neg"},{"op":"cmn","src":["w9",{"imm":128}]},{"op":"b.eq","target":"loop_top"},{"op":"cmp","src":["x19","x20"]},{"op":"b.ge","target":"err_src"},{"op":"ldrb","dst":"w12","src":[{"mem":{"base":"x19","disp":1,"writeback":"post"}}]},{"op":"neg","dst":"w11","src":["w9"]},{"op":"add","dst":"x11","src":["x11",{"imm":1}]},{"label":"rep_loop"},{"op":"cbz","src":["x11"],"target":"loop_top"},{"op":"cmp","src":["x21","x22"]},{"op":"b.ge","target":"cap_full"},{"op":"strb","src":["w12",{"mem":{"base":"x21","disp":1,"writeback":"post"}}]},{"op":"add","dst":"x23","src":["x23",{"imm":1}]},{"op":"sub","dst":"x11","src":["x11",{"imm":1}]},{"op":"b","target":"rep_loop"},{"label":"done"},{"op":"mov","dst":"x0","src":["x23"]},{"op":"b","target":"epilog"},{"label":"err_src"},{"op":"mov","dst":"x0","src":[{"imm":-2}]},{"op":"b","target":"epilog"},{"label":"cap_full"},{"op":"mov","dst":"x0","src":[{"imm":-1}]},{"label":"epilog"},{"op":"ldr","dst":"x23","src":[{"mem":{"base":"sp","disp":8}}]},{"op":"ldp","dst":["x19","x20"],"src":[{"mem":{"base":"sp","disp":16}}]},{"op":"ldp","dst":["x21","x22"],"src":[{"mem":{"base":"sp","disp":32}}]},{"op":"ldp","dst":["x29","x30"],"src":[{"mem":{"base":"sp","disp":0}}]},{"op":"add","dst":"sp","src":["sp",{"imm":48}]},{"op":"ret"}]}

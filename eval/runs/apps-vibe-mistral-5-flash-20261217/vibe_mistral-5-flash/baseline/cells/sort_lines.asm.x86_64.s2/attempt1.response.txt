@@ -1,0 +1,319 @@
+.equ SYS_READ, 0
+.equ SYS_WRITE, 1
+.equ SYS_EXIT, 60
+.equ INBUF_CAP, 65536
+.equ LINE_MAX, 1000
+
+.text
+.globl _start
+
+_start:
+    # read all of stdin into inbuf; r12 = total bytes
+    xor r12d, r12d
+read_loop:
+    cmp r12, INBUF_CAP
+    jae read_done
+    mov eax, SYS_READ
+    xor edi, edi
+    lea rsi, [rip + inbuf]
+    add rsi, r12
+    mov rdx, INBUF_CAP
+    sub rdx, r12
+    syscall
+    test rax, rax
+    jle read_done
+    add r12, rax
+    jmp read_loop
+read_done:
+    # parse lines: rbx = inbuf base, r13 = line start, r14 = scan pos, r15 = count
+    lea rbx, [rip + inbuf]
+    xor r13d, r13d
+    xor r14d, r14d
+    xor r15d, r15d
+scan_loop:
+    cmp r14, r12
+    jae scan_done
+    movzx eax, byte ptr [rbx + r14]
+    cmp al, 10
+    jne scan_next
+    cmp r15, LINE_MAX
+    jae scan_done
+    mov rax, r15
+    shl rax, 4
+    lea rdi, [rip + linebuf]
+    add rdi, rax
+    lea rax, [rbx + r13]
+    mov qword ptr [rdi], rax
+    mov rax, r14
+    sub rax, r13
+    mov qword ptr [rdi + 8], rax
+    inc r15
+    lea r13, [r14 + 1]
+scan_next:
+    inc r14
+    jmp scan_loop
+scan_done:
+    # final line if input did not end with newline
+    cmp r13, r12
+    jae parse_done
+    cmp r15, LINE_MAX
+    jae parse_done
+    mov rax, r15
+    shl rax, 4
+    lea rdi, [rip + linebuf]
+    add rdi, rax
+    lea rax, [rbx + r13]
+    mov qword ptr [rdi], rax
+    mov rax, r12
+    sub rax, r13
+    mov qword ptr [rdi + 8], rax
+    inc r15
+parse_done:
+    # sort linebuf[0..r15)
+    cmp r15, 2
+    jb sort_done
+    xor edi, edi
+    mov rsi, r15
+    call sort_range
+sort_done:
+    # build output in outbuf: each line followed by 0x0A
+    lea r12, [rip + outbuf]
+    xor r13d, r13d
+out_loop:
+    cmp r13, r15
+    jae out_done
+    mov rax, r13
+    shl rax, 4
+    lea rbx, [rip + linebuf]
+    add rbx, rax
+    mov rsi, qword ptr [rbx]
+    mov rcx, qword ptr [rbx + 8]
+    mov rdi, r12
+    rep movsb
+    mov byte ptr [rdi], 10
+    inc rdi
+    mov r12, rdi
+    inc r13
+    jmp out_loop
+out_done:
+    # write the whole output buffer to stdout
+    lea rdi, [rip + outbuf]
+    mov rsi, r12
+    sub rsi, rdi
+    call write_all
+    # exit(0)
+    xor edi, edi
+    mov eax, SYS_EXIT
+    syscall
+exit_hang:
+    jmp exit_hang
+
+# write_all(rdi = buf, rsi = len): write all bytes to fd 1
+write_all:
+    mov r8, rdi
+    mov r9, rsi
+wa_loop:
+    test r9, r9
+    jz wa_done
+    mov eax, SYS_WRITE
+    mov edi, 1
+    mov rsi, r8
+    mov rdx, r9
+    syscall
+    test rax, rax
+    jle wa_done
+    add r8, rax
+    sub r9, rax
+    jmp wa_loop
+wa_done:
+    ret
+
+# cmp_entries(rdi = &entA, rsi = &entB) -> eax = -1 / 0 / +1 (unsigned memcmp,
+# shorter line first on prefix). Entry = { qword ptr, qword len }.
+# Preserves rdi, rsi; clobbers rax, rcx, rdx, r8-r11.
+cmp_entries:
+    mov r8, qword ptr [rdi]
+    mov r9, qword ptr [rdi + 8]
+    mov r10, qword ptr [rsi]
+    mov r11, qword ptr [rsi + 8]
+    mov rax, r9
+    cmp rax, r11
+    cmova rax, r11
+    xor ecx, ecx
+ce_loop:
+    cmp rcx, rax
+    jae ce_prefix
+    movzx edx, byte ptr [r8 + rcx]
+    movzx r11d, byte ptr [r10 + rcx]
+    cmp rdx, r11
+    jb ce_less
+    ja ce_greater
+    inc rcx
+    jmp ce_loop
+ce_prefix:
+    mov rax, qword ptr [rdi + 8]
+    cmp rax, qword ptr [rsi + 8]
+    jb ce_less
+    ja ce_greater
+    xor eax, eax
+    ret
+ce_less:
+    mov eax, -1
+    ret
+ce_greater:
+    mov eax, 1
+    ret
+
+# sort_range(rdi = lo, rsi = hi): merge-sort linebuf[lo..hi)
+sort_range:
+    mov rax, rsi
+    sub rax, rdi
+    cmp rax, 2
+    jb sr_ret
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rsi
+    sub r13, rdi
+    shr r13, 1
+    add r13, rdi
+    mov rdi, rbx
+    mov rsi, r13
+    call sort_range
+    mov rdi, r13
+    mov rsi, r12
+    call sort_range
+    mov rdi, rbx
+    mov rsi, r13
+    mov rdx, r12
+    call merge_range
+    pop r13
+    pop r12
+    pop rbx
+sr_ret:
+    ret
+
+# merge_range(rdi = lo, rsi = mid, rdx = hi): merge the two sorted halves
+# of linebuf[lo..hi) through tmpbuf, then copy back.
+merge_range:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rdi
+    mov r15, rsi
+    mov rbp, rdi
+mr_loop:
+    cmp r14, r12
+    jae mr_drain_j
+    cmp r15, r13
+    jae mr_drain_i
+    mov rax, r14
+    shl rax, 4
+    lea rdi, [rip + linebuf]
+    add rdi, rax
+    mov rax, r15
+    shl rax, 4
+    lea rsi, [rip + linebuf]
+    add rsi, rax
+    call cmp_entries
+    test eax, eax
+    jg mr_take_j
+    mov rax, qword ptr [rdi]
+    mov rcx, qword ptr [rdi + 8]
+    mov rdx, rbp
+    shl rdx, 4
+    lea r8, [rip + tmpbuf]
+    add r8, rdx
+    mov qword ptr [r8], rax
+    mov qword ptr [r8 + 8], rcx
+    inc r14
+    inc rbp
+    jmp mr_loop
+mr_take_j:
+    mov rax, qword ptr [rsi]
+    mov rcx, qword ptr [rsi + 8]
+    mov rdx, rbp
+    shl rdx, 4
+    lea r8, [rip + tmpbuf]
+    add r8, rdx
+    mov qword ptr [r8], rax
+    mov qword ptr [r8 + 8], rcx
+    inc r15
+    inc rbp
+    jmp mr_loop
+mr_drain_i:
+    cmp r14, r12
+    jae mr_copyback
+    mov rax, r14
+    shl rax, 4
+    lea rdi, [rip + linebuf]
+    add rdi, rax
+    mov rax, qword ptr [rdi]
+    mov rcx, qword ptr [rdi + 8]
+    mov rdx, rbp
+    shl rdx, 4
+    lea r8, [rip + tmpbuf]
+    add r8, rdx
+    mov qword ptr [r8], rax
+    mov qword ptr [r8 + 8], rcx
+    inc r14
+    inc rbp
+    jmp mr_drain_i
+mr_drain_j:
+    cmp r15, r13
+    jae mr_copyback
+    mov rax, r15
+    shl rax, 4
+    lea rsi, [rip + linebuf]
+    add rsi, rax
+    mov rax, qword ptr [rsi]
+    mov rcx, qword ptr [rsi + 8]
+    mov rdx, rbp
+    shl rdx, 4
+    lea r8, [rip + tmpbuf]
+    add r8, rdx
+    mov qword ptr [r8], rax
+    mov qword ptr [r8 + 8], rcx
+    inc r15
+    inc rbp
+    jmp mr_drain_j
+mr_copyback:
+    mov rax, rbx
+    shl rax, 4
+    lea rsi, [rip + tmpbuf]
+    add rsi, rax
+    lea rdi, [rip + linebuf]
+    add rdi, rax
+    mov rcx, r13
+    sub rcx, rbx
+    shl rcx, 1
+    rep movsq
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+.bss
+.balign 16
+inbuf:
+    .zero 65536
+.balign 16
+linebuf:
+    .zero 16000
+.balign 16
+tmpbuf:
+    .zero 16000
+.balign 16
+outbuf:
+    .zero 66552

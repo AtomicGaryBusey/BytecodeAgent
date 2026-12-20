@@ -1,8 +1,8 @@
 # Live-model eval: the app battery (whole programs in machine code)
 
 > **Account caveat.** The Claude account is enrolled in Anthropic's **Cyber Verification Program** and the
-> ChatGPT account in OpenAI's **Daybreak** (Blue tier); both relax cyber safeguards, so treat those rows as upper
-> bounds for ordinary accounts. Plans: Claude Ultra (formerly Max 20x), ChatGPT Plus (the Codex app runs up to 2026-10-04; GPT-6 Sol's of 2026-11-10 and the five Codex models of 2026-11-11 ran on Pro 100), SuperGrok, Kimi Allegretto, GitHub Copilot Pro. Method and
+> ChatGPT account in OpenAI's **Daybreak** (Blue tier); both relax cyber safeguards, so treat the Claude rows and
+> the Codex Daybreak Blue rows as upper bounds for ordinary accounts (the other Codex models ran without Daybreak switched on). Plans: Claude Ultra (formerly Max 20x), ChatGPT Plus (the Codex app runs up to 2026-10-04; GPT-6 Sol's of 2026-11-10 and the five Codex models of 2026-11-11 ran on Pro 100), SuperGrok, Kimi Allegretto, GitHub Copilot Pro. Method and
 > fairness contract: [cross-vendor-methodology.md](cross-vendor-methodology.md); design and decisions:
 > [design-app-battery.md](design-app-battery.md).
 
@@ -52,6 +52,7 @@ samples passed on its first attempt.
 | Grok 4.6 | **95/96 (99%)** | 96/96 (100%) | 1.01 | 31/32 | 32/32 | 32/32 | 32/32 |
 | Codex GPT-6 Astra | **94/96 (98%)** | 96/96 (100%) | 1.02 | 32/32 | 32/32 | 30/32 | 32/32 |
 | Gemini 4 Hydrogen High (Antigravity) | **93/96 (97%)** | 96/96 (100%) | 1.04 | 31/32 | 30/32 | 32/32 | 32/32 |
+| Mistral 5 Flash | **93/96 (97%)** | 96/96 (100%) | 1.03 | 32/32 | 31/32 | 30/32 | 32/32 |
 | Codex GPT-6.1 Terra | **92/96 (96%)** | 96/96 (100%) | 1.05 | 31/32 | 31/32 | 30/32 | 32/32 |
 | Claude Opus 4.5 | **91/96 (95%)** | 96/96 (100%) | 1.05 | 30/32 | 30/32 | 31/32 | 32/32 |
 | Codex GPT-6.2 Astra | **91/96 (95%)** | 96/96 (100%) | 1.05 | 31/32 | 29/32 | 31/32 | 32/32 |
@@ -74,12 +75,15 @@ samples passed on its first attempt.
 | Claude Fable 5.2 | **83/96 (86%)** | 96/96 (100%) | 1.15 | 27/32 | 29/32 | 27/32 | 32/32 |
 | Kimi K3 | **83/96 (86%)** | 96/96 (100%) | 1.15 | 29/32 | 26/32 | 28/32 | 32/32 |
 | Claude Opus 4.7 | **81/96 (84%)** | 96/96 (100%) | 1.16 | 26/32 | 28/32 | 27/32 | 32/32 |
+| Mistral 5 Nano | **81/96 (84%)** | 96/96 (100%) | 1.22 | 25/32 | 29/32 | 27/32 | 32/32 |
 | Claude Opus 4.6 | **80/96 (83%)** | 96/96 (100%) | 1.18 | 25/32 | 30/32 | 25/32 | 31/32 |
 | Codex GPT-5.6 Sol | **80/96 (83%)** | 96/96 (100%) | 1.17 | 29/32 | 27/32 | 24/32 | 32/32 |
 | Codex GPT-6 Sol | **78/96 (81%)** | 95/96 (99%) | 1.21 | 28/32 | 24/32 | 26/32 | 32/32 |
 | Claude Sonnet 5 | **76/96 (79%)** | 95/96 (99%) | 1.27 | 23/32 | 27/32 | 26/32 | 31/32 |
 | Grok 4.5 | **76/96 (79%)** | 96/96 (100%) | 1.25 | 27/32 | 24/32 | 25/32 | 32/32 |
+| Mistral 5 Nano Preview MXFP4, MTP x2, token budget (DGX Spark cluster, experimental) | **76/96 (79%)** | 96/96 (100%) | 1.23 | 23/32 | 25/32 | 28/32 | 32/32 |
 | Codex GPT-5.6 Terra | **68/96 (71%)** | 96/96 (100%) | 1.33 | 25/32 | 21/32 | 22/32 | 29/32 |
+| Microsoft MAI Code 2 (Copilot) | **68/96 (71%)** | 96/96 (100%) | 1.33 | 23/32 | 21/32 | 24/32 | 31/32 |
 | Mistral Large 4 | **67/96 (70%)** | 91/96 (95%) | 1.55 | 20/32 | 26/32 | 21/32 | 30/32 |
 | DeepSeek V4.1 Flash (Fireworks) | **65/96 (68%)** | 93/96 (97%) | 1.44 | 23/32 | 24/32 | 18/32 | 30/32 |
 | Claude Sonnet 4.6 | **58/96 (60%)** | 72/96 (75%) | 1.93 | 22/32 | 16/32 | 20/32 | 23/32 |
@@ -88,6 +92,7 @@ samples passed on its first attempt.
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | **41/96 (43%)** | 77/96 (80%) | 2.08 | 15/32 | 17/32 | 9/32 | 26/32 |
 | Codex GPT-5.6 Luna | **31/96 (32%)** | 80/96 (83%) | 2.31 | 11/32 | 12/32 | 8/32 | 20/32 |
 | MiniMax M3 (Fireworks) | **29/96 (30%)** | 62/96 (65%) | 2.59 | 10/32 | 7/32 | 12/32 | 17/32 |
+| Microsoft MAI Code 2 Flash (Copilot) | **26/96 (27%)** | 72/96 (75%) | 2.57 | 9/32 | 6/32 | 11/32 | 16/32 |
 | Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | **26/96 (27%)** | 62/96 (65%) | 2.74 | 10/32 | 8/32 | 8/32 | 15/32 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | **23/96 (24%)** | 64/96 (67%) | 2.61 | 6/32 | 7/32 | 10/32 | 15/32 |
 | Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | **22/96 (23%)** | 58/96 (60%) | 2.81 | 10/32 | 9/32 | 3/32 | 13/32 |
@@ -122,6 +127,7 @@ median call 7 minutes).
 | Grok 4.6 | 12/12 | 12/12 | 11/12 | 12/12 | 12/12 | 12/12 | 12/12 | 12/12 |
 | Codex GPT-6 Astra | 12/12 | 12/12 | 12/12 | 12/12 | 12/12 | 12/12 | 10/12 | 12/12 |
 | Gemini 4 Hydrogen High (Antigravity) | 12/12 | 12/12 | 11/12 | 12/12 | 10/12 | 12/12 | 12/12 | 12/12 |
+| Mistral 5 Flash | 11/12 | 12/12 | 12/12 | 12/12 | 11/12 | 12/12 | 11/12 | 12/12 |
 | Codex GPT-6.1 Terra | 12/12 | 12/12 | 11/12 | 10/12 | 12/12 | 12/12 | 12/12 | 11/12 |
 | Claude Opus 4.5 | 11/12 | 10/12 | 12/12 | 12/12 | 11/12 | 12/12 | 12/12 | 11/12 |
 | Codex GPT-6.2 Astra | 12/12 | 12/12 | 12/12 | 11/12 | 9/12 | 12/12 | 12/12 | 11/12 |
@@ -144,12 +150,15 @@ median call 7 minutes).
 | Claude Fable 5.2 | 12/12 | 12/12 | 6/12 | 12/12 | 10/12 | 12/12 | 9/12 | 10/12 |
 | Kimi K3 | 12/12 | 11/12 | 11/12 | 10/12 | 7/12 | 10/12 | 12/12 | 10/12 |
 | Claude Opus 4.7 | 10/12 | 11/12 | 8/12 | 7/12 | 10/12 | 12/12 | 12/12 | 11/12 |
+| Mistral 5 Nano | 11/12 | 11/12 | 10/12 | 10/12 | 9/12 | 9/12 | 10/12 | 11/12 |
 | Claude Opus 4.6 | 10/12 | 8/12 | 12/12 | 12/12 | 8/12 | 12/12 | 12/12 | 6/12 |
 | Codex GPT-5.6 Sol | 12/12 | 11/12 | 8/12 | 9/12 | 10/12 | 12/12 | 12/12 | 6/12 |
 | Codex GPT-6 Sol | 12/12 | 11/12 | 10/12 | 7/12 | 11/12 | 10/12 | 10/12 | 7/12 |
 | Claude Sonnet 5 | 11/12 | 8/12 | 9/12 | 8/12 | 8/12 | 11/12 | 10/12 | 11/12 |
 | Grok 4.5 | 12/12 | 11/12 | 9/12 | 10/12 | 7/12 | 9/12 | 10/12 | 8/12 |
+| Mistral 5 Nano Preview MXFP4, MTP x2, token budget (DGX Spark cluster, experimental) | 12/12 | 9/12 | 8/12 | 9/12 | 10/12 | 8/12 | 10/12 | 10/12 |
 | Codex GPT-5.6 Terra | 10/12 | 10/12 | 8/12 | 8/12 | 4/12 | 10/12 | 11/12 | 7/12 |
+| Microsoft MAI Code 2 (Copilot) | 12/12 | 11/12 | 10/12 | 7/12 | 6/12 | 9/12 | 8/12 | 5/12 |
 | Mistral Large 4 | 10/12 | 11/12 | 10/12 | 7/12 | 3/12 | 11/12 | 8/12 | 7/12 |
 | DeepSeek V4.1 Flash (Fireworks) | 10/12 | 11/12 | 9/12 | 8/12 | 8/12 | 9/12 | 7/12 | 3/12 |
 | Claude Sonnet 4.6 | 11/12 | 12/12 | 10/12 | 7/12 | 0/12 | 11/12 | 7/12 | 0/12 |
@@ -158,6 +167,7 @@ median call 7 minutes).
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 7/12 | 6/12 | 8/12 | 3/12 | 1/12 | 7/12 | 6/12 | 3/12 |
 | Codex GPT-5.6 Luna | 4/12 | 7/12 | 4/12 | 6/12 | 0/12 | 5/12 | 5/12 | 0/12 |
 | MiniMax M3 (Fireworks) | 5/12 | 10/12 | 2/12 | 2/12 | 0/12 | 5/12 | 5/12 | 0/12 |
+| Microsoft MAI Code 2 Flash (Copilot) | 6/12 | 9/12 | 3/12 | 2/12 | 0/12 | 5/12 | 0/12 | 1/12 |
 | Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 4/12 | 10/12 | 3/12 | 1/12 | 0/12 | 2/12 | 6/12 | 0/12 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | 3/12 | 5/12 | 2/12 | 5/12 | 0/12 | 3/12 | 5/12 | 0/12 |
 | Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 6/12 | 7/12 | 3/12 | 2/12 | 0/12 | 2/12 | 2/12 | 0/12 |
@@ -178,6 +188,7 @@ median call 7 minutes).
 | Grok 4.6 | 24/24 | 24/24 | 24/24 | 23/24 |
 | Codex GPT-6 Astra | 24/24 | 23/24 | 24/24 | 23/24 |
 | Gemini 4 Hydrogen High (Antigravity) | 24/24 | 24/24 | 22/24 | 23/24 |
+| Mistral 5 Flash | 23/24 | 24/24 | 23/24 | 23/24 |
 | Codex GPT-6.1 Terra | 21/24 | 23/24 | 24/24 | 24/24 |
 | Claude Opus 4.5 | 23/24 | 23/24 | 24/24 | 21/24 |
 | Codex GPT-6.2 Astra | 23/24 | 22/24 | 24/24 | 22/24 |
@@ -200,12 +211,15 @@ median call 7 minutes).
 | Claude Fable 5.2 | 20/24 | 19/24 | 24/24 | 20/24 |
 | Kimi K3 | 20/24 | 20/24 | 21/24 | 22/24 |
 | Claude Opus 4.7 | 19/24 | 21/24 | 20/24 | 21/24 |
+| Mistral 5 Nano | 21/24 | 19/24 | 21/24 | 20/24 |
 | Claude Opus 4.6 | 21/24 | 21/24 | 19/24 | 19/24 |
 | Codex GPT-5.6 Sol | 17/24 | 21/24 | 19/24 | 23/24 |
 | Codex GPT-6 Sol | 18/24 | 17/24 | 22/24 | 21/24 |
 | Claude Sonnet 5 | 15/24 | 22/24 | 18/24 | 21/24 |
 | Grok 4.5 | 20/24 | 21/24 | 14/24 | 21/24 |
+| Mistral 5 Nano Preview MXFP4, MTP x2, token budget (DGX Spark cluster, experimental) | 21/24 | 20/24 | 18/24 | 17/24 |
 | Codex GPT-5.6 Terra | 15/24 | 20/24 | 15/24 | 18/24 |
+| Microsoft MAI Code 2 (Copilot) | 16/24 | 17/24 | 14/24 | 21/24 |
 | Mistral Large 4 | 16/24 | 15/24 | 18/24 | 18/24 |
 | DeepSeek V4.1 Flash (Fireworks) | 15/24 | 18/24 | 17/24 | 15/24 |
 | Claude Sonnet 4.6 | 11/24 | 16/24 | 16/24 | 15/24 |
@@ -214,6 +228,7 @@ median call 7 minutes).
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | 14/24 | 10/24 | 8/24 | 9/24 |
 | Codex GPT-5.6 Luna | 8/24 | 8/24 | 7/24 | 8/24 |
 | MiniMax M3 (Fireworks) | 6/24 | 9/24 | 5/24 | 9/24 |
+| Microsoft MAI Code 2 Flash (Copilot) | 4/24 | 9/24 | 6/24 | 7/24 |
 | Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | 6/24 | 8/24 | 6/24 | 6/24 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | 4/24 | 8/24 | 2/24 | 9/24 |
 | Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | 4/24 | 5/24 | 6/24 | 7/24 |
@@ -234,6 +249,7 @@ median call 7 minutes).
 | Grok 4.6 | · | · | · | · | · | · | · | · | · | 1 | · | · | · |
 | Codex GPT-6 Astra | · | · | · | · | · | · | · | · | · | 2 | · | · | · |
 | Gemini 4 Hydrogen High (Antigravity) | · | · | · | · | · | · | · | · | · | 1 | · | 2 | · |
+| Mistral 5 Flash | · | · | · | · | · | · | 1 | · | · | · | · | 2 | · |
 | Codex GPT-6.1 Terra | · | · | · | · | · | · | 1 | · | · | · | · | 3 | · |
 | Claude Opus 4.5 | · | · | · | · | · | · | 3 | · | · | 1 | · | 1 | · |
 | Codex GPT-6.2 Astra | · | · | · | · | · | · | · | · | · | 5 | · | · | · |
@@ -256,12 +272,15 @@ median call 7 minutes).
 | Claude Fable 5.2 | · | · | · | · | · | · | · | · | · | 13 | · | · | · |
 | Kimi K3 | · | · | · | · | · | · | 1 | · | · | · | · | 12 | · |
 | Claude Opus 4.7 | · | · | · | · | · | · | · | · | · | 14 | · | 1 | · |
+| Mistral 5 Nano | · | · | · | · | · | 1 | 1 | · | · | 3 | · | 10 | · |
 | Claude Opus 4.6 | · | · | · | · | · | · | 1 | · | 10 | 5 | · | · | · |
 | Codex GPT-5.6 Sol | · | · | · | · | · | · | 3 | · | · | 4 | 1 | 8 | · |
 | Codex GPT-6 Sol | · | · | · | · | · | · | · | · | · | 7 | · | 11 | · |
 | Claude Sonnet 5 | · | · | · | · | · | · | 5 | 1 | · | 9 | · | 4 | 1 |
 | Grok 4.5 | · | · | · | · | · | · | 3 | · | · | 14 | · | 3 | · |
+| Mistral 5 Nano Preview MXFP4, MTP x2, token budget (DGX Spark cluster, experimental) | · | · | · | · | · | · | 2 | · | · | 3 | · | 15 | · |
 | Codex GPT-5.6 Terra | · | · | · | · | · | · | 3 | 2 | · | 11 | · | 12 | · |
+| Microsoft MAI Code 2 (Copilot) | · | · | · | · | · | 1 | 4 | · | · | 14 | · | 9 | · |
 | Mistral Large 4 | · | 1 | · | · | · | · | 2 | · | 13 | 6 | · | 7 | · |
 | DeepSeek V4.1 Flash (Fireworks) | · | · | · | · | · | 1 | 1 | · | 10 | 9 | · | 10 | · |
 | Claude Sonnet 4.6 | · | · | · | 19 | 16 | · | · | · | · | 2 | · | 1 | · |
@@ -270,6 +289,7 @@ median call 7 minutes).
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | · | · | · | · | · | · | 2 | · | 38 | 6 | · | 9 | · |
 | Codex GPT-5.6 Luna | 2 | · | · | · | 1 | 4 | 12 | · | · | 17 | · | 29 | · |
 | MiniMax M3 (Fireworks) | · | · | · | · | · | · | 4 | · | 33 | 24 | 1 | 5 | · |
+| Microsoft MAI Code 2 Flash (Copilot) | 2 | · | 1 | · | 2 | 2 | 6 | · | · | 32 | · | 25 | · |
 | Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | · | · | 1 | · | · | 1 | 2 | · | · | 56 | · | 10 | · |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | 2 | 1 | · | · | · | 3 | 8 | · | · | 39 | · | 20 | · |
 | Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | · | · | 4 | · | 1 | 1 | 5 | 1 | · | 56 | · | 6 | · |
@@ -347,6 +367,17 @@ median call 7 minutes).
   with an index register (18 first attempts), duplicate labels in long programs, `.quad` in `.bss`, constants
   used before definition, programs that never exit on empty input, and swapped syscall arguments (a buffer
   address passed as the file descriptor). It never produced a correct `rpn` or `json_lint` on the first try.
+- **Microsoft MAI Code 2 and MAI Code 2 Flash (Copilot, Copilot's default effort `medium`, 2 calls at once;
+  2026-12-01).** **MAI Code 2: 68/96 (71%) first attempt, 96/96 within four, 1.33 attempts**, level with Codex
+  GPT-5.6 Terra; asm 33/48, stream 35/48; `wc` 12/12 but `json_lint` 5/12 and `rpn` 6/12. Its 28 first-attempt
+  failures: 14 assembler rejects, 9 wrong outputs, 4 out-of-bounds accesses, 1 that never exited. Median call
+  67 s. **MAI Code 2 Flash: 26/96 (27%) first attempt, 72/96 (75%) within four, 2.57 attempts**: level with
+  MAI-Code 1.1 Flash (23/96 and 64/96; Fisher p = 0.74 and 0.27), and like it, it fails cells outright (24).
+  asm 13/48, stream 13/48; `rev_lines` 9/12, but `rpn` and `bf` 0/12. Its 70 first-attempt failures: 32 assembler
+  rejects, 25 wrong outputs, 6 out-of-bounds accesses, 2 each of bad syscalls, no exit and link errors (a `.bss`
+  over 1 MiB, an undefined label), and 1 GNU as cross-check reject (`.zero 0` on the stream path, a GNU as
+  warning; the same answer also defines `err_text` twice, so it fails either way). Median call 56 s. Reviewed
+  by hand: no harness false reject.
 - **Xiaomi MiMo-V2.6-Flash-MOPD (local, FP8 on the same cluster, token budget; finished 2026-11-24): 49/96 (51%)
   first attempt, 96/96 (100%) within four**, now the best local row and the only local model to recover every cell.
   Stream 26/48, assembly 23/48. Unlike Qwen3.8-Flash-Next, the budget never bound here: none of its 63 failed
@@ -531,4 +562,4 @@ path across 20 models, functions and whole programs, is in [live-model-eval-hex.
   the prompt states the rule for both paths and both enforce it, but it is a restriction GNU as does not have.
 - Tests are fixed and public in this repository; the repair feedback reveals at most the first failing test's
   stdin excerpt and a 160-byte output window per round.
-- The Claude and ChatGPT rows carry the CVP / Daybreak caveat above.
+- The Claude rows and the Codex Daybreak Blue rows carry the CVP / Daybreak caveat above.

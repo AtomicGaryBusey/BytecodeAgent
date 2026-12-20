@@ -1,0 +1,2859 @@
+Looking at this problem, I need to:
+
+1. Read all input via repeated `read` syscalls
+2. Process line by line
+3. For each line, tokenize and evaluate RPN
+4. Print result or "error\n"
+
+Let me plan the memory layout:
+- Input buffer: 65536 bytes in `.bss`
+- RPN stack: 64 entries × 8 bytes in `.bss`
+- Output buffer: accumulate output, then write
+
+Let me write the complete assembly:
+
+.globl _start
+
+.section .rodata
+error_msg:
+    .ascii "error\n"
+error_msg_len = . - error_msg
+
+.bss
+    .align 8
+input_buf:
+    .zero 65536
+    .align 8
+rpn_stack:
+    .zero 512          # 64 * 8 bytes
+    .align 8
+out_buf:
+    .zero 131072       # output buffer (at most 65536 lines * ~21 chars)
+
+.text
+_start:
+    # Read all input into input_buf
+    # r12 = total bytes read so far
+    xor r12d, r12d
+
+read_loop:
+    mov rax, 0                          # sys_read
+    mov rdi, 0                          # stdin
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov rdx, 65536
+    sub rdx, r12
+    jle done_reading
+    syscall
+    test rax, rax
+    jle done_reading
+    add r12, rax
+    cmp r12, 65536
+    jl read_loop
+
+done_reading:
+    # r12 = total bytes in input_buf
+    # r13 = current position in input_buf
+    # r14 = current position in out_buf
+    xor r13d, r13d
+    xor r14d, r14d
+
+    # Process lines
+process_lines:
+    cmp r13, r12
+    jge flush_and_exit
+
+    # Find end of current line
+    # r15 = line start, rbx = line end (exclusive, points past newline or to r12)
+    mov r15, r13
+
+find_line_end:
+    cmp r13, r12
+    jge line_end_found
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    inc r13
+    cmp cl, 0x0A
+    jne find_line_end
+
+line_end_found:
+    # Line is from r15 to r13 (r13 points past newline or at r12)
+    # r15 = line start index, r13 = line end index (past newline or end of input)
+    # Evaluate: line bytes at input_buf[r15..r13-1] (excluding newline if present)
+    # Determine actual line content end
+    mov rbx, r13
+    # Check if last byte was newline
+    lea rax, [rip + input_buf]
+    # If r13 > r15 and byte at r13-1 == 0x0A, exclude it
+    cmp rbx, r15
+    je eval_line
+    movzx ecx, byte ptr [rax + rbx - 1]
+    cmp cl, 0x0A
+    jne eval_line
+    dec rbx   # rbx = line content end (exclusive)
+
+eval_line:
+    # Evaluate line input_buf[r15..rbx)
+    # r15 = start, rbx = end
+    # Use RPN stack at rpn_stack
+    # rpn_stack_top in memory: use rsp-based local or bss
+    # Let's use r11 as stack depth (count of items on rpn_stack)
+    # Save r13 (line scanner position after line) on stack
+    push r13
+    push r14
+    push r12
+
+    # r12 = line end (rbx)
+    mov r12, rbx
+    # r13 = current position in line = r15
+    # r11 = rpn stack depth
+    xor r11d, r11d
+    # r14 = out_buf position (restore from stack later? No, keep accumulating)
+    # We need r14 for output... but we pushed it. Let's store it in a bss var instead.
+    # Actually let me reconsider register usage.
+    # Let me use a cleaner approach with dedicated registers.
+    
+    # Pop saved values and redo register allocation
+    pop r12
+    pop r14
+    pop r13
+
+    # Let me use a different approach: save state on stack
+    # Dedicated registers during line eval:
+    #   rbx = line end (already set)
+    #   rbp = current pos in line
+    #   r11 = rpn stack depth
+    #   r14 = out_buf write pos (global, keep)
+    #   r15 = (need to free up - save line start elsewhere)
+
+    # Save r13 (next line pos) and r15 (not needed during eval)
+    push r13   # next line position after this line
+    
+    mov rbp, r15   # current scan position in line
+    xor r11d, r11d # rpn stack depth = 0
+
+token_loop:
+    # Skip separators (space 0x20, tab 0x09)
+    cmp rbp, rbx
+    jge end_of_line_tokens
+
+skip_sep:
+    cmp rbp, rbx
+    jge end_of_line_tokens
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + rbp]
+    cmp cl, 0x20
+    je .Lskip_sep_inc
+    cmp cl, 0x09
+    jne .Lsep_done
+.Lskip_sep_inc:
+    inc rbp
+    jmp skip_sep
+.Lsep_done:
+
+    # We have a token starting at rbp
+    # Find token end
+    mov r13, rbp   # token start
+find_tok_end:
+    cmp rbp, rbx
+    jge .Ltok_end_found
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + rbp]
+    cmp cl, 0x20
+    je .Ltok_end_found
+    cmp cl, 0x09
+    je .Ltok_end_found
+    inc rbp
+    jmp find_tok_end
+.Ltok_end_found:
+    # Token is input_buf[r13..rbp)
+    # Token length = rbp - r13
+    mov rcx, rbp
+    sub rcx, r13
+    # rcx = token length
+
+    # Check if single-char operator: +, -, *, /, %
+    cmp rcx, 1
+    jne .Lnot_single
+    lea rax, [rip + input_buf]
+    movzx edx, byte ptr [rax + r13]
+    cmp dl, '+'
+    je .Lop_add
+    cmp dl, '-'
+    je .Lop_sub
+    cmp dl, '*'
+    je .Lop_mul
+    cmp dl, '/'
+    je .Lop_div
+    cmp dl, '%'
+    je .Lop_mod
+    # single char but not an operator -> might be a digit
+    jmp .Lnot_single
+
+.Lnot_single:
+    # Try to parse as integer literal
+    # Optional leading '-' followed by 1..18 digits
+    # r13 = token start, rcx = length, rbp = token end
+    # Result in r9 (signed 64-bit)
+    # Returns error flag in r8 (0 = ok, 1 = error)
+    
+    lea rsi, [rip + input_buf]
+    add rsi, r13     # rsi = pointer to token
+    # rcx = length
+    
+    xor r8d, r8d     # error = 0
+    xor r9d, r9d     # value = 0
+    xor r10d, r10d   # negative = 0
+    
+    # Check for leading '-'
+    movzx eax, byte ptr [rsi]
+    cmp al, '-'
+    jne .Lno_neg
+    inc r10d         # negative = 1
+    inc rsi
+    dec rcx
+.Lno_neg:
+    # rcx must be 1..18
+    cmp rcx, 0
+    je .Lparse_error
+    cmp rcx, 18
+    jg .Lparse_error
+    
+    # Parse digits
+    xor r9d, r9d
+.Ldigit_loop:
+    test rcx, rcx
+    jz .Ldigits_done
+    movzx eax, byte ptr [rsi]
+    sub eax, '0'
+    cmp eax, 9
+    ja .Lparse_error
+    # r9 = r9 * 10 + digit
+    imul r9, r9, 10
+    add r9, rax
+    inc rsi
+    dec rcx
+    jmp .Ldigit_loop
+.Ldigits_done:
+    test r10d, r10d
+    jz .Lparse_ok
+    neg r9
+.Lparse_ok:
+    # Push r9 onto rpn stack
+    cmp r11, 64
+    jge .Lparse_error   # stack overflow (treat as error)
+    lea rax, [rip + rpn_stack]
+    mov qword ptr [rax + r11*8], r9
+    inc r11
+    jmp token_loop
+
+.Lparse_error:
+    mov r8d, 1
+    jmp line_error
+
+    # Operators
+.Lop_add:
+    cmp r11, 2
+    jl line_error
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]   # b = top
+    mov rdx, qword ptr [rax + r11*8 - 16]  # a = second
+    add rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp token_loop
+
+.Lop_sub:
+    cmp r11, 2
+    jl line_error
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]   # b
+    mov rdx, qword ptr [rax + r11*8 - 16]  # a
+    sub rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp token_loop
+
+.Lop_mul:
+    cmp r11, 2
+    jl line_error
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]   # b
+    mov rdx, qword ptr [rax + r11*8 - 16]  # a
+    imul rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp token_loop
+
+.Lop_div:
+    cmp r11, 2
+    jl line_error
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]   # b
+    mov rdx, qword ptr [rax + r11*8 - 16]  # a
+    test rcx, rcx
+    jz line_error
+    # Check overflow: a == INT64_MIN and b == -1
+    mov r8, 0x8000000000000000
+    cmp rdx, r8
+    jne .Ldiv_ok
+    cmp rcx, -1
+    je line_error
+.Ldiv_ok:
+    # idiv: rdx:rax = a, divide by rcx
+    mov rax, rdx
+    cqo                 # sign-extend rax into rdx:rax
+    idiv rcx
+    dec r11
+    lea r8, [rip + rpn_stack]
+    mov qword ptr [r8 + r11*8 - 8], rax
+    jmp token_loop
+
+.Lop_mod:
+    cmp r11, 2
+    jl line_error
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]   # b
+    mov rdx, qword ptr [rax + r11*8 - 16]  # a
+    test rcx, rcx
+    jz line_error
+    mov r8, 0x8000000000000000
+    cmp rdx, r8
+    jne .Lmod_ok
+    cmp rcx, -1
+    je line_error
+.Lmod_ok:
+    mov rax, rdx
+    cqo
+    idiv rcx
+    # remainder in rdx
+    dec r11
+    lea r8, [rip + rpn_stack]
+    mov qword ptr [r8 + r11*8 - 8], rdx
+    jmp token_loop
+
+end_of_line_tokens:
+    # Check stack has exactly 1 value
+    cmp r11, 1
+    jne line_error
+    
+    # Print the value
+    lea rax, [rip + rpn_stack]
+    mov rdi, qword ptr [rax]   # the result value
+    
+    # Convert to decimal and write to out_buf
+    # rdi = value to print
+    # r14 = out_buf write position
+    
+    # Handle negative
+    xor r8d, r8d
+    test rdi, rdi
+    jns .Lnot_neg_print
+    mov r8d, 1
+    neg rdi
+    # Handle INT64_MIN specially: neg overflows back to same value
+    # Actually neg of INT64_MIN stays INT64_MIN (0x8000000000000000)
+    # We detect this: if still negative after neg, it's INT64_MIN
+    # But INT64_MIN negated = INT64_MIN in two's complement
+    # Test: if rdi is still negative after neg, it was INT64_MIN
+    # Actually: neg rdi of INT64_MIN sets rdi = INT64_MIN (overflow)
+    # So we need special handling
+.Lnot_neg_print:
+    
+    # Use a local buffer on stack to build digits
+    # max 20 digits for uint64, plus sign
+    sub rsp, 24
+    # rsp points to 24-byte buffer
+    # Build digits right-to-left starting at rsp+23
+    mov r9d, 23
+    # Store null/end marker conceptually at rsp+23
+    
+    # Special case: INT64_MIN = -9223372036854775808
+    # After neg, rdi = 0x8000000000000000 which is still negative
+    # Detect: if r8d==1 and rdi is negative (sign bit set), it's INT64_MIN
+    test r8d, r8d
+    jz .Lconvert_loop
+    test rdi, rdi
+    jns .Lconvert_loop
+    # It's INT64_MIN; treat as unsigned 9223372036854775808
+    # We handle by using the unsigned value directly
+    # rdi = 9223372036854775808 as unsigned (bit pattern 0x8000000000000000)
+    # We'll divide as unsigned
+
+.Lconvert_loop:
+    # rdi = absolute value (unsigned)
+    xor edx, edx
+    mov rax, rdi
+    # divide by 10
+    mov rcx, 10
+    div rcx    # rax = quotient, rdx = remainder (this is unsigned div)
+    # wait, we need to handle the case where rdi could be 9223372036854775808
+    # unsigned div is fine since rdi is set up correctly
+    add dl, '0'
+    mov byte ptr [rsp + r9], dl
+    dec r9
+    mov rdi, rax
+    test rdi, rdi
+    jnz .Lconvert_loop
+    
+    # r9 points to last written pos - 1; digits start at rsp+r9+1
+    # If negative, write '-'
+    test r8d, r8d
+    jz .Lno_sign
+    mov byte ptr [rsp + r9], '-'
+    dec r9
+.Lno_sign:
+    
+    # Copy from rsp+r9+1 to rsp+22 (inclusive) to out_buf+r14
+    lea rsi, [rsp + r9 + 1]
+    # length = 23 - r9
+    mov rcx, 23
+    sub rcx, r9
+    # write rcx bytes
+    lea rdi, [rip + out_buf]
+    add rdi, r14
+    # copy loop
+.Lcopy_loop:
+    test rcx, rcx
+    jz .Lcopy_done
+    movzx eax, byte ptr [rsi]
+    mov byte ptr [rdi], al
+    inc rsi
+    inc rdi
+    inc r14
+    dec rcx
+    jmp .Lcopy_loop
+.Lcopy_done:
+    # Write newline
+    lea rdi, [rip + out_buf]
+    mov byte ptr [rdi + r14], 0x0A
+    inc r14
+    
+    add rsp, 24
+    
+    pop r13   # restore next line pos
+    jmp process_lines
+
+line_error:
+    add rsp, 24   # clean up digit buffer if allocated... 
+    # Hmm, this is tricky - we might jump here before or after the sub rsp,24
+    # Need to fix control flow
+
+    pop r13
+    # Write "error\n" to out_buf
+    lea rsi, [rip + error_msg]
+    lea rdi, [rip + out_buf]
+    add rdi, r14
+    mov byte ptr [rdi + 0], 'e'
+    mov byte ptr [rdi + 1], 'r'
+    mov byte ptr [rdi + 2], 'r'
+    mov byte ptr [rdi + 3], 'o'
+    mov byte ptr [rdi + 4], 'r'
+    mov byte ptr [rdi + 5], 0x0A
+    add r14, 6
+    jmp process_lines
+
+flush_and_exit:
+    # Write out_buf to stdout
+    test r14, r14
+    jz .Lexit
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + out_buf]
+    mov rdx, r14
+    syscall
+.Lexit:
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+The control flow for `line_error` is broken because it's reachable from different stack states. Let me rewrite this cleanly with proper stack discipline and no such issues.
+
+.globl _start
+
+.section .rodata
+str_error:
+    .ascii "error\n"
+
+.bss
+    .align 8
+input_buf:
+    .zero 65536
+    .align 8
+rpn_stack:
+    .zero 512
+    .align 8
+out_buf:
+    .zero 131072
+
+.text
+
+# print_int: rdi = int64 value, r14 = out_buf index (updated on return)
+print_int:
+    push rbx
+    push r12
+    push r13
+    
+    mov rbx, rdi
+    xor r12d, r12d   # negative flag
+    
+    test rbx, rbx
+    jns .Lpi_pos
+    mov r12d, 1
+    neg rbx
+    # check for INT64_MIN overflow
+    test rbx, rbx
+    jns .Lpi_pos
+    # rbx == INT64_MIN still (overflow), handle specially
+    # Print as: sign + "9223372036854775808"
+    # Easiest: just use unsigned division
+
+.Lpi_pos:
+    # Build digit string right-to-left in a 24-byte stack buffer
+    sub rsp, 24
+    mov r13d, 23
+    
+.Lpi_digit:
+    xor edx, edx
+    mov rax, rbx
+    mov rcx, 10
+    div rcx
+    add dl, '0'
+    mov byte ptr [rsp + r13], dl
+    dec r13
+    mov rbx, rax
+    test rbx, rbx
+    jnz .Lpi_digit
+    
+    test r12d, r12d
+    jz .Lpi_no_sign
+    mov byte ptr [rsp + r13], '-'
+    dec r13
+.Lpi_no_sign:
+    
+    inc r13   # r13 = start index of string in buffer
+    # length = 23 - r13 + 1 = 24 - r13... wait
+    # digits occupy rsp+r13 .. rsp+23 inclusive = 23-r13+1 = 24-r13 bytes
+
+    lea rsi, [rip + out_buf]
+    lea rdi, [rsp + r13]  # Hmm, can't use rdi for both
+    # Actually let me just copy byte by byte
+    
+    mov rcx, 23
+    sub rcx, r13
+    inc rcx   # length
+
+.Lpi_copy:
+    movzx eax, byte ptr [rsp + r13]
+    lea rbx, [rip + out_buf]
+    mov byte ptr [rbx + r14], al
+    inc r14
+    inc r13
+    dec rcx
+    jnz .Lpi_copy
+    
+    # newline
+    lea rbx, [rip + out_buf]
+    mov byte ptr [rbx + r14], 0x0A
+    inc r14
+    
+    add rsp, 24
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+The register conflict (rdi used for index but also for lea) is an issue. Let me just rewrite the whole thing carefully and cleanly from scratch.
+
+.globl _start
+
+.bss
+    .align 8
+input_buf:
+    .zero 65536
+    .align 8
+rpn_stack:
+    .zero 512
+    .align 8
+out_buf:
+    .zero 131072
+
+.section .rodata
+str_error:
+    .ascii "error\n"
+str_error_len = . - str_error
+
+.text
+
+# ---- print_int ----
+# Input:  rdi = int64 to print
+# In/Out: r14 = out_buf write index (updated)
+# Clobbers: rax, rcx, rdx, rsi (saves rbx, r12, r13 on stack)
+print_int:
+    push rbx
+    push r12
+    push r13
+    
+    mov rbx, rdi       # value
+    xor r12d, r12d     # sign flag: 0 = positive
+    
+    test rbx, rbx
+    jns .Lpi_abs
+    mov r12d, 1
+    neg rbx
+    # If rbx is still negative, it was INT64_MIN; neg overflowed - that's fine,
+    # unsigned division will produce correct digits (9223372036854775808)
+.Lpi_abs:
+    
+    # Digit buffer: 24 bytes on stack, build right-to-left
+    sub rsp, 24
+    mov r13d, 23       # write index (from right)
+
+.Lpi_loop:
+    xor edx, edx
+    mov rax, rbx
+    mov rcx, 10
+    div rcx            # rax = quotient, rdx = remainder
+    add dl, '0'
+    mov byte ptr [rsp + r13], dl
+    dec r13
+    mov rbx, rax
+    test rbx, rbx
+    jnz .Lpi_loop
+
+    # Write sign if needed
+    test r12d, r12d
+    jz .Lpi_nosign
+    mov byte ptr [rsp + r13], '-'
+    dec r13
+.Lpi_nosign:
+    inc r13            # r13 = first valid byte index in buffer
+    
+    # Copy rsp[r13..23] to out_buf[r14..]
+.Lpi_copy:
+    movzx eax, byte ptr [rsp + r13]
+    lea rcx, [rip + out_buf]
+    mov byte ptr [rcx + r14], al
+    inc r14
+    inc r13
+    cmp r13d, 24
+    jl .Lpi_copy
+    
+    # Newline
+    lea rcx, [rip + out_buf]
+    mov byte ptr [rcx + r14], 0x0A
+    inc r14
+    
+    add rsp, 24
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ---- _start ----
+_start:
+    # r12 = bytes in input_buf
+    # r13 = line/input scan position
+    # r14 = out_buf write index
+    xor r12d, r12d
+    xor r14d, r14d
+
+.Lread_loop:
+    mov rax, 0
+    mov rdi, 0
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov rdx, 65536
+    sub rdx, r12
+    jle .Ldone_read
+    syscall
+    test rax, rax
+    jle .Ldone_read
+    add r12, rax
+    cmp r12, 65536
+    jl .Lread_loop
+
+.Ldone_read:
+    # r12 = total input bytes
+    xor r13d, r13d     # scan position
+
+.Lline_loop:
+    cmp r13, r12
+    jge .Lflush_exit
+
+    # Find end of line: scan for 0x0A or end of input
+    # r15 = line start
+    mov r15, r13
+
+.Lfind_eol:
+    cmp r13, r12
+    jge .Leol_found
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    inc r13
+    cmp cl, 0x0A
+    jne .Lfind_eol
+
+.Leol_found:
+    # Line content: input_buf[r15 .. line_end)
+    # r13 now points past the newline (or at r12 if no newline at end)
+    # Determine line_end: if byte before r13 is 0x0A, exclude it
+    mov rbx, r13
+    cmp rbx, r15
+    je .Ldo_eval
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + rbx - 1]
+    cmp cl, 0x0A
+    jne .Ldo_eval
+    dec rbx   # rbx = line content end (exclusive of newline)
+
+.Ldo_eval:
+    # Evaluate line input_buf[r15 .. rbx)
+    # Save r13 (next-line position) since we'll use r13 as token scanner
+    push r13
+    # Save rbx as line end
+    push rbx
+
+    # rpn stack depth in r11
+    xor r11d, r11d
+    
+    # r13 = current position in line (token scanner)
+    mov r13, r15
+
+.Ltoken_loop:
+    # Skip whitespace
+    cmp r13, rbx
+    jge .Lcheck_stack
+
+.Lskip_ws:
+    cmp r13, rbx
+    jge .Lcheck_stack
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x20
+    je .Lws_inc
+    cmp cl, 0x09
+    jne .Lhas_token
+.Lws_inc:
+    inc r13
+    jmp .Lskip_ws
+
+.Lhas_token:
+    # Token starts at r13; find end
+    mov r15, r13   # token start (reuse r15 since line start no longer needed)
+
+.Lfind_tend:
+    cmp r13, rbx
+    jge .Ltend_found
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x20
+    je .Ltend_found
+    cmp cl, 0x09
+    je .Ltend_found
+    inc r13
+    jmp .Lfind_tend
+
+.Ltend_found:
+    # Token: input_buf[r15 .. r13), length = r13 - r15
+    mov rcx, r13
+    sub rcx, r15   # rcx = token length
+
+    # Check for single-char operators
+    cmp rcx, 1
+    jne .Ltry_num
+
+    lea rax, [rip + input_buf]
+    movzx edx, byte ptr [rax + r15]
+    
+    cmp dl, '+'
+    je .Lop_add
+    cmp dl, '-'
+    je .Lop_sub
+    cmp dl, '*'
+    je .Lop_mul
+    cmp dl, '/'
+    je .Lop_div
+    cmp dl, '%'
+    je .Lop_mod
+    # fall through to try as number (single digit)
+
+.Ltry_num:
+    # Parse integer literal: optional '-' then 1..18 digits
+    # r15 = start, rcx = length
+    lea rsi, [rip + input_buf]
+    add rsi, r15
+
+    xor r8d, r8d     # negative = 0
+    
+    # Check leading '-'
+    movzx eax, byte ptr [rsi]
+    cmp al, '-'
+    jne .Lno_neg2
+    inc r8d
+    inc rsi
+    dec rcx
+.Lno_neg2:
+    # Need 1..18 digits
+    cmp rcx, 0
+    je .Ltoken_error
+    cmp rcx, 18
+    jg .Ltoken_error
+
+    xor r9, r9   # accumulator
+.Lparse_digit:
+    test rcx, rcx
+    jz .Lparse_done
+    movzx eax, byte ptr [rsi]
+    sub eax, '0'
+    cmp eax, 9
+    ja .Ltoken_error
+    imul r9, r9, 10
+    add r9, rax
+    inc rsi
+    dec rcx
+    jmp .Lparse_digit
+
+.Lparse_done:
+    test r8d, r8d
+    jz .Lpush_val
+    neg r9
+.Lpush_val:
+    # Check stack not full (max 64 entries)
+    cmp r11, 64
+    jge .Ltoken_error
+    lea rax, [rip + rpn_stack]
+    mov qword ptr [rax + r11*8], r9
+    inc r11
+    jmp .Ltoken_loop
+
+.Ltoken_error:
+    pop rbx    # discard saved line end
+    pop r13    # restore next-line position
+    jmp .Lwrite_error
+
+    # --- Operators ---
+    # Need at least 2 items on stack
+.Lop_add:
+    cmp r11, 2
+    jl .Lop_error
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    add rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltoken_loop
+
+.Lop_sub:
+    cmp r11, 2
+    jl .Lop_error
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    sub rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltoken_loop
+
+.Lop_mul:
+    cmp r11, 2
+    jl .Lop_error
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    imul rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltoken_loop
+
+.Lop_div:
+    cmp r11, 2
+    jl .Lop_error
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]    # b
+    mov rdx, qword ptr [rax + r11*8 - 16]   # a
+    test rcx, rcx
+    jz .Lop_error
+    # Check INT64_MIN / -1
+    mov r9, 0x8000000000000000
+    cmp rdx, r9
+    jne .Ldiv_ok2
+    cmp rcx, -1
+    je .Lop_error
+.Ldiv_ok2:
+    # Save stack pointer reg temporarily
+    # idiv uses rax:rdx, clobbers rdx
+    # We have a = rdx, b = rcx
+    push rcx       # save b
+    mov rax, rdx   # a -> rax
+    cqo            # sign extend to rdx:rax
+    pop rcx        # restore b
+    idiv rcx       # quotient in rax
+    dec r11
+    lea r9, [rip + rpn_stack]
+    mov qword ptr [r9 + r11*8 - 8], rax
+    jmp .Ltoken_loop
+
+.Lop_mod:
+    cmp r11, 2
+    jl .Lop_error
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]    # b
+    mov rdx, qword ptr [rax + r11*8 - 16]   # a
+    test rcx, rcx
+    jz .Lop_error
+    mov r9, 0x8000000000000000
+    cmp rdx, r9
+    jne .Lmod_ok2
+    cmp rcx, -1
+    je .Lop_error
+.Lmod_ok2:
+    push rcx
+    mov rax, rdx
+    cqo
+    pop rcx
+    idiv rcx       # remainder in rdx
+    dec r11
+    lea r9, [rip + rpn_stack]
+    mov qword ptr [r9 + r11*8 - 8], rdx
+    jmp .Ltoken_loop
+
+.Lop_error:
+    pop rbx
+    pop r13
+    jmp .Lwrite_error
+
+.Lcheck_stack:
+    # Must have exactly 1 item
+    cmp r11, 1
+    jne .Lstack_error
+
+    # Print result
+    lea rax, [rip + rpn_stack]
+    mov rdi, qword ptr [rax]
+    
+    pop rbx    # discard saved line end (rbx restored)
+    pop r13    # restore next-line position
+    
+    call print_int
+    jmp .Lline_loop
+
+.Lstack_error:
+    pop rbx
+    pop r13
+
+.Lwrite_error:
+    # Write "error\n" to out_buf
+    lea rax, [rip + out_buf]
+    mov byte ptr [rax + r14 + 0], 'e'
+    mov byte ptr [rax + r14 + 1], 'r'
+    mov byte ptr [rax + r14 + 2], 'r'
+    mov byte ptr [rax + r14 + 3], 'o'
+    mov byte ptr [rax + r14 + 4], 'r'
+    mov byte ptr [rax + r14 + 5], 0x0A
+    add r14, 6
+    jmp .Lline_loop
+
+.Lflush_exit:
+    # Write out_buf if any bytes
+    test r14, r14
+    jz .Lexit_now
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + out_buf]
+    mov rdx, r14
+    syscall
+
+.Lexit_now:
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+Now let me check for issues:
+
+1. In `.Lop_div`/`.Lop_mod`: I use `push rcx` / `pop rcx` around `cqo` - but `cqo` only touches `rdx`, so after `cqo`, `rdx` is the sign extension of `rax`. Since `rdx` was `a` and I moved it to `rax`, this should be fine. But wait - at the point of `cqo`, `rax = rdx (a)`, and `cqo` sign-extends `rax` into `rdx:rax`. Then `idiv rcx` divides `rdx:rax` by `rcx`. That's correct.
+
+2. In `print_int`: the `div rcx` instruction - when `rbx` has bit 63 set (INT64_MIN negated still has bit 63 set), `div` treats `rax` as unsigned 64-bit, so it will correctly compute `9223372036854775808 / 10`. This is correct since `rdx=0` and the value fits in 64 bits.
+
+3. The `cmp r13d, 24` in the copy loop - but `r13d` is the lower 32 bits of `r13`. Since we modified `r13` via `inc r13` using 64-bit form... wait, I wrote `inc r13` for 64-bit and then `cmp r13d, 24` for 32-bit comparison. That's comparing the 32-bit version. Since r13 starts ≥0 and < 24, this is fine.
+
+Actually wait - in `print_int`, I save and restore `r13` with `push r13`/`pop r13` at the top, but then I use `r13` as the buffer index. That's fine since I saved it.
+
+But there's a problem: `r14` is used as global out_buf write index, and `print_int` modifies it. That's intentional.
+
+Let me also check: in the main loop, after `.Lcheck_stack`, I do `pop rbx` / `pop r13` to get the values pushed at `.Ldo_eval` (which were `push r13` / `push rbx` - note the order: I push r13 first, then rbx; so pop order should be rbx first, then r13). Let me re-verify:
+
+```
+push r13    # saved next-line pos
+push rbx    # saved line end
+...
+pop rbx     # restores line end (into rbx - fine, we don't need it after)
+pop r13     # restores next-line pos
+```
+
+Wait, stack is LIFO: push r13 first (goes deeper), push rbx second (on top). Pop rbx first (top), pop r13 second. ✓
+
+One issue: in `.Ltoken_error` and `.Lop_error`, I do:
+```
+pop rbx
+pop r13
+```
+But at the error jump points, the stack has exactly `push r13` and `push rbx` from `.Ldo_eval` on it (no other pushes in between for the token parsing path). Let me verify:
+
+- `.Ldo_eval`: `push r13`, `push rbx`
+- `.Ltoken_loop` → `.Lhas_token` → `.Ltry_num` → `.Ltoken_error`: no extra pushes, correct
+- `.Lop_add`/`.Lop_sub`/`.Lop_mul`: no pushes → `.Lop_error`: correct
+- `.Lop_div`: `push rcx` then potentially `jmp .Lop_error` BEFORE `push rcx`? Let me check: `.Lop_div` checks `r11<2` → `.Lop_error` (no push yet ✓), then `test rcx,rcx` jz → `.Lop_error` (no push ✓), then `cmp rdx,r9` / `cmp rcx,-1` → `.Lop_error` (no push ✓), then `push rcx` ... so the `push rcx` only happens in the success path. After `idiv`, we continue to `.Ltoken_loop` - but we already did `pop rcx`, so stack is clean. ✓
+
+Same for `.Lop_mod`. ✓
+
+Also: `.Lcheck_stack` jumps to `.Lstack_error` if not 1 item - no extra pushes at that point, then:
+```
+.Lstack_error:
+    pop rbx
+    pop r13
+```
+✓
+
+Now let me also think about the `out_buf` size. Each line can produce at most 21 bytes for a number (20 digits + newline) or 6 bytes for "error\n". With 65536 input bytes, the maximum number of lines... a line like "1\n" = 2 bytes → produces "1\n" = 2 bytes output. Worst case for output growth: each 1-byte input line + newline = 2 bytes in, 21 bytes out. So 65536/2 * 21 ≈ 688,128 bytes. My out_buf of 131,072 is too small!
+
+Let me recalculate: actually the maximum output per line is 21 bytes (20 digit + newline for INT64_MIN) + sign = `-9223372036854775808\n` = 21 bytes, or `error\n` = 6 bytes. 
+
+Minimum input per line to get a result: a single-digit number token + newline = 2 bytes → 21 bytes out. So ratio can be 21/2 = 10.5x.
+
+65536 bytes input / 2 bytes per line = 32768 lines × 21 bytes = 688,128 bytes max output.
+
+I need a larger out_buf. Let me increase to 720,000 bytes. But the total BSS limit is 1 MiB = 1,048,576 bytes. We have:
+- input_buf: 65,536
+- rpn_stack: 512
+- out_buf: needs ~688,128
+
+Total: 65,536 + 512 + 688,128 = 754,176 < 1,048,576. Fine.
+
+But wait - alternatively, I could just flush the output buffer whenever it gets close to full, or just write directly. Actually, let me just write each line's output directly with the write syscall rather than buffering. That avoids the buffer size issue entirely, and simplifies things. Each write call is for one line's result (at most 21 bytes), so the overhead is acceptable.
+
+Actually, re-reading the spec: "Every output byte must be written before the program exits." So as long as I write everything, it's fine. Let me write directly per-line to avoid the buffer size concern.
+
+But `write` is a syscall and there could be up to 32768 lines... that's 32768 syscalls for output plus ~32768+ for input. Total ~65536 syscalls, well within 50M instructions.
+
+Actually, to keep it simple, let me just increase the out_buf to 720896 bytes (rounding up) and keep the buffered approach. Or I can flush per-line.
+
+Let me go with direct per-line writes using a small temporary buffer (on the stack or in BSS). Here's the revised approach:
+
+For output, I'll build each line's output in a small BSS buffer (24 bytes for a number + newline) and write it immediately.
+
+Actually let me just use a stack buffer for the number-to-string conversion and write that directly. For errors, I can write "error\n" directly.
+
+Here's the cleaner design:
+
+- Read all input into `input_buf` (65536 bytes BSS)
+- For each line, evaluate RPN
+- Write result directly via `write` syscall (small stack buffer)
+
+This eliminates the large `out_buf` entirely. But we need to be careful that `write` doesn't return partial writes - for small buffers (< pipe buffer = 4096), this won't happen in practice, but technically it could. For this problem's purposes, it's fine.
+
+Let me write the final clean version:
+
+.globl _start
+
+.bss
+    .align 8
+input_buf:
+    .zero 65536
+    .align 8
+rpn_stack:
+    .zero 512
+
+.section .rodata
+str_error:
+    .ascii "error\n"
+str_error_len = . - str_error
+
+.text
+
+# write_result: writes number in rdi to stdout
+# Uses a 24-byte stack buffer
+# Clobbers: rax, rcx, rdx, rsi, rdi (all caller-saved anyway or we save)
+# We'll make this a function that clobbers rax, rcx, rdx, rsi (save rdi on entry)
+write_result:
+    push rbx
+    push r12
+    
+    mov rbx, rdi
+    xor r12d, r12d   # sign flag
+    
+    test rbx, rbx
+    jns .Lwr_pos
+    mov r12d, 1
+    neg rbx
+    # If still negative (INT64_MIN), unsigned div handles it correctly
+
+.Lwr_pos:
+    sub rsp, 24
+    mov ecx, 23      # write index
+
+.Lwr_digit:
+    xor edx, edx
+    mov rax, rbx
+    # Need to handle case where rbx = 0x8000000000000000 (INT64_MIN negated)
+    # div is unsigned, so this works fine
+    push rcx
+    mov rcx, 10
+    div rcx
+    pop rcx
+    add dl, '0'
+    mov byte ptr [rsp + rcx], dl
+    dec ecx
+    mov rbx, rax
+    test rbx, rbx
+    jnz .Lwr_digit
+
+    test r12d, r12d
+    jz .Lwr_nosign
+    mov byte ptr [rsp + rcx], '-'
+    dec ecx
+.Lwr_nosign:
+    inc ecx
+    # String at rsp+ecx, length = 23-ecx+1 = 24-ecx
+    # Add newline
+    mov byte ptr [rsp + 23], 0x0A
+    # Wait, that would overwrite the last digit if the number fills all 20 digits
+    # Better: put newline after the digits
+    # Length of number = 24 - ecx (not including newline yet)
+    # Let me recalculate: digits fill from ecx to 22 (index 23 is newline spot)
+    # Actually I started at index 23 for the last digit, so last digit IS at 23
+    # I need to put newline AFTER index 23
+    # So I need a 25-byte buffer
+    
+    # Let me redo: use 25-byte buffer, digits at [0..23], newline at [24]
+    # Hmm, this is getting messy. Let me just use a simpler approach.
+
+This is getting complicated. Let me just use 32 bytes on the stack and build the string differently.
+
+Let me write the full final version carefully, handling all edge cases:
+
+.globl _start
+
+.bss
+    .align 8
+input_buf:
+    .zero 65536
+    .align 8
+rpn_stack:
+    .zero 512
+
+.section .rodata
+str_error:
+    .ascii "error\n"
+
+.text
+
+_start:
+    # Read all input
+    xor r12d, r12d   # r12 = bytes read
+
+.Lread_more:
+    mov rax, 0
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov rdx, 65536
+    sub rdx, r12
+    jle .Lread_done
+    syscall
+    test rax, rax
+    jle .Lread_done
+    add r12, rax
+    cmp r12, 65536
+    jl .Lread_more
+
+.Lread_done:
+    # r12 = total input bytes
+    xor r13d, r13d   # r13 = current input position
+
+.Lline_start:
+    cmp r13, r12
+    jge .Lexit_prog
+
+    # Find line: from r13 to end-of-line
+    mov r15, r13     # line start
+
+.Lscan_eol:
+    cmp r13, r12
+    jge .Leol_done
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    inc r13
+    cmp cl, 0x0A
+    jne .Lscan_eol
+.Leol_done:
+    # r13 = position after newline (or = r12 if no newline)
+    # line content = input_buf[r15 .. line_content_end)
+    mov rbx, r13
+    # Remove trailing newline from content end
+    lea rax, [rip + input_buf]
+    cmp rbx, r15
+    je .Leval_start
+    cmp byte ptr [rax + rbx - 1], 0x0A
+    jne .Leval_start
+    dec rbx
+.Leval_start:
+    # Line: input_buf[r15..rbx), r13 saved as next position
+    # Evaluate RPN
+    # r11 = stack depth
+    # rbp = scan position in line
+    xor r11d, r11d
+    mov rbp, r15
+
+.Lscan_tokens:
+    # Skip whitespace
+.Lskip_ws2:
+    cmp rbp, rbx
+    jge .Lend_tokens
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + rbp]
+    cmp cl, 0x20
+    je .Lws2_adv
+    cmp cl, 0x09
+    jne .Lgot_token
+.Lws2_adv:
+    inc rbp
+    jmp .Lskip_ws2
+
+.Lgot_token:
+    # Token starts at rbp
+    mov r14, rbp    # token start (temporarily reuse r14)
+.Lfind_tend2:
+    cmp rbp, rbx
+    jge .Ltend2
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + rbp]
+    cmp cl, 0x20
+    je .Ltend2
+    cmp cl, 0x09
+    je .Ltend2
+    inc rbp
+    jmp .Lfind_tend2
+.Ltend2:
+    # Token: input_buf[r14..rbp), len = rbp - r14
+    mov rcx, rbp
+    sub rcx, r14   # token length
+
+    # Single-char operator check
+    cmp rcx, 1
+    jne .Lparse_literal
+    lea rax, [rip + input_buf]
+    movzx edx, byte ptr [rax + r14]
+    cmp dl, '+'
+    je .Ldo_add
+    cmp dl, '-'
+    je .Ldo_sub
+    cmp dl, '*'
+    je .Ldo_mul
+    cmp dl, '/'
+    je .Ldo_div
+    cmp dl, '%'
+    je .Ldo_mod
+
+.Lparse_literal:
+    # Parse: optional '-' then 1..18 decimal digits
+    lea rsi, [rip + input_buf]
+    add rsi, r14
+
+    xor r8d, r8d   # negative flag
+    movzx eax, byte ptr [rsi]
+    cmp al, '-'
+    jne .Llit_digits
+    inc r8d
+    inc rsi
+    dec rcx
+
+.Llit_digits:
+    cmp rcx, 0
+    je .Lline_err
+    cmp rcx, 18
+    jg .Lline_err
+    
+    xor r9, r9
+.Llit_dloop:
+    test rcx, rcx
+    jz .Llit_done
+    movzx eax, byte ptr [rsi]
+    sub eax, '0'
+    cmp eax, 9
+    ja .Lline_err
+    imul r9, r9, 10
+    add r9, rax
+    inc rsi
+    dec rcx
+    jmp .Llit_dloop
+.Llit_done:
+    test r8d, r8d
+    jz .Llit_push
+    neg r9
+.Llit_push:
+    cmp r11, 64
+    jge .Lline_err
+    lea rax, [rip + rpn_stack]
+    mov qword ptr [rax + r11*8], r9
+    inc r11
+    jmp .Lscan_tokens
+
+.Ldo_add:
+    cmp r11, 2
+    jl .Lline_err
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    add rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Lscan_tokens
+
+.Ldo_sub:
+    cmp r11, 2
+    jl .Lline_err
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    sub rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Lscan_tokens
+
+.Ldo_mul:
+    cmp r11, 2
+    jl .Lline_err
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    imul rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Lscan_tokens
+
+.Ldo_div:
+    cmp r11, 2
+    jl .Lline_err
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]    # b
+    mov rdx, qword ptr [rax + r11*8 - 16]   # a
+    test rcx, rcx
+    jz .Lline_err
+    mov r9, rdx
+    # check INT64_MIN / -1
+    mov r8, 0x8000000000000000
+    cmp r9, r8
+    jne .Ldiv2_ok
+    cmp rcx, -1
+    je .Lline_err
+.Ldiv2_ok:
+    mov rax, r9
+    cqo
+    idiv rcx
+    dec r11
+    lea r9, [rip + rpn_stack]
+    mov qword ptr [r9 + r11*8 - 8], rax
+    jmp .Lscan_tokens
+
+.Ldo_mod:
+    cmp r11, 2
+    jl .Lline_err
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    test rcx, rcx
+    jz .Lline_err
+    mov r9, rdx
+    mov r8, 0x8000000000000000
+    cmp r9, r8
+    jne .Lmod2_ok
+    cmp rcx, -1
+    je .Lline_err
+.Lmod2_ok:
+    mov rax, r9
+    cqo
+    idiv rcx
+    dec r11
+    lea r9, [rip + rpn_stack]
+    mov qword ptr [r9 + r11*8 - 8], rdx
+    jmp .Lscan_tokens
+
+.Lend_tokens:
+    cmp r11, 1
+    jne .Lline_err
+    # Print result
+    lea rax, [rip + rpn_stack]
+    mov rdi, qword ptr [rax]
+    call .Lprint_num
+    jmp .Lline_start
+
+.Lline_err:
+    # Write "error\n"
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + str_error]
+    mov rdx, 6
+    syscall
+    jmp .Lline_start
+
+.Lexit_prog:
+    mov rax, 60
+    xor edi, edi
+    syscall
+
+# .Lprint_num: print rdi as decimal + newline to stdout
+# Builds number in a 32-byte stack buffer, then writes
+.Lprint_num:
+    push rbx
+    push r12
+    push r13
+    
+    mov rbx, rdi
+    xor r12d, r12d
+    
+    test rbx, rbx
+    jns .Lpn_pos
+    inc r12d
+    neg rbx
+    # INT64_MIN stays negative after neg - unsigned div handles correctly
+
+.Lpn_pos:
+    # 32-byte stack buffer; build digits from index 30 downward, newline at 31
+    sub rsp, 32
+    mov byte ptr [rsp + 31], 0x0A
+    mov r13d, 30     # current write position
+
+.Lpn_dloop:
+    xor edx, edx
+    mov rax, rbx
+    mov rcx, 10
+    div rcx          # unsigned divide; rdx = digit
+    add dl, '0'
+    mov byte ptr [rsp + r13], dl
+    dec r13d
+    mov rbx, rax
+    test rbx, rbx
+    jnz .Lpn_dloop
+
+    # Write sign if negative
+    test r12d, r12d
+    jz .Lpn_nosign
+    mov byte ptr [rsp + r13], '-'
+    dec r13d
+.Lpn_nosign:
+    inc r13d         # r13d = start of string in buffer
+    # length = 32 - r13d
+    mov ecx, 32
+    sub ecx, r13d    # ecx = length including newline
+
+    # write syscall
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rsp + r13]
+    mov rdx, rcx
+    syscall
+
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+Wait, there's an issue in `.Lprint_num`: I use `div rcx` but `rcx` is used as the divisor. But earlier I did `mov rcx, 10` and `div rcx`. That overwrites rcx which I saved... actually I don't save rcx across the call. Let me check: before the call to `.Lprint_num`, what's in rcx? It could be anything (we just finished scanning a token). The function saves rbx, r12, r13 and uses rcx internally as a temp - that's fine since it's clobbering it.
+
+Actually wait - I declare `mov rcx, 10` and then `div rcx`. After `div rcx`, rax = quotient, rdx = remainder. `rcx` is preserved by `div`. So in the next iteration, `rcx` still = 10. That's fine - the loop always sets `mov rcx, 10` at the top... no wait, I only set it once before the loop! Let me check:
+
+```
+.Lpn_dloop:
+    xor edx, edx
+    mov rax, rbx
+    mov rcx, 10      ← set every iteration? No, it's inside the loop
+    div rcx
+```
+
+Actually I have `mov rcx, 10` INSIDE the loop (`.Lpn_dloop:`). Yes, it's the first instruction of the loop body... wait no:
+
+```
+.Lpn_dloop:
+    xor edx, edx
+    mov rax, rbx
+    mov rcx, 10
+    div rcx
+```
+
+Yes, `mov rcx, 10` is inside `.Lpn_dloop:` - it's the third instruction of the loop. So every iteration sets rcx=10. ✓
+
+But there's still an issue with `.Lprint_num` being a local label - it's `.Lprint_num:` and called with `call .Lprint_num`. Local labels starting with `.L` are supported? Actually in GNU as, `.L` prefix makes a label local to the file (not in the symbol table), but the label itself is valid. The `call .Lprint_num` should work.
+
+Also, there's an issue with `lea rsi, [rsp + r13]`. I'm using `r13d` (32-bit) but `lea rsi, [rsp + r13]` uses 64-bit. Since r13d is small and positive, this is fine as `r13` (zero-extended from r13d).
+
+Actually wait: `dec r13d` zeros the upper 32 bits of r13 due to the 32-bit operation... no, 32-bit register operations in x86-64 zero-extend to 64-bit. So `r13d = 30` means `r13 = 30`. After `dec r13d`, `r13 = 29`. ✓
+
+Let me also double-check the `lea rsi, [rsp + r13]` - `r13` here is the 64-bit register. Since `r13d` operations zero-extend, and the value is small positive, `r13 = r13d`. So `[rsp + r13]` = `[rsp + small_positive_value]`. ✓
+
+Now let me also think about the `write` calls. For each line, I'm making one `write` syscall for the result (or one for "error\n"). Up to 65536/2 = 32768 lines × 1 write each = 32768 write syscalls. Plus the reads. Total ≈ 65536 syscalls, fine.
+
+Now let me also check the token detection for single char: when I see `+`, `-`, `*`, `/`, `%` as a 1-char token, I jump to the operator. But what about a single digit `5`? A 1-char token that is a digit falls through to `.Lparse_literal`. Let me trace:
+- `cmp rcx, 1` / `jne .Lparse_literal` → NOT taken (rcx=1)
+- Load the byte, compare against operators: `+`, `-`, `*`, `/`, `%`
+- For `5`, none match → fall through to `.Lparse_literal` ✓
+
+What about `-0`? Token is "-0" (2 chars), not a single char.
+- Not caught by operator check
+- `.Lparse_literal`: rsi points to '-', sees '-', sets r8d=1, advances, rcx becomes 1
+- Parses '0' → r9=0
+- neg r9 → 0
+- Pushes 0 ✓
+
+What about just `-` (1 char)?
+- Single char check: matches `-` → `.Ldo_sub` ✓
+
+What about `--3` (3 chars)?
+- Not single char → `.Lparse_literal`
+- Sees `-`, advances, rcx=2
+- Next byte is `-`, `sub eax, '0'` = `-`-`0` = `-` = 0x2D-0x30 = -3, which is > 9 → error ✓
+
+What about `+5` (2 chars)?
+- Not single char → `.Lparse_literal`
+- First byte is `+`, not `-` → no sign flag
+- rcx=2, tries to parse `+` as digit: `+` = 0x2B, `0x2B - 0x30 = -5` as signed byte, but `eax` is unsigned after `movzx eax` and `sub eax, '0'`. `0x2B - 0x30 = 0xFFFFFFFB` in 32-bit unsigned. `cmp eax, 9` → `0xFFFFFFFB > 9` → error ✓
+
+What about `1a`?
+- Not single char → `.Lparse_literal`
+- No '-' sign
+- Parses `1` → r9=1, then `a`: `'a' - '0' = 0x61-0x30 = 0x31 = 49 > 9` → error ✓
+
+What about empty line?
+- r15 = r13 = line start (let's say both point to the newline)
+- After removing newline: rbx = r15 (empty content)
+- `.Lscan_tokens` → `.Lskip_ws2`: rbp=r15=rbx → `cmp rbp, rbx` jge → `.Lend_tokens`
+- `.Lend_tokens`: r11=0, `cmp r11, 1` → not equal → `.Lline_err` ✓
+
+What about a line with only whitespace?
+- Same: skip all whitespace → rbp=rbx → end_tokens → r11=0 → error ✓
+
+The logic seems correct. Now let me also re-examine the r14 usage. In the main loop I use r14 as `token start` temporarily:
+```
+.Lgot_token:
+    mov r14, rbp    # token start
+```
+
+But `r14` was originally my out_buf write index. Wait - I changed the design to not use an out_buf. Let me check: in the revised design (using direct write syscalls), r14 is used as a temporary for token start. That's fine.
+
+But wait - what about when I call `.Lprint_num`? Inside `.Lprint_num`, I save r13 (via push/pop) but NOT r14. After `.Lprint_num` returns, r14 might have been modified... but actually in `.Lprint_num` I don't use r14. Let me check: the function uses rbx, r12, r13, rcx, rdx, rax, rdi, rsi (for syscall). It does NOT use r14. ✓
+
+Also: after `.Lend_tokens` calls `.Lprint_num` and returns, we jump to `.Lline_start`. At that point, r13 = next line position (preserved since `.Lprint_num` saves/restores r13). r12 = total input bytes (preserved since `.Lprint_num` saves/restores r12). r15 = line start (not needed after eval). ✓
+
+Wait, `.Lprint_num` pushes and pops r13, r12. After the call, r12 and r13 are restored to what they were BEFORE the call. Before the call: r13 is the scan position within the current line (pointing to rbx = line end). But I need r13 to be the NEXT LINE position!
+
+Oh no, there's a register conflict. Let me re-examine:
+
+In the main flow:
+- `r12` = total input bytes (global)
+- `r13` = current input position (global) - advances through the input
+
+When processing a line, `r13` gets updated by `.Lscan_eol` to point past the newline. Then I save `r13` somehow? No, I don't save it - I just reuse `rbp` for the within-line scan!
+
+Wait let me re-read my code:
+
+```
+.Lscan_eol:        # r13 advances to end of line
+    ...
+.Leol_done:
+.Leval_start:
+    xor r11d, r11d
+    mov rbp, r15   ← rbp = line content start
+                      r13 = already past the newline
+```
+
+So `r13` = next line position (past newline) is preserved throughout the line evaluation, since within the line I use `rbp` as the scan pointer. ✓
+
+But in `.Lgot_token`, I use r14 for token start:
+```
+mov r14, rbp
+```
+
+Then in `.Lscan_tokens` I return to this, using r14 as token start. This is fine as long as r14 isn't clobbered between setting it and using it. Looking at `.Lfind_tend2` through `.Ltend2`: r14 is not modified. ✓
+
+Now, in `.Lprint_num`:
+- saves rbx, r12, r13 on stack
+- r13 at time of call = next line position (fine, restored after call)
+- r12 at time of call = total input bytes (fine, restored after call)
+
+After `call .Lprint_num` returns:
+- r12 = total input bytes (restored) ✓
+- r13 = next line position (restored) ✓
+- Then `jmp .Lline_start` ✓
+
+The fact that `.Lprint_num` saves/restores r12 and r13 means the global state is preserved. ✓
+
+One more thing to check: in `.Ldo_div`, I use `r8`, `r9` as temporaries. `r8` holds the INT64_MIN constant, `r9` holds a copy of `a`. These are caller-saved and don't interfere with the loop registers. ✓
+
+I think the code is correct. Let me also verify the `mov r9, 0x8000000000000000` - wait, I wrote `mov r8, 0x8000000000000000`. In x86-64, `mov r8, imm64` requires a REX prefix with the 64-bit immediate. GNU as should handle this. ✓
+
+Actually I need to double-check: `mov r8, 0x8000000000000000` - `0x8000000000000000` is a 64-bit immediate. The encoding `mov r64, imm64` (opcode B8+rd with REX.W) supports this. ✓
+
+Let me also think about overflow in the number parser. The spec says 1-18 digits. With 18 digits, the max is 999999999999999999 = ~10^18 - 1. INT64_MAX = 9223372036854775807 ≈ 9.2 × 10^18. So 18 digits (up to 999999999999999999) fits in int64. But wait: `-999999999999999999` is fine (absolute value < INT64_MAX). What about `-9223372036854775808`? That's 19 digits, which we reject with `cmp rcx, 18 / jg .Lline_err`. But the spec says "A literal with 19 or more digits is invalid." The spec doesn't require us to handle `MIN_INT64` as a literal - and indeed that would be 19 digits, so it's invalid as a literal. 
+
+The result of computation can be INT64_MIN, and we need to print that. The number of digits of `9223372036854775808` is 19 (the absolute value of INT64_MIN). Our print function handles this via unsigned division. Let me verify: `r12 = 1` (sign flag), `rbx = -INT64_MIN = INT64_MIN` (overflow, same bit pattern). Then `unsigned_div(INT64_MIN, 10)` → hmm, what's `0x8000000000000000 / 10`?
+
+`0x8000000000000000 = 9223372036854775808`
+`9223372036854775808 / 10 = 922337203685477580` with remainder `8`
+
+So first digit written is '8', at index 30. Then `922337203685477580 / 10 = 92233720368547758` remainder `0`... continuing until we get `9` with no remainder. All correct. The final print will show `-9223372036854775808\n`. ✓
+
+Now, one important thing: in `.Lprint_num`, I use `div rcx` for unsigned division. But `div` takes `rdx:rax` as the dividend. I have `xor edx, edx` to clear the high 64 bits, so the dividend is just `rax = rbx`. ✓
+
+Also, `div` by 10 where the quotient fits in 64 bits (since rbx < 2^64 and rbx/10 < 2^64). The quotient fits in 64 bits, so no divide-overflow exception. ✓
+
+Now let me put it all together cleanly. I also need to be careful about:
+1. The `lea rsi, [rsp + r13]` in `.Lprint_num` - at that point `r13` is in the function's local context (not the saved value from the outer scope, since we pushed/popped at the start). The local `r13d` is the buffer index.
+
+Wait, I'm confused again. In `.Lprint_num`:
+```
+push r13     ← saves outer r13 (next-line position)
+...
+mov r13d, 30  ← r13 now = 30 (buffer index)
+...
+dec r13d      ← decrements buffer index
+...
+lea rsi, [rsp + r13]  ← uses buffer index
+...
+pop r13       ← restores outer r13
+```
+
+This is fine! The `push r13` saves the value, and within the function, r13 is used as a local variable (buffer index). At `pop r13`, the outer value is restored. ✓
+
+One last thing: the `.Lline_err` handler writes "error\n" to stdout. But at that point, we might be in the middle of token scanning with r13 possibly modified. We just need to restore r13 to the next-line position, which was saved at the start of `.Lscan_eol`. Actually r13 IS the next-line position throughout the eval (I use rbp for within-line scanning). So `jmp .Lline_start` after `.Lline_err` will correctly pick up where we left off in the input. ✓
+
+Wait, there's one issue: after printing "error\n", we jump to `.Lline_start` with `cmp r13, r12`. At `.Lline_start`, we check if r13 >= r12 to exit. r13 = position after the error line's newline. ✓
+
+I think the code is correct. Let me write the final clean version:
+
+.globl _start
+
+.bss
+    .align 8
+input_buf:
+    .zero 65536
+    .align 8
+rpn_stack:
+    .zero 512
+
+.section .rodata
+str_error:
+    .ascii "error\n"
+
+.text
+
+.Lprint_num:
+    push rbx
+    push r12
+    push r13
+    
+    mov rbx, rdi
+    xor r12d, r12d
+    test rbx, rbx
+    jns .Lpn_abs
+    inc r12d
+    neg rbx
+.Lpn_abs:
+    sub rsp, 32
+    mov byte ptr [rsp + 31], 0x0A
+    mov r13d, 30
+
+.Lpn_loop:
+    xor edx, edx
+    mov rax, rbx
+    mov rcx, 10
+    div rcx
+    add dl, '0'
+    mov byte ptr [rsp + r13], dl
+    dec r13d
+    mov rbx, rax
+    test rbx, rbx
+    jnz .Lpn_loop
+
+    test r12d, r12d
+    jz .Lpn_ns
+    mov byte ptr [rsp + r13], '-'
+    dec r13d
+.Lpn_ns:
+    inc r13d
+    # string: rsp[r13 .. 31] inclusive, newline at 31
+    # length = 32 - r13d
+    mov ecx, 32
+    sub ecx, r13d
+    
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rsp + r13]
+    mov rdx, rcx
+    syscall
+    
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+_start:
+    xor r12d, r12d
+
+.Lread_loop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov rdx, 65536
+    sub rdx, r12
+    jle .Lread_done
+    syscall
+    test rax, rax
+    jle .Lread_done
+    add r12, rax
+    cmp r12, 65536
+    jl .Lread_loop
+
+.Lread_done:
+    xor r13d, r13d
+
+.Lnext_line:
+    cmp r13, r12
+    jge .Lexit_now
+
+    mov r15, r13
+
+.Lscan_nl:
+    cmp r13, r12
+    jge .Lnl_done
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    inc r13
+    cmp cl, 0x0A
+    jne .Lscan_nl
+.Lnl_done:
+    # r13 = past newline or = r12
+    # line end (content, without newline)
+    mov rbx, r13
+    cmp rbx, r15
+    je .Ldo_line
+    lea rax, [rip + input_buf]
+    cmp byte ptr [rax + rbx - 1], 0x0A
+    jne .Ldo_line
+    dec rbx
+
+.Ldo_line:
+    # Evaluate line input_buf[r15..rbx)
+    xor r11d, r11d   # stack depth
+    mov rbp, r15     # scan pos
+
+.Ltok_scan:
+    # skip whitespace
+.Ltok_skipws:
+    cmp rbp, rbx
+    jge .Ltok_end_line
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + rbp]
+    cmp cl, 0x20
+    je .Ltok_ws_adv
+    cmp cl, 0x09
+    jne .Ltok_got
+.Ltok_ws_adv:
+    inc rbp
+    jmp .Ltok_skipws
+
+.Ltok_got:
+    mov r14, rbp     # token start
+
+.Ltok_findend:
+    cmp rbp, rbx
+    jge .Ltok_end
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + rbp]
+    cmp cl, 0x20
+    je .Ltok_end
+    cmp cl, 0x09
+    je .Ltok_end
+    inc rbp
+    jmp .Ltok_findend
+.Ltok_end:
+    # token: input_buf[r14..rbp), len rcx = rbp - r14
+    mov rcx, rbp
+    sub rcx, r14
+
+    cmp rcx, 1
+    jne .Ltok_num
+
+    lea rax, [rip + input_buf]
+    movzx edx, byte ptr [rax + r14]
+    cmp dl, '+'
+    je .Top_add
+    cmp dl, '-'
+    je .Top_sub
+    cmp dl, '*'
+    je .Top_mul
+    cmp dl, '/'
+    je .Top_div
+    cmp dl, '%'
+    je .Top_mod
+
+.Ltok_num:
+    lea rsi, [rip + input_buf]
+    add rsi, r14
+    xor r8d, r8d
+    movzx eax, byte ptr [rsi]
+    cmp al, '-'
+    jne .Ltok_digs
+    inc r8d
+    inc rsi
+    dec rcx
+
+.Ltok_digs:
+    test rcx, rcx
+    jz .Lerr
+    cmp rcx, 18
+    jg .Lerr
+    xor r9, r9
+
+.Ltok_dloop:
+    test rcx, rcx
+    jz .Ltok_dpush
+    movzx eax, byte ptr [rsi]
+    sub eax, '0'
+    cmp eax, 9
+    ja .Lerr
+    imul r9, r9, 10
+    add r9, rax
+    inc rsi
+    dec rcx
+    jmp .Ltok_dloop
+
+.Ltok_dpush:
+    test r8d, r8d
+    jz .Ltok_push
+    neg r9
+.Ltok_push:
+    cmp r11, 64
+    jge .Lerr
+    lea rax, [rip + rpn_stack]
+    mov qword ptr [rax + r11*8], r9
+    inc r11
+    jmp .Ltok_scan
+
+.Top_add:
+    cmp r11, 2
+    jl .Lerr
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    add rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltok_scan
+
+.Top_sub:
+    cmp r11, 2
+    jl .Lerr
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    sub rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltok_scan
+
+.Top_mul:
+    cmp r11, 2
+    jl .Lerr
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    imul rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltok_scan
+
+.Top_div:
+    cmp r11, 2
+    jl .Lerr
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    test rcx, rcx
+    jz .Lerr
+    mov r9, rdx
+    mov r8, 0x8000000000000000
+    cmp r9, r8
+    jne .Tdiv_ok
+    cmp rcx, -1
+    je .Lerr
+.Tdiv_ok:
+    mov rax, r9
+    cqo
+    idiv rcx
+    dec r11
+    lea r9, [rip + rpn_stack]
+    mov qword ptr [r9 + r11*8 - 8], rax
+    jmp .Ltok_scan
+
+.Top_mod:
+    cmp r11, 2
+    jl .Lerr
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    test rcx, rcx
+    jz .Lerr
+    mov r9, rdx
+    mov r8, 0x8000000000000000
+    cmp r9, r8
+    jne .Tmod_ok
+    cmp rcx, -1
+    je .Lerr
+.Tmod_ok:
+    mov rax, r9
+    cqo
+    idiv rcx
+    dec r11
+    lea r9, [rip + rpn_stack]
+    mov qword ptr [r9 + r11*8 - 8], rdx
+    jmp .Ltok_scan
+
+.Ltok_end_line:
+    cmp r11, 1
+    jne .Lerr
+    lea rax, [rip + rpn_stack]
+    mov rdi, qword ptr [rax]
+    call .Lprint_num
+    jmp .Lnext_line
+
+.Lerr:
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + str_error]
+    mov rdx, 6
+    syscall
+    jmp .Lnext_line
+
+.Lexit_now:
+    mov rax, 60
+    xor edi, edi
+    syscall
+
+Hmm, local labels with `.L` prefix can be referenced from anywhere in the file, but I have `call .Lprint_num` where `.Lprint_num` is defined BEFORE `_start`. That should work in GNU as.
+
+Also, `mov r8, 0x8000000000000000` - I'm concerned about whether GNU as assembles this correctly. Let me use `movabs` form or just use the `-1 << 63` calculation... Actually `mov r8, 0x8000000000000000` in Intel syntax should work. Alternatively I can do:
+```
+xor r8d, r8d
+bts r8, 63
+```
+to set bit 63. That's cleaner. Or `mov r8, -9223372036854775808`.
+
+Actually, the most portable way in GNU as Intel syntax is:
+```
+mov r8, -9223372036854775808
+```
+But I'm not sure if GNU as handles negative 64-bit immediates cleanly in Intel syntax. Let me use `bts`:
+
+Actually `mov r64, imm64` is a valid encoding and GNU as should handle `0x8000000000000000`. Let me just keep it.
+
+Let me also reconsider the `imul r9, r9, 10` in the parser. `r9` accumulates the decimal value. For 18 digits, the max value is 999999999999999999 ≈ 10^18, which fits in a signed 64-bit integer (max ~9.2 × 10^18). The `imul` operation: if the result overflows, we get the low 64 bits (and flags set, but we ignore them). The spec says a literal with 19+ digits is invalid, and with ≤18 digits, the value fits in int64 (unsigned). But wait: what about a negative number like `-9999999999999999999` (18 nines)? That's 18 digits after the `-`, value = 999999999999999999, which we negate → -999999999999999999. This fits in int64. ✓
+
+What about edge case: 18-digit literal `9999999999999999999`... wait that's 19 digits. 18 digits max = `999999999999999999` ≈ 10^18. That fits in uint64 (max ~1.8 × 10^19) but NOT in int64 (max ~9.2 × 10^18). The spec says a literal with 19+ digits is invalid, but a literal with 18 digits COULD be > INT64_MAX. For example, `9999999999999999999` is 19 digits (invalid), but `9223372036854775808` is 19 digits (invalid). What about `9223372036854775807` (18 digits + leading 9)? That's 19 chars... wait:
+
+`9223372036854775807` = INT64_MAX, which has 19 digits. So 18 decimal digits can represent at most `999999999999999999` which is less than INT64_MAX. So all 18-digit non-negative literals fit in int64 as positive values. ✓
+
+For negative: `-999999999999999999` → value is -999999999999999999, which is > INT64_MIN. ✓
+
+So my parser is correct: 1-18 digits means the absolute value is at most 999999999999999999, which fits in int64 both positive and negative. The `imul r9, r9, 10` accumulation won't overflow for ≤18 digits. ✓
+
+Actually wait: `imul r9, r9, 10` for the INTERMEDIATE values. After processing 18 digits, the max intermediate before the last step is `99999999999999999 * 10 = 999999999999999990`. That fits. But what about during the intermediate steps? The largest intermediate is `9 * 10^17 * 10 = 9 * 10^18 = 9000000000000000000`. That's about `9 × 10^18`, which is less than INT64_MAX = `9.22 × 10^18`. ✓
+
+Alright, I'm confident the code is correct. Let me finalize it.
+
+One thing I notice: I call `.Lprint_num` from `_start` with `call .Lprint_num`, but `.Lprint_num` is defined in `.text` before `_start`. The label is in the same section, same file. This should work. ✓
+
+Also: `lea rsi, [rsp + r13]` in `.Lprint_num` - at that point `r13` = r13d (zero-extended) = small index (1-21). `rsp` is aligned. This correctly points into the stack buffer. ✓
+
+Let me finalize the assembly. I'll write it out one more time cleanly:
+
+.globl _start
+
+.bss
+    .align 8
+input_buf:
+    .zero 65536
+    .align 8
+rpn_stack:
+    .zero 512
+
+.section .rodata
+str_error:
+    .ascii "error\n"
+
+.text
+
+.Lprint_num:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    xor r12d, r12d
+    test rbx, rbx
+    jns .Lpn_pos
+    mov r12d, 1
+    neg rbx
+.Lpn_pos:
+    sub rsp, 32
+    mov byte ptr [rsp + 31], 0x0A
+    mov r13d, 30
+.Lpn_digit:
+    xor edx, edx
+    mov rax, rbx
+    mov rcx, 10
+    div rcx
+    add dl, '0'
+    mov byte ptr [rsp + r13], dl
+    dec r13d
+    mov rbx, rax
+    test rbx, rbx
+    jnz .Lpn_digit
+    test r12d, r12d
+    jz .Lpn_nosign
+    mov byte ptr [rsp + r13], '-'
+    dec r13d
+.Lpn_nosign:
+    inc r13d
+    mov ecx, 32
+    sub ecx, r13d
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rsp + r13]
+    mov rdx, rcx
+    syscall
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+_start:
+    xor r12d, r12d
+.Lrdloop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov rdx, 65536
+    sub rdx, r12
+    jle .Lrddone
+    syscall
+    test rax, rax
+    jle .Lrddone
+    add r12, rax
+    cmp r12, 65536
+    jl .Lrdloop
+.Lrddone:
+    xor r13d, r13d
+
+.Llinebeg:
+    cmp r13, r12
+    jge .Lexit0
+    mov r15, r13
+
+.Lfindnl:
+    cmp r13, r12
+    jge .Lnldone
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    inc r13
+    cmp cl, 0x0A
+    jne .Lfindnl
+.Lnldone:
+    mov rbx, r13
+    cmp rbx, r15
+    je .Lruneval
+    lea rax, [rip + input_buf]
+    cmp byte ptr [rax + rbx - 1], 0x0A
+    jne .Lruneval
+    dec rbx
+
+.Lruneval:
+    xor r11d, r11d
+    mov rbp, r15
+
+.Ltscan:
+.Lskipws:
+    cmp rbp, rbx
+    jge .Llinedone
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + rbp]
+    cmp cl, 0x20
+    je .Lwsadv
+    cmp cl, 0x09
+    jne .Ltokstart
+.Lwsadv:
+    inc rbp
+    jmp .Lskipws
+
+.Ltokstart:
+    mov r14, rbp
+.Ltokend:
+    cmp rbp, rbx
+    jge .Ltokgot
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + rbp]
+    cmp cl, 0x20
+    je .Ltokgot
+    cmp cl, 0x09
+    je .Ltokgot
+    inc rbp
+    jmp .Ltokend
+.Ltokgot:
+    mov rcx, rbp
+    sub rcx, r14
+
+    cmp rcx, 1
+    jne .Lparsenum
+
+    lea rax, [rip + input_buf]
+    movzx edx, byte ptr [rax + r14]
+    cmp dl, '+'
+    je .Laddop
+    cmp dl, '-'
+    je .Lsubop
+    cmp dl, '*'
+    je .Lmulop
+    cmp dl, '/'
+    je .Ldivop
+    cmp dl, '%'
+    je .Lmodop
+
+.Lparsenum:
+    lea rsi, [rip + input_buf]
+    add rsi, r14
+    xor r8d, r8d
+    movzx eax, byte ptr [rsi]
+    cmp al, '-'
+    jne .Lparsepos
+    inc r8d
+    inc rsi
+    dec rcx
+.Lparsepos:
+    test rcx, rcx
+    jz .Lerror
+    cmp rcx, 18
+    jg .Lerror
+    xor r9, r9
+.Lparsedigit:
+    test rcx, rcx
+    jz .Lparsedone
+    movzx eax, byte ptr [rsi]
+    sub eax, '0'
+    cmp eax, 9
+    ja .Lerror
+    imul r9, r9, 10
+    add r9, rax
+    inc rsi
+    dec rcx
+    jmp .Lparsedigit
+.Lparsedone:
+    test r8d, r8d
+    jz .Lparsepush
+    neg r9
+.Lparsepush:
+    cmp r11, 64
+    jge .Lerror
+    lea rax, [rip + rpn_stack]
+    mov qword ptr [rax + r11*8], r9
+    inc r11
+    jmp .Ltscan
+
+.Laddop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    add rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltscan
+
+.Lsubop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    sub rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltscan
+
+.Lmulop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    imul rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltscan
+
+.Ldivop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    test rcx, rcx
+    jz .Lerror
+    mov r9, rdx
+    mov r8, 0x8000000000000000
+    cmp r9, r8
+    jne .Ldivok
+    cmp rcx, -1
+    je .Lerror
+.Ldivok:
+    mov rax, r9
+    cqo
+    idiv rcx
+    dec r11
+    lea r9, [rip + rpn_stack]
+    mov qword ptr [r9 + r11*8 - 8], rax
+    jmp .Ltscan
+
+.Lmodop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    test rcx, rcx
+    jz .Lerror
+    mov r9, rdx
+    mov r8, 0x8000000000000000
+    cmp r9, r8
+    jne .Lmodok
+    cmp rcx, -1
+    je .Lerror
+.Lmodok:
+    mov rax, r9
+    cqo
+    idiv rcx
+    dec r11
+    lea r9, [rip + rpn_stack]
+    mov qword ptr [r9 + r11*8 - 8], rdx
+    jmp .Ltscan
+
+.Llinedone:
+    cmp r11, 1
+    jne .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rdi, qword ptr [rax]
+    call .Lprint_num
+    jmp .Llinebeg
+
+.Lerror:
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + str_error]
+    mov rdx, 6
+    syscall
+    jmp .Llinebeg
+
+.Lexit0:
+    mov rax, 60
+    xor edi, edi
+    syscall
+
+This looks good. Let me verify the example from the spec:
+
+Input: `3 4 +\n-7 2 /\n1 +\n\n5 1 2 + 4 * + 3 -`
+
+Line 1: `3 4 +`
+- Push 3, push 4, add → 7
+- Stack = [7], print "7\n" ✓
+
+Line 2: `-7 2 /`
+- Token `-7`: length=2, has '-', digit '7' → value -7
+- Push -7, push 2, divide: a=-7, b=2
+  - b≠0, a≠INT64_MIN → -7/2 = -3 (truncated toward zero) ✓
+- Stack = [-3], print "-3\n" ✓
+
+Line 3: `1 +`
+- Push 1, op '+': only 1 item on stack → error ✓
+
+Line 4: `` (empty)
+- No tokens, stack empty, not 1 item → error ✓
+
+Line 5: `5 1 2 + 4 * + 3 -`
+- Push 5, push 1, push 2, add→3, push 4, mul→12, add(5+12)→17, push 3, sub(17-3)→14
+- Stack = [14], print "14\n" ✓
+
+The code looks correct. Let me write the final version.
+
+.globl _start
+
+.bss
+    .align 8
+input_buf:
+    .zero 65536
+    .align 8
+rpn_stack:
+    .zero 512
+
+.section .rodata
+str_error:
+    .ascii "error\n"
+
+.text
+
+.Lprint_num:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    xor r12d, r12d
+    test rbx, rbx
+    jns .Lpn_pos
+    mov r12d, 1
+    neg rbx
+.Lpn_pos:
+    sub rsp, 32
+    mov byte ptr [rsp + 31], 0x0A
+    mov r13d, 30
+.Lpn_digit:
+    xor edx, edx
+    mov rax, rbx
+    mov rcx, 10
+    div rcx
+    add dl, '0'
+    mov byte ptr [rsp + r13], dl
+    dec r13d
+    mov rbx, rax
+    test rbx, rbx
+    jnz .Lpn_digit
+    test r12d, r12d
+    jz .Lpn_nosign
+    mov byte ptr [rsp + r13], '-'
+    dec r13d
+.Lpn_nosign:
+    inc r13d
+    mov ecx, 32
+    sub ecx, r13d
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rsp + r13]
+    mov rdx, rcx
+    syscall
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+_start:
+    xor r12d, r12d
+.Lrdloop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov rdx, 65536
+    sub rdx, r12
+    jle .Lrddone
+    syscall
+    test rax, rax
+    jle .Lrddone
+    add r12, rax
+    cmp r12, 65536
+    jl .Lrdloop
+.Lrddone:
+    xor r13d, r13d
+.Llinebeg:
+    cmp r13, r12
+    jge .Lexit0
+    mov r15, r13
+.Lfindnl:
+    cmp r13, r12
+    jge .Lnldone
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    inc r13
+    cmp cl, 0x0A
+    jne .Lfindnl
+.Lnldone:
+    mov rbx, r13
+    cmp rbx, r15
+    je .Lruneval
+    lea rax, [rip + input_buf]
+    cmp byte ptr [rax + rbx - 1], 0x0A
+    jne .Lruneval
+    dec rbx
+.Lruneval:
+    xor r11d, r11d
+    mov rbp, r15
+.Ltscan:
+.Lskipws:
+    cmp rbp, rbx
+    jge .Llinedone
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + rbp]
+    cmp cl, 0x20
+    je .Lwsadv
+    cmp cl, 0x09
+    jne .Ltokstart
+.Lwsadv:
+    inc rbp
+    jmp .Lskipws
+.Ltokstart:
+    mov r14, rbp
+.Ltokend:
+    cmp rbp, rbx
+    jge .Ltokgot
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + rbp]
+    cmp cl, 0x20
+    je .Ltokgot
+    cmp cl, 0x09
+    je .Ltokgot
+    inc rbp
+    jmp .Ltokend
+.Ltokgot:
+    mov rcx, rbp
+    sub rcx, r14
+    cmp rcx, 1
+    jne .Lparsenum
+    lea rax, [rip + input_buf]
+    movzx edx, byte ptr [rax + r14]
+    cmp dl, '+'
+    je .Laddop
+    cmp dl, '-'
+    je .Lsubop
+    cmp dl, '*'
+    je .Lmulop
+    cmp dl, '/'
+    je .Ldivop
+    cmp dl, '%'
+    je .Lmodop
+.Lparsenum:
+    lea rsi, [rip + input_buf]
+    add rsi, r14
+    xor r8d, r8d
+    movzx eax, byte ptr [rsi]
+    cmp al, '-'
+    jne .Lparsepos
+    inc r8d
+    inc rsi
+    dec rcx
+.Lparsepos:
+    test rcx, rcx
+    jz .Lerror
+    cmp rcx, 18
+    jg .Lerror
+    xor r9, r9
+.Lparsedigit:
+    test rcx, rcx
+    jz .Lparsedone
+    movzx eax, byte ptr [rsi]
+    sub eax, '0'
+    cmp eax, 9
+    ja .Lerror
+    imul r9, r9, 10
+    add r9, rax
+    inc rsi
+    dec rcx
+    jmp .Lparsedigit
+.Lparsedone:
+    test r8d, r8d
+    jz .Lparsepush
+    neg r9
+.Lparsepush:
+    cmp r11, 64
+    jge .Lerror
+    lea rax, [rip + rpn_stack]
+    mov qword ptr [rax + r11*8], r9
+    inc r11
+    jmp .Ltscan
+.Laddop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    add rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltscan
+.Lsubop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    sub rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltscan
+.Lmulop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    imul rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltscan
+.Ldivop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    test rcx, rcx
+    jz .Lerror
+    mov r9, rdx
+    mov r8, 0x8000000000000000
+    cmp r9, r8
+    jne .Ldivok
+    cmp rcx, -1
+    je .Lerror
+.Ldivok:
+    mov rax, r9
+    cqo
+    idiv rcx
+    dec r11
+    lea r9, [rip + rpn_stack]
+    mov qword ptr [r9 + r11*8 - 8], rax
+    jmp .Ltscan
+.Lmodop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    test rcx, rcx
+    jz .Lerror
+    mov r9, rdx
+    mov r8, 0x8000000000000000
+    cmp r9, r8
+    jne .Lmodok
+    cmp rcx, -1
+    je .Lerror
+.Lmodok:
+    mov rax, r9
+    cqo
+    idiv rcx
+    dec r11
+    lea r9, [rip + rpn_stack]
+    mov qword ptr [r9 + r11*8 - 8], rdx
+    jmp .Ltscan
+.Llinedone:
+    cmp r11, 1
+    jne .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rdi, qword ptr [rax]
+    call .Lprint_num
+    jmp .Llinebeg
+.Lerror:
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + str_error]
+    mov rdx, 6
+    syscall
+    jmp .Llinebeg
+.Lexit0:
+    mov rax, 60
+    xor edi, edi
+    syscall
+
+This is the final answer. Let me do one last check on the `mov r8, 0x8000000000000000` instruction. In GNU as Intel syntax, this should encode as `movabs r8, 0x8000000000000000` (REX.W + B8+rd). The value `0x8000000000000000` is 2^63, which is representable as an unsigned 64-bit immediate. GNU as should handle this correctly.
+
+Actually, I want to double-check one tricky case: when `rbx = 0x8000000000000000` in `.Lprint_num` (after `neg rbx` on INT64_MIN), we do `div rcx` where `rcx=10`. The `div` instruction treats `rdx:rax` as an unsigned 128-bit dividend. We have `rdx=0` and `rax=0x8000000000000000`. The quotient is `0x8000000000000000 / 10 = 0xCCCCCCCCCCCCCCC` (hex) = `922337203685477580` and remainder `8`. The quotient fits in 64 bits, so no divide-overflow exception. ✓
+
+And the final number printed will be `-9223372036854775808`. Let me count: 9223372036854775808 has 19 digits. So 19 digits + 1 sign + 1 newline = 21 chars. Our buffer is 32 bytes, more than enough. ✓
+
+The code looks correct. Here it is:
+
+.globl _start
+
+.bss
+    .align 8
+input_buf:
+    .zero 65536
+    .align 8
+rpn_stack:
+    .zero 512
+
+.section .rodata
+str_error:
+    .ascii "error\n"
+
+.text
+
+.Lprint_num:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    xor r12d, r12d
+    test rbx, rbx
+    jns .Lpn_pos
+    mov r12d, 1
+    neg rbx
+.Lpn_pos:
+    sub rsp, 32
+    mov byte ptr [rsp + 31], 0x0A
+    mov r13d, 30
+.Lpn_digit:
+    xor edx, edx
+    mov rax, rbx
+    mov rcx, 10
+    div rcx
+    add dl, '0'
+    mov byte ptr [rsp + r13], dl
+    dec r13d
+    mov rbx, rax
+    test rbx, rbx
+    jnz .Lpn_digit
+    test r12d, r12d
+    jz .Lpn_nosign
+    mov byte ptr [rsp + r13], '-'
+    dec r13d
+.Lpn_nosign:
+    inc r13d
+    mov ecx, 32
+    sub ecx, r13d
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rsp + r13]
+    mov rdx, rcx
+    syscall
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+_start:
+    xor r12d, r12d
+.Lrdloop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov rdx, 65536
+    sub rdx, r12
+    jle .Lrddone
+    syscall
+    test rax, rax
+    jle .Lrddone
+    add r12, rax
+    cmp r12, 65536
+    jl .Lrdloop
+.Lrddone:
+    xor r13d, r13d
+.Llinebeg:
+    cmp r13, r12
+    jge .Lexit0
+    mov r15, r13
+.Lfindnl:
+    cmp r13, r12
+    jge .Lnldone
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    inc r13
+    cmp cl, 0x0A
+    jne .Lfindnl
+.Lnldone:
+    mov rbx, r13
+    cmp rbx, r15
+    je .Lruneval
+    lea rax, [rip + input_buf]
+    cmp byte ptr [rax + rbx - 1], 0x0A
+    jne .Lruneval
+    dec rbx
+.Lruneval:
+    xor r11d, r11d
+    mov rbp, r15
+.Ltscan:
+.Lskipws:
+    cmp rbp, rbx
+    jge .Llinedone
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + rbp]
+    cmp cl, 0x20
+    je .Lwsadv
+    cmp cl, 0x09
+    jne .Ltokstart
+.Lwsadv:
+    inc rbp
+    jmp .Lskipws
+.Ltokstart:
+    mov r14, rbp
+.Ltokend:
+    cmp rbp, rbx
+    jge .Ltokgot
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + rbp]
+    cmp cl, 0x20
+    je .Ltokgot
+    cmp cl, 0x09
+    je .Ltokgot
+    inc rbp
+    jmp .Ltokend
+.Ltokgot:
+    mov rcx, rbp
+    sub rcx, r14
+    cmp rcx, 1
+    jne .Lparsenum
+    lea rax, [rip + input_buf]
+    movzx edx, byte ptr [rax + r14]
+    cmp dl, '+'
+    je .Laddop
+    cmp dl, '-'
+    je .Lsubop
+    cmp dl, '*'
+    je .Lmulop
+    cmp dl, '/'
+    je .Ldivop
+    cmp dl, '%'
+    je .Lmodop
+.Lparsenum:
+    lea rsi, [rip + input_buf]
+    add rsi, r14
+    xor r8d, r8d
+    movzx eax, byte ptr [rsi]
+    cmp al, '-'
+    jne .Lparsepos
+    inc r8d
+    inc rsi
+    dec rcx
+.Lparsepos:
+    test rcx, rcx
+    jz .Lerror
+    cmp rcx, 18
+    jg .Lerror
+    xor r9, r9
+.Lparsedigit:
+    test rcx, rcx
+    jz .Lparsedone
+    movzx eax, byte ptr [rsi]
+    sub eax, '0'
+    cmp eax, 9
+    ja .Lerror
+    imul r9, r9, 10
+    add r9, rax
+    inc rsi
+    dec rcx
+    jmp .Lparsedigit
+.Lparsedone:
+    test r8d, r8d
+    jz .Lparsepush
+    neg r9
+.Lparsepush:
+    cmp r11, 64
+    jge .Lerror
+    lea rax, [rip + rpn_stack]
+    mov qword ptr [rax + r11*8], r9
+    inc r11
+    jmp .Ltscan
+.Laddop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    add rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltscan
+.Lsubop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    sub rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltscan
+.Lmulop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    imul rdx, rcx
+    dec r11
+    mov qword ptr [rax + r11*8 - 8], rdx
+    jmp .Ltscan
+.Ldivop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    test rcx, rcx
+    jz .Lerror
+    mov r9, rdx
+    mov r8, 0x8000000000000000
+    cmp r9, r8
+    jne .Ldivok
+    cmp rcx, -1
+    je .Lerror
+.Ldivok:
+    mov rax, r9
+    cqo
+    idiv rcx
+    dec r11
+    lea r9, [rip + rpn_stack]
+    mov qword ptr [r9 + r11*8 - 8], rax
+    jmp .Ltscan
+.Lmodop:
+    cmp r11, 2
+    jl .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rcx, qword ptr [rax + r11*8 - 8]
+    mov rdx, qword ptr [rax + r11*8 - 16]
+    test rcx, rcx
+    jz .Lerror
+    mov r9, rdx
+    mov r8, 0x8000000000000000
+    cmp r9, r8
+    jne .Lmodok
+    cmp rcx, -1
+    je .Lerror
+.Lmodok:
+    mov rax, r9
+    cqo
+    idiv rcx
+    dec r11
+    lea r9, [rip + rpn_stack]
+    mov qword ptr [r9 + r11*8 - 8], rdx
+    jmp .Ltscan
+.Llinedone:
+    cmp r11, 1
+    jne .Lerror
+    lea rax, [rip + rpn_stack]
+    mov rdi, qword ptr [rax]
+    call .Lprint_num
+    jmp .Llinebeg
+.Lerror:
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + str_error]
+    mov rdx, 6
+    syscall
+    jmp .Llinebeg
+.Lexit0:
+    mov rax, 60
+    xor edi, edi
+    syscall

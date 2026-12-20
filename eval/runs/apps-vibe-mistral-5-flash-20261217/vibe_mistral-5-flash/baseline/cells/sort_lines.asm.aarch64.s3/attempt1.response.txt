@@ -1,0 +1,270 @@
+// sort_lines -- print the lines of standard input sorted in ascending
+// byte-wise (unsigned memcmp) order.  AArch64 Linux, static, no libc.
+//
+// Syscalls: read = 63, write = 64, exit = 93.
+
+    .equ SYS_read, 63
+    .equ SYS_write, 64
+    .equ SYS_exit, 93
+
+    .section .rodata
+    .balign 4
+newline:
+    .byte 10
+
+    .bss
+    .balign 16
+inbuf:                          // raw input, at most 32768 bytes
+    .zero 32768
+    .balign 16
+lines:                          // up to 32768 entries {u32 off, u32 len}
+    .zero 262144
+    .balign 16
+tmpbuf:                         // merge sort scratch space
+    .zero 262144
+
+    .text
+    .balign 4
+    .globl _start
+_start:
+    mov x25, #32768             // input size limit
+    mov x19, #0                 // total bytes read so far
+read_loop:
+    cmp x19, x25
+    b.ge read_done
+    mov x0, #0                  // fd = 0 (stdin)
+    adrp x1, inbuf
+    add x1, x1, :lo12:inbuf
+    add x1, x1, x19             // inbuf + total
+    mov x2, x25
+    sub x2, x2, x19             // bytes still wanted
+    mov x8, #SYS_read
+    svc #0
+    cmp x0, #0
+    b.le read_done              // 0 = end of input
+    add x19, x19, x0
+    b read_loop
+read_done:
+    // split input into lines: x20 = line start, x21 = line count,
+    // x22 = scan index, x23 = inbuf base, x24 = lines base
+    mov x20, #0
+    mov x21, #0
+    mov x22, #0
+    adrp x23, inbuf
+    add x23, x23, :lo12:inbuf
+    adrp x24, lines
+    add x24, x24, :lo12:lines
+parse_loop:
+    cmp x22, x19
+    b.ge parse_done
+    ldrb w0, [x23, x22]
+    cmp w0, #10
+    b.ne parse_next
+    add x0, x24, x21, lsl #3    // &lines[count]
+    str w20, [x0]               // line offset
+    sub w1, w22, w20
+    str w1, [x0, #4]            // line length (newline excluded)
+    add x21, x21, #1
+    add x20, x22, #1
+parse_next:
+    add x22, x22, #1
+    b parse_loop
+parse_done:
+    cmp x20, x19
+    b.ge sort_begin             // ended on a newline (or empty input)
+    add x0, x24, x21, lsl #3
+    str w20, [x0]
+    sub w1, w19, w20
+    str w1, [x0, #4]            // final line without trailing newline
+    add x21, x21, #1
+sort_begin:
+    // bottom-up merge sort; x19 = n, x20 = width, x21 = i,
+    // x22 = mid, x23 = end, x24 = p, x25 = q, x26 = r,
+    // x27 = &lines, x28 = &tmpbuf
+    mov x19, x21
+    cmp x19, #2
+    b.lt output_begin
+    adrp x27, lines
+    add x27, x27, :lo12:lines
+    adrp x28, tmpbuf
+    add x28, x28, :lo12:tmpbuf
+    mov x20, #1
+width_loop:
+    cmp x20, x19
+    b.ge sort_done
+    mov x21, #0
+merge_outer:
+    cmp x21, x19
+    b.ge width_done
+    add x22, x21, x20
+    cmp x22, x19
+    csel x22, x22, x19, lo      // mid = min(i + width, n)
+    add x23, x22, x20
+    cmp x23, x19
+    csel x23, x23, x19, lo      // end = min(mid + width, n)
+    cmp x22, x23
+    b.ge merge_skip             // right run empty: nothing to do
+    mov x24, x21                // p = i
+    mov x25, x22                // q = mid
+    mov x26, x21                // r = i
+merge_loop:
+    cmp x24, x22
+    b.ge merge_left_done
+    cmp x25, x23
+    b.ge merge_right_done
+    add x0, x27, x24, lsl #3    // &lines[p]
+    add x1, x27, x25, lsl #3    // &lines[q]
+    bl cmp_lines
+    cmp x0, #0
+    b.gt merge_take_right       // lines[q] sorts before lines[p]
+    add x0, x27, x24, lsl #3
+    ldr x1, [x0]                // take left entry
+    add x2, x28, x26, lsl #3
+    str x1, [x2]                // -> tmpbuf[r]
+    add x24, x24, #1
+    add x26, x26, #1
+    b merge_loop
+merge_take_right:
+    add x0, x27, x25, lsl #3
+    ldr x1, [x0]                // take right entry
+    add x2, x28, x26, lsl #3
+    str x1, [x2]                // -> tmpbuf[r]
+    add x25, x25, #1
+    add x26, x26, #1
+    b merge_loop
+merge_left_done:
+    cmp x25, x23
+    b.ge merge_copyback
+6:
+    add x0, x27, x25, lsl #3
+    ldr x1, [x0]                // copy rest of the right run
+    add x2, x28, x26, lsl #3
+    str x1, [x2]
+    add x25, x25, #1
+    add x26, x26, #1
+    cmp x25, x23
+    b.lt 6b
+    b merge_copyback
+merge_right_done:
+    cmp x24, x22
+    b.ge merge_copyback
+7:
+    add x0, x27, x24, lsl #3
+    ldr x1, [x0]                // copy rest of the left run
+    add x2, x28, x26, lsl #3
+    str x1, [x2]
+    add x24, x24, #1
+    add x26, x26, #1
+    cmp x24, x22
+    b.lt 7b
+merge_copyback:
+    mov x24, x21
+8:
+    cmp x24, x23
+    b.ge merge_skip
+    add x0, x28, x24, lsl #3
+    ldr x1, [x0]                // tmpbuf[k]
+    add x2, x27, x24, lsl #3
+    str x1, [x2]                // -> lines[k]
+    add x24, x24, #1
+    b 8b
+merge_skip:
+    add x21, x21, x20, lsl #1   // i += 2 * width
+    b merge_outer
+width_done:
+    add x20, x20, x20           // width *= 2
+    b width_loop
+sort_done:
+output_begin:
+    // write sorted lines to stdout; x19 = n, x20 = index
+    cmp x19, #0
+    b.eq exit_now
+    adrp x27, lines
+    add x27, x27, :lo12:lines
+    mov x20, #0
+out_loop:
+    cmp x20, x19
+    b.ge exit_now
+    add x4, x27, x20, lsl #3    // &lines[index]
+    ldr w5, [x4]                // offset
+    ldr w6, [x4, #4]            // length
+    adrp x1, inbuf
+    add x1, x1, :lo12:inbuf
+    add x1, x1, x5              // inbuf + offset
+    mov x0, #1                  // fd = 1 (stdout)
+    mov x2, x6                  // length
+    bl write_all
+    adrp x1, newline
+    add x1, x1, :lo12:newline
+    mov x0, #1
+    mov x2, #1
+    bl write_all                // the line's terminating newline
+    add x20, x20, #1
+    b out_loop
+exit_now:
+    mov x0, #0                  // exit status 0
+    mov x8, #SYS_exit
+    svc #0
+9:
+    b 9b                        // unreachable; _start never returns
+
+// write_all: write x2 bytes from x1 to file descriptor x0.
+// Loops until everything is written.  Clobbers x0-x3, x8.
+write_all:
+    mov x3, x0                  // svc returns the byte count in x0
+    cmp x2, #0
+    b.eq 10f
+11:
+    mov x0, x3
+    mov x8, #SYS_write
+    svc #0
+    cmp x0, #0
+    b.le 10f                    // write error: give up
+    add x1, x1, x0
+    sub x2, x2, x0
+    cbnz x2, 11b
+10:
+    ret
+
+// cmp_lines: compare the line entries at x0 and x1 ({u32 off, u32 len}).
+// Result in x0: -1 if the first line sorts first, 0 if equal, 1 otherwise.
+// Comparison is byte-wise unsigned; a shorter prefix sorts first.
+// Clobbers x0-x12.
+cmp_lines:
+    ldr w2, [x0]                // offA
+    ldr w3, [x0, #4]            // lenA
+    ldr w4, [x1]                // offB
+    ldr w5, [x1, #4]            // lenB
+    cmp w3, w5
+    csel w6, w3, w5, lo         // w6 = min(lenA, lenB)
+    adrp x7, inbuf
+    add x7, x7, :lo12:inbuf
+    add x8, x7, x2              // &inbuf[offA]
+    add x9, x7, x4              // &inbuf[offB]
+    mov w10, #0                 // byte index k
+1:
+    cmp w10, w6
+    b.ge 2f                     // whole common prefix equal
+    ldrb w11, [x8, x10]
+    ldrb w12, [x9, x10]
+    cmp w11, w12
+    b.ne 3f                     // first differing byte decides
+    add w10, w10, #1
+    b 1b
+2:
+    cmp w3, w5
+    b.eq 4f                     // equal length as well: lines are equal
+    b.lo 5f                     // A is shorter: A sorts first
+    mov x0, #1
+    ret
+3:
+    cmp w11, w12
+    b.lo 5f                     // A's byte is smaller: A sorts first
+    mov x0, #1
+    ret
+4:
+    mov x0, #0
+    ret
+5:
+    mov x0, #-1
+    ret

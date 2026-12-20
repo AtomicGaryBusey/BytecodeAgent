@@ -272,6 +272,19 @@ def test_wire_request_violations_fail_closed(env, case, expect):
     assert runner.infra_kind(r.error) == "fatal"
 
 
+def test_text_key_allows_verbosity_only(env):
+    """Responses `text` (2026-12-01, MAI Code 2): the runtime's {"verbosity": "low"} passes and is recorded; a
+    `format` (structured output) or a non-object fails closed."""
+    rec = copy.deepcopy(load("luna"))
+    rec["wire"]["text"] = {"verbosity": "low"}
+    r = subject(env, rec, "gpt-6-luna", effort="low").complete(PROMPT)
+    assert r.ok and r.usage.get("verbosity") == "low", r.error
+    for bad in ({"verbosity": "low", "format": {"type": "json_schema"}}, "low"):
+        rec["wire"]["text"] = bad
+        r = subject(env, rec, "gpt-6-luna", effort="low").complete(PROMPT)
+        assert not r.ok and r.error.startswith("isolation:") and "unexpected request keys ['text']" in r.error
+
+
 def test_anthropic_and_chat_system_prompts_are_checked(env):
     rec = copy.deepcopy(load("sonnet"))
     rec["wire"]["system"][0]["text"] = "something else"

@@ -547,3 +547,11 @@ def test_each_call_notes_the_effort_it_ran_at(tmp_path, codex_home):
     assert r.ok and r.notes[-1] == "effort: medium (pinned)"
     r = subject(tmp_path, codex_home, effort="low").complete("p")
     assert r.ok and r.notes[-1] == "effort: low (requested)"
+
+
+@pytest.mark.parametrize("alias", ["gpt-daybreak-blue-latest", "gpt-daybreak-red-latest"])
+@pytest.mark.parametrize("effort", [None, "low"])
+def test_retired_daybreak_aliases_are_refused_before_any_call(alias, effort):
+    # OpenAI retires both aliases on 2026-12-18; a run must name a specific model, with or without --effort
+    with pytest.raises(ValueError, match="retired alias"):
+        CodexSubject(alias, effort=effort)

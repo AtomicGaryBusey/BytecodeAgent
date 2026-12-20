@@ -1,0 +1,291 @@
+.text
+.globl _start
+_start:
+    // x20 = base of the value stack (constant for the whole run)
+    adrp x20, vstack
+    add x20, x20, :lo12:vstack
+
+    // ---- read all of stdin into inbuf ----
+    adrp x19, inbuf
+    add x19, x19, :lo12:inbuf          // x19 = write pointer
+    adrp x21, inbuf_end
+    add x21, x21, :lo12:inbuf_end      // x21 = end of buffer
+read_loop:
+    cmp x19, x21
+    b.eq read_done
+    mov x0, #0                         // fd = 0 (stdin)
+    mov x1, x19                        // buf
+    sub x2, x21, x19                   // count
+    mov x8, #63                        // read
+    svc #0
+    cmp x0, #0
+    b.le read_done                     // 0 = EOF, negative = error
+    add x19, x19, x0
+    b read_loop
+read_done:
+    // x19 = one past the last input byte
+    adrp x21, inbuf
+    add x21, x21, :lo12:inbuf          // x21 = start of current line
+
+process_lines:
+    cmp x21, x19
+    b.eq all_done
+    // find the newline terminating this line
+    mov x22, x21
+find_nl:
+    cmp x22, x19
+    b.eq no_nl
+    ldrb w23, [x22]
+    cmp w23, #10
+    b.eq found_nl
+    add x22, x22, #1
+    b find_nl
+found_nl:
+    mov x24, x22                       // line end (exclusive)
+    add x25, x22, #1                   // start of next line
+    b have_line
+no_nl:
+    mov x24, x19                       // final line runs to end of input
+    mov x25, x19
+have_line:
+    // ---- evaluate line [x21, x24) ----
+    mov x26, x20                       // value stack pointer (next free slot)
+    mov x27, x21                       // cursor
+token_loop:
+    cmp x27, x24
+    b.eq line_end
+    ldrb w23, [x27]
+    cmp w23, #32                       // space
+    b.eq skip_sep
+    cmp w23, #9                        // tab
+    b.eq skip_sep
+    b token_start
+skip_sep:
+    add x27, x27, #1
+    b token_loop
+token_start:
+    mov x28, x27                       // token start
+scan_token:
+    cmp x27, x24
+    b.eq token_ready
+    ldrb w23, [x27]
+    cmp w23, #32
+    b.eq token_ready
+    cmp w23, #9
+    b.eq token_ready
+    add x27, x27, #1
+    b scan_token
+token_ready:
+    mov x29, x27                       // token end (exclusive)
+    sub x23, x29, x28                  // token length
+    cmp x23, #1
+    b.ne try_literal
+    ldrb w23, [x28]
+    cmp w23, #43                       // '+'
+    b.eq op_add
+    cmp w23, #45                       // '-'
+    b.eq op_sub
+    cmp w23, #42                       // '*'
+    b.eq op_mul
+    cmp w23, #47                       // '/'
+    b.eq op_div
+    cmp w23, #37                       // '%'
+    b.eq op_mod
+    // single character that is not an operator: maybe a one digit literal
+try_literal:
+    mov x22, x28
+    ldrb w23, [x22]
+    cmp w23, #45                       // '-'
+    b.ne lit_count
+    add x22, x22, #1
+lit_count:
+    sub x23, x29, x22                  // number of digit characters
+    cmp x23, #1
+    b.lt invalid_token
+    cmp x23, #18
+    b.gt invalid_token
+    mov x0, #0                         // accumulated value
+lit_loop:
+    cmp x22, x29
+    b.eq lit_done
+    ldrb w23, [x22]
+    sub w23, w23, #48                  // '0'
+    cmp w23, #9
+    b.hi invalid_token                 // not a decimal digit
+    lsl x15, x0, #3                    // value * 8
+    add x0, x15, x0, lsl #1            // value * 10
+    add x0, x0, x23                    // + digit
+    add x22, x22, #1
+    b lit_loop
+lit_done:
+    ldrb w23, [x28]
+    cmp w23, #45                       // leading '-'
+    b.ne lit_push
+    neg x0, x0
+lit_push:
+    sub x23, x26, x20
+    lsr x23, x23, #3                   // stack depth in entries
+    cmp x23, #4095
+    b.hs invalid_token                 // defensive: stack full
+    str x0, [x26], #8
+    b token_loop
+
+op_add:
+    sub x23, x26, x20
+    cmp x23, #16
+    b.lt invalid_token                 // fewer than two values
+    ldr x0, [x26, #-16]                // a
+    ldr x1, [x26, #-8]                 // b
+    add x0, x0, x1
+    str x0, [x26, #-16]
+    sub x26, x26, #8
+    b token_loop
+op_sub:
+    sub x23, x26, x20
+    cmp x23, #16
+    b.lt invalid_token
+    ldr x0, [x26, #-16]
+    ldr x1, [x26, #-8]
+    sub x0, x0, x1
+    str x0, [x26, #-16]
+    sub x26, x26, #8
+    b token_loop
+op_mul:
+    sub x23, x26, x20
+    cmp x23, #16
+    b.lt invalid_token
+    ldr x0, [x26, #-16]
+    ldr x1, [x26, #-8]
+    mul x0, x0, x1
+    str x0, [x26, #-16]
+    sub x26, x26, #8
+    b token_loop
+op_div:
+    sub x23, x26, x20
+    cmp x23, #16
+    b.lt invalid_token
+    ldr x0, [x26, #-16]                // a
+    ldr x1, [x26, #-8]                 // b
+    cmp x1, #0
+    b.eq invalid_token                 // division by zero
+    movz x23, #0x8000, lsl #48         // INT64_MIN
+    cmp x0, x23
+    b.ne div_go
+    cmn x1, #1                         // b == -1 ?
+    b.eq invalid_token                 // INT64_MIN / -1 overflows
+div_go:
+    sdiv x2, x0, x1
+    str x2, [x26, #-16]
+    sub x26, x26, #8
+    b token_loop
+op_mod:
+    sub x23, x26, x20
+    cmp x23, #16
+    b.lt invalid_token
+    ldr x0, [x26, #-16]
+    ldr x1, [x26, #-8]
+    cmp x1, #0
+    b.eq invalid_token
+    movz x23, #0x8000, lsl #48
+    cmp x0, x23
+    b.ne mod_go
+    cmn x1, #1
+    b.eq invalid_token
+mod_go:
+    sdiv x2, x0, x1
+    msub x2, x2, x1, x0                // a - (a/b)*b
+    str x2, [x26, #-16]
+    sub x26, x26, #8
+    b token_loop
+
+line_end:
+    sub x23, x26, x20
+    cmp x23, #8
+    b.ne invalid_token                 // stack must hold exactly one value
+    ldr x0, [x26, #-8]
+    bl print_num
+    b next_line
+
+invalid_token:
+    adrp x1, err_msg
+    add x1, x1, :lo12:err_msg
+    mov x2, #6
+    bl write_all
+next_line:
+    mov x21, x25
+    b process_lines
+
+all_done:
+    mov x0, #0
+    mov x8, #93                        // exit
+    svc #0
+halt:
+    b halt                             // exit never returns
+
+// ---- write_all: write x2 bytes at x1 to stdout (fd 1) ----
+write_all:
+    cbz x2, wa_done
+wa_loop:
+    mov x0, #1
+    mov x8, #64                        // write
+    svc #0
+    cmp x0, #0
+    b.le wa_done
+    add x1, x1, x0
+    sub x2, x2, x0
+    cbnz x2, wa_loop
+wa_done:
+    ret
+
+// ---- print_num: print x0 as signed decimal followed by a newline ----
+print_num:
+    adrp x10, outbuf
+    add x10, x10, :lo12:outbuf
+    add x3, x10, #63
+    mov w4, #10
+    strb w4, [x3]                      // outbuf[63] = '\n'
+    sub x3, x3, #1                     // x3 = &outbuf[62], fills downwards
+    mov x5, x0
+    mov x6, #0                         // negative flag
+    cmp x5, #0
+    b.ge pn_mag
+    neg x5, x5                         // magnitude (also correct for INT64_MIN)
+    mov x6, #1
+pn_mag:
+    mov x7, #10
+    cbnz x5, pn_loop
+    mov w9, #48                        // value 0 prints as "0"
+    strb w9, [x3], #-1
+    b pn_sign
+pn_loop:
+    udiv x8, x5, x7
+    msub x9, x8, x7, x5                // remainder
+    add w9, w9, #48
+    strb w9, [x3], #-1
+    mov x5, x8
+    cbnz x5, pn_loop
+pn_sign:
+    cbz x6, pn_write
+    mov w9, #45                        // '-'
+    strb w9, [x3], #-1
+pn_write:
+    add x1, x3, #1                     // first output byte
+    add x2, x10, #64                   // one past the newline
+    sub x2, x2, x1
+    b write_all                        // tail call
+
+.section .rodata
+err_msg:
+    .byte 101, 114, 114, 111, 114, 10  // "error\n"
+
+.bss
+.balign 16
+inbuf:
+    .zero 69632
+inbuf_end:
+.balign 16
+vstack:
+    .zero 32768
+.balign 16
+outbuf:
+    .zero 64

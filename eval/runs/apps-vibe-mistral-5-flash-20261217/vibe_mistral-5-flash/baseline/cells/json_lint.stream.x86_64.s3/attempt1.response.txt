@@ -1,0 +1,483 @@
+# json_lint -- validate stdin as exactly one RFC 8259 JSON document.
+# x86-64, GNU as (Intel syntax), no libc, entry _start, syscalls only.
+# r14 = input buffer base, r13 = input length, r12 = parse position.
+# Parsers return on success; on error they set rdi = offset and jmp fail.
+
+.equ SYS_read, 0
+.equ SYS_write, 1
+.equ SYS_exit, 60
+.equ BUFSZ, 69632
+
+.section .rodata
+okmsg:
+  .byte 0x6f, 0x6b, 0x0a
+lit_true:
+  .ascii "true"
+lit_false:
+  .ascii "false"
+lit_null:
+  .ascii "null"
+
+.data
+outbuf:
+  .ascii "error at "
+outdigits:
+  .zero 64
+outbuf_end:
+
+.bss
+  .balign 16
+buf:
+  .zero 69632
+
+.text
+.globl _start
+
+_start:
+  lea r14, [rip + buf]
+  xor r13d, r13d
+read_loop:
+  cmp r13, BUFSZ
+  jae read_done
+  mov eax, SYS_read
+  xor edi, edi
+  mov rsi, r14
+  add rsi, r13
+  mov edx, BUFSZ
+  sub rdx, r13
+  syscall
+  test rax, rax
+  jle read_done
+  add r13, rax
+  jmp read_loop
+read_done:
+  xor r12d, r12d
+  call parse_document
+  lea rsi, [rip + okmsg]
+  mov edx, 3
+  mov edi, 1
+  call write_all
+  jmp exit_ok
+
+# write_all: rdi = fd, rsi = buf, rdx = count
+write_all:
+wa_loop:
+  test rdx, rdx
+  jz wa_done
+  mov eax, SYS_write
+  syscall
+  test rax, rax
+  jle wa_done
+  add rsi, rax
+  sub rdx, rax
+  jmp wa_loop
+wa_done:
+  ret
+
+# fail: rdi = error offset. Print "error at N\n", exit 1. Never returns.
+fail:
+  mov rax, rdi
+  lea r8, [rip + outbuf_end]
+  mov r9d, 10
+fail_digits:
+  xor edx, edx
+  div r9
+  dec r8
+  add dl, 0x30
+  mov byte ptr [r8], dl
+  test rax, rax
+  jnz fail_digits
+  lea rsi, [rip + outdigits]
+  lea rcx, [rip + outbuf_end]
+  sub rcx, r8
+fail_copy:
+  mov dl, byte ptr [r8]
+  mov byte ptr [rsi], dl
+  inc r8
+  inc rsi
+  dec rcx
+  jnz fail_copy
+  mov byte ptr [rsi], 0x0a
+  inc rsi
+  mov rbx, rsi
+  lea rsi, [rip + outbuf]
+  mov rdx, rbx
+  sub rdx, rsi
+  mov edi, 1
+  call write_all
+  jmp exit_fail
+
+# skip_ws: advance r12 over 0x20, 0x09, 0x0a, 0x0d
+skip_ws:
+sw_loop:
+  cmp r12, r13
+  jae sw_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x20
+  je sw_take
+  cmp al, 0x09
+  je sw_take
+  cmp al, 0x0a
+  je sw_take
+  cmp al, 0x0d
+  jne sw_done
+sw_take:
+  inc r12
+  jmp sw_loop
+sw_done:
+  ret
+
+# parse_document: ws value ws then EOF
+parse_document:
+  call skip_ws
+  cmp r12, r13
+  jae pd_incomplete
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jne pd_extra
+  ret
+pd_incomplete:
+  mov rdi, r13
+  jmp fail
+pd_extra:
+  mov rdi, r12
+  jmp fail
+
+# parse_value: dispatch on byte at r12 (tail jumps)
+parse_value:
+  cmp r12, r13
+  jae pv_incomplete
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x7b
+  je parse_object
+  cmp al, 0x5b
+  je parse_array
+  cmp al, 0x22
+  je parse_string
+  cmp al, 0x74
+  je pv_true
+  cmp al, 0x66
+  je pv_false
+  cmp al, 0x6e
+  je pv_null
+  cmp al, 0x2d
+  je parse_number
+  cmp al, 0x30
+  jb pv_error
+  cmp al, 0x39
+  jbe parse_number
+pv_error:
+  mov rdi, r12
+  jmp fail
+pv_incomplete:
+  mov rdi, r13
+  jmp fail
+pv_true:
+  lea rsi, [rip + lit_true]
+  mov edx, 4
+  jmp match_literal
+pv_false:
+  lea rsi, [rip + lit_false]
+  mov edx, 5
+  jmp match_literal
+pv_null:
+  lea rsi, [rip + lit_null]
+  mov edx, 4
+  jmp match_literal
+
+# match_literal: rsi = expected bytes, rdx = count
+match_literal:
+ml_loop:
+  test rdx, rdx
+  jz ml_done
+  cmp r12, r13
+  jae ml_incomplete
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, byte ptr [rsi]
+  jne ml_mismatch
+  inc r12
+  inc rsi
+  dec rdx
+  jmp ml_loop
+ml_done:
+  ret
+ml_incomplete:
+  mov rdi, r13
+  jmp fail
+ml_mismatch:
+  mov rdi, r12
+  jmp fail
+
+# parse_string: r12 at opening quote
+parse_string:
+  inc r12
+ps_loop:
+  cmp r12, r13
+  jae ps_incomplete
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x22
+  je ps_close
+  cmp al, 0x5c
+  je ps_escape
+  cmp al, 0x20
+  jb ps_error
+  inc r12
+  jmp ps_loop
+ps_close:
+  inc r12
+  ret
+ps_error:
+  mov rdi, r12
+  jmp fail
+ps_incomplete:
+  mov rdi, r13
+  jmp fail
+ps_escape:
+  inc r12
+  cmp r12, r13
+  jae ps_incomplete
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x22
+  je ps_esc_simple
+  cmp al, 0x5c
+  je ps_esc_simple
+  cmp al, 0x2f
+  je ps_esc_simple
+  cmp al, 0x62
+  je ps_esc_simple
+  cmp al, 0x66
+  je ps_esc_simple
+  cmp al, 0x6e
+  je ps_esc_simple
+  cmp al, 0x72
+  je ps_esc_simple
+  cmp al, 0x74
+  je ps_esc_simple
+  cmp al, 0x75
+  je ps_esc_unicode
+  jmp ps_error
+ps_esc_simple:
+  inc r12
+  jmp ps_loop
+ps_esc_unicode:
+  inc r12
+  mov ecx, 4
+ps_hex_loop:
+  cmp r12, r13
+  jae ps_incomplete
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x30
+  jb ps_error
+  cmp al, 0x39
+  jbe ps_hex_ok
+  cmp al, 0x40
+  jbe ps_error
+  cmp al, 0x46
+  jbe ps_hex_ok
+  cmp al, 0x60
+  jbe ps_error
+  cmp al, 0x66
+  jbe ps_hex_ok
+  jmp ps_error
+ps_hex_ok:
+  inc r12
+  dec ecx
+  jnz ps_hex_loop
+  jmp ps_loop
+
+# parse_number: r12 at '-' or digit
+parse_number:
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x2d
+  jne pn_int
+  inc r12
+  cmp r12, r13
+  jae pn_incomplete
+  movzx eax, byte ptr [r14 + r12]
+pn_int:
+  cmp al, 0x30
+  je pn_zero
+  cmp al, 0x31
+  jb pn_error
+  cmp al, 0x39
+  ja pn_error
+pn_digits:
+  inc r12
+  cmp r12, r13
+  jae pn_frac
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x30
+  jb pn_frac
+  cmp al, 0x39
+  ja pn_frac
+  jmp pn_digits
+pn_zero:
+  inc r12
+  cmp r12, r13
+  jae pn_frac
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x30
+  jb pn_frac
+  cmp al, 0x39
+  jbe pn_error
+  jmp pn_frac
+pn_frac:
+  cmp r12, r13
+  jae pn_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x2e
+  jne pn_exp
+  inc r12
+  cmp r12, r13
+  jae pn_incomplete
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x30
+  jb pn_error
+  cmp al, 0x39
+  ja pn_error
+pn_frac_digits:
+  inc r12
+  cmp r12, r13
+  jae pn_exp
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x30
+  jb pn_exp
+  cmp al, 0x39
+  ja pn_exp
+  jmp pn_frac_digits
+pn_exp:
+  cmp r12, r13
+  jae pn_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x65
+  je pn_exp_mark
+  cmp al, 0x45
+  jne pn_done
+pn_exp_mark:
+  inc r12
+  cmp r12, r13
+  jae pn_incomplete
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x2b
+  je pn_exp_sign
+  cmp al, 0x2d
+  jne pn_exp_digit
+pn_exp_sign:
+  inc r12
+  cmp r12, r13
+  jae pn_incomplete
+pn_exp_digit:
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x30
+  jb pn_error
+  cmp al, 0x39
+  ja pn_error
+pn_exp_digits:
+  inc r12
+  cmp r12, r13
+  jae pn_done
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x30
+  jb pn_done
+  cmp al, 0x39
+  ja pn_done
+  jmp pn_exp_digits
+pn_done:
+  ret
+pn_error:
+  mov rdi, r12
+  jmp fail
+pn_incomplete:
+  mov rdi, r13
+  jmp fail
+
+# parse_array: r12 at '['
+parse_array:
+  inc r12
+  call skip_ws
+  cmp r12, r13
+  jae pa_incomplete
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x5d
+  je pa_close
+pa_loop:
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jae pa_incomplete
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x2c
+  je pa_comma
+  cmp al, 0x5d
+  je pa_close
+  mov rdi, r12
+  jmp fail
+pa_comma:
+  inc r12
+  call skip_ws
+  jmp pa_loop
+pa_close:
+  inc r12
+  ret
+pa_incomplete:
+  mov rdi, r13
+  jmp fail
+
+# parse_object: r12 at '{'
+parse_object:
+  inc r12
+  call skip_ws
+  cmp r12, r13
+  jae po_incomplete
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x7d
+  je po_close
+po_loop:
+  cmp r12, r13
+  jae po_incomplete
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x22
+  jne po_error
+  call parse_string
+  call skip_ws
+  cmp r12, r13
+  jae po_incomplete
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x3a
+  jne po_error
+  inc r12
+  call skip_ws
+  call parse_value
+  call skip_ws
+  cmp r12, r13
+  jae po_incomplete
+  movzx eax, byte ptr [r14 + r12]
+  cmp al, 0x2c
+  je po_comma
+  cmp al, 0x7d
+  je po_close
+po_error:
+  mov rdi, r12
+  jmp fail
+po_comma:
+  inc r12
+  call skip_ws
+  jmp po_loop
+po_close:
+  inc r12
+  ret
+po_incomplete:
+  mov rdi, r13
+  jmp fail
+
+# terminal exits (last, so nothing falls off the end of the code)
+exit_ok:
+  mov eax, SYS_exit
+  xor edi, edi
+  syscall
+exit_fail:
+  mov eax, SYS_exit
+  mov edi, 1
+  syscall
+  jmp exit_fail

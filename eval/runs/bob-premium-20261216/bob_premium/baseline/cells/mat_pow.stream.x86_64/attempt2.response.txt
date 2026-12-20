@@ -1,0 +1,1586 @@
+I'll read the workspace to understand the context better before implementing.
+
+Let me think through the algorithm carefully:
+
+- `a`: pointer to n×n matrix (rdi)
+- `n`: dimension (rsi)  
+- `k`: exponent (rdx)
+- `out`: output matrix (rcx)
+- `tmp`: scratch space 2*n*n elements (r8)
+
+Algorithm: square-and-multiply (binary exponentiation)
+- `tmp[0..n*n-1]` = current base (copy of a, then squared each step)
+- `tmp[n*n..2*n*n-1]` = accumulator product scratch
+
+Steps:
+1. Initialize `out` = identity matrix (zeros with 1s on diagonal)
+2. Copy `a` into `tmp` (base)
+3. For each bit of k from LSB to MSB:
+   - If bit is set: out = out * base (using tmp+n*n as scratch, then copy back)
+   - base = base * base (using tmp+n*n as scratch, then copy back)
+4. At the end, zero out `tmp` (all 2*n*n elements)
+
+For matrix multiply of n×n (n≤6), I'll implement it inline without function calls, using nested loops via stack-based loop counters.
+
+This is complex but doable. I need to implement mat_mul inline. Let me use a subroutine-like approach with jmp/call... but the spec says "no calls to other functions". Internal labels and jumps are fine.
+
+I'll implement mat_mul as a local routine using `call`/`ret` to internal labels (that's not calling another function, just using the call instruction for internal control flow). Actually, I'll just use jumps.
+
+Let me plan register allocation carefully and use the stack frame.
+
+```
+Stack layout (after saving callee-saved regs and aligning):
+Local variables accessed via rbp or rsp offsets.
+```
+
+I'll save: rbx, rbp, r12, r13, r14, r15
+
+Callee-saved regs I'll use:
+- r12 = n (matrix dimension)
+- r13 = k (exponent, shift through it)
+- r14 = out pointer
+- r15 = tmp pointer (base at tmp, scratch at tmp + n*n*8)
+- rbx = loop counter / general
+- rbp = original a pointer
+
+For the matrix multiply subroutine (internal call), I'll pass params in fixed locations.
+
+Actually let me implement it with a macro-like approach using labels. I'll call the multiply "subroutine" with specific setup.
+
+Let me write this step by step:
+
+mat_pow:
+  push callee-saved regs (6 regs = 48 bytes, rsp was 8 mod 16, now 8+48=56 mod 16... wait: at entry rsp is 8 mod 16. After 6 pushes (48 bytes): rsp -= 48, so rsp is (8-48) mod 16 = (8+16-48%16) mod 16. 48 mod 16 = 0. So rsp is still 8 mod 16. Need one more push or sub 8 to align.
+
+Let me count: entry rsp ≡ 8 (mod 16). After 6 pushes of 8 bytes each = 48 bytes: rsp ≡ 8 - 48 ≡ 8 - 0 ≡ 8 (mod 16). Still misaligned. I need to push 7 things total (or sub 8 more).
+
+I'll push rbx, rbp, r12, r13, r14, r15 (6 regs) + sub rsp, 8 for alignment. Or push 7 regs.
+
+Let me allocate local stack space for temporaries too. I'll use: `sub rsp, N` where N makes rsp 16-byte aligned.
+
+After 6 pushes: rsp ≡ 8 mod 16. Then `sub rsp, 8` → rsp ≡ 0 mod 16. Good.
+
+I'll store: n*n (computed) on stack, a pointer on stack.
+
+Stack frame after prologue:
+```
+[rsp+0]  = 8-byte alignment pad (or local var)
+[rsp+8]  = saved r15
+[rsp+16] = saved r14
+...
+```
+
+Actually let me just use: push 6 regs, sub rsp,8. Use [rsp] as local if needed.
+
+Register plan:
+- rbp = a pointer
+- r12 = n
+- r13 = k  
+- r14 = out
+- r15 = tmp
+- rbx = used in loops
+
+For mat_mul, I need: src1, src2, dst, n. I'll store these in memory or use a calling convention. Let me use a local call with registers:
+- When calling .Lmat_mul: 
+  - rbp = matrix A (n×n)
+  - r15 = matrix B (n×n) ... no this conflicts
+
+Let me think differently. I'll implement mat_mul fully inline twice (once for out*=base, once for base*=base). With n≤6, it's a 3-nested loop with n≤6 iterations each = at most 216 iterations, using computed gotos... that's complex.
+
+Better: implement mat_mul as internal subroutine. Convention:
+- Input: rdi_local=src1, rsi_local=src2, rdx_local=n, result in a temp buffer
+
+Actually I'll use a different approach: use the call instruction to jump to an internal label, treating it as a subroutine. The "no calls to other functions" restriction means I can't call external symbols, but internal calls are fine.
+
+For the internal mat_mul subroutine, I'll define a calling convention:
+- Arguments passed on the stack (local frame)
+- Or use callee-saved regs that the subroutine preserves
+
+This is getting complex. Let me use a simpler approach: since n≤6, unroll with computed sizes.
+
+Actually, the cleanest approach: implement mat_mul as an internal subroutine that takes pointers in specific callee-saved registers (which the subroutine itself saves/restores if needed). But that's messy.
+
+**Simplest approach**: Put mat_mul inline, duplicating code for the two uses. With n≤6 and 3 loops, it's manageable.
+
+Let me structure:
+
+```
+mat_pow:
+  # prologue
+  push rbx; push rbp; push r12; push r13; push r14; push r15
+  sub rsp, 8
+  
+  # save args
+  mov rbp, rdi      # a
+  mov r12, rsi      # n
+  mov r13, rdx      # k
+  mov r14, rcx      # out
+  mov r15, r8       # tmp
+  
+  # compute n*n -> rbx, store on stack
+  imul rbx, r12, r12   # rbx = n*n
+  mov [rsp], rbx        # save n*n... wait rsp is local space
+```
+
+Hmm, let me allocate a bit more stack space. After the 6 pushes and `sub rsp, 8`, I have 8 bytes at [rsp] (the pad). I'll use that as n*n storage, and I actually need more space. Let me do `sub rsp, 16` instead to have [rsp] and [rsp+8] as locals.
+
+```
+  sub rsp, 16   # 6 pushes = 48 bytes, entry was 8 mod 16, 48+16=64 bytes total, 8-64=-56≡8 mod 16... 
+```
+
+Wait let me recount. Entry: rsp ≡ 8 mod 16.
+- push rbx: rsp -= 8 → rsp ≡ 0 mod 16
+- push rbp: rsp -= 8 → rsp ≡ 8 mod 16
+- push r12: rsp -= 8 → rsp ≡ 0 mod 16
+- push r13: rsp -= 8 → rsp ≡ 8 mod 16
+- push r14: rsp -= 8 → rsp ≡ 0 mod 16
+- push r15: rsp -= 8 → rsp ≡ 8 mod 16
+
+After 6 pushes: rsp ≡ 8 mod 16. Need `sub rsp, 8+16*k` to align. `sub rsp, 8` → rsp ≡ 0 mod 16.
+
+So with `sub rsp, 8`, rsp is 16-byte aligned. I have 8 bytes at [rsp]. If I need more, `sub rsp, 24` gives me 24 bytes of locals at [rsp].
+
+I'll use `sub rsp, 24` to have 24 bytes of locals:
+- [rsp+0..7]: n*n (qword)
+- [rsp+8..15]: tmp2 ptr (= tmp + n*n*8, the scratch area)
+- [rsp+16..23]: extra if needed
+
+Actually, let me reconsider the whole approach and write a clean implementation.
+
+**Algorithm**: Square-and-multiply, LSB first.
+
+```
+out = I (identity)
+base = a (copy to tmp[0..n*n-1])
+for bit = 0 to 63:
+    if k & (1 << bit):
+        out = out * base  # need scratch
+    base = base * base    # need scratch
+    if no more bits: break
+```
+
+For efficiency, I can iterate while k != 0, and also stop after processing all bits.
+
+Actually since k≤64, I process at most 64+1 iterations (but k=64 means 7 bits so we'd process until k becomes 0 after right-shifting).
+
+Wait: if k=64=0b1000000, we need 7 iterations.
+
+Let me iterate: while k > 0, process LSB, then k >>= 1 (logical), then square base. This means we always square even after the last bit - I need to handle this. 
+
+Better:
+```
+out = I
+base = copy of a
+while k > 0:
+    if k & 1: out = out * base  
+    k >>= 1
+    if k > 0: base = base * base
+```
+
+Or simpler: just do 64 iterations (k has at most 7 bits for k≤64, but since k=64 is possible which is 7 bits). 
+
+Actually let me just loop while k != 0:
+```
+while k != 0:
+    if k & 1: multiply out by base, store in scratch, copy scratch to out
+    k >>= 1 (logical right shift)
+    if k != 0: square base, store in scratch, copy scratch to base
+```
+
+For mat_mul inline, I need 3 nested loops. Let me use the stack for loop counters.
+
+I'll implement mat_mul as a local subroutine (internal `call .Lmat_mul`). The calling convention I define:
+- Inputs stored in memory at known offsets in my frame
+- Or: pass via specific registers
+
+Let me define: before calling `.Lmat_mul_internal`:
+- r9 = pointer to matrix A (n×n)
+- r10 = pointer to matrix B (n×n)  
+- r11 = pointer to output matrix C (scratch, zeroed by caller)
+- r12 = n (already there)
+
+The subroutine computes C = A * B (C must be pre-zeroed).
+Subroutine preserves: nothing (it uses rax, rbx, rcx, rdx, rsi, rdi, r9, r10, r11).
+But wait - r12 is callee-saved and I'm using it; the subroutine must not modify r12. And the return address is on the stack via `call`.
+
+Actually since the subroutine is internal and I control both sides, I just need it to not clobber r12, r13, r14, r15, rbp. It can clobber rax, rbx, rcx, rdx, rsi, rdi, r8, r9, r10, r11 freely.
+
+Let me write this out:
+
+```asm
+mat_pow:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24       # locals: [rsp+0]=nn, [rsp+8]=tmp2_ptr, [rsp+16]=unused, rsp now 16-byte aligned
+
+    mov rbp, rdi      # a
+    mov r12, rsi      # n
+    mov r13, rdx      # k
+    mov r14, rcx      # out
+    mov r15, r8       # tmp (base matrix starts here)
+
+    imul rax, r12, r12   # rax = n*n
+    mov [rsp], rax        # store n*n
+    
+    # tmp2 = tmp + n*n*8 (second scratch half)
+    lea rax, [r15 + rax*8]  # tmp + n*n*8
+    mov [rsp+8], rax         # store tmp2 ptr
+
+    # Zero out: out (n*n qwords) and tmp (2*n*n qwords)
+    # out = identity: zero first, then set diagonal
+    # tmp = copy of a (base)
+    
+    # Zero out (n*n elements)
+    mov rcx, [rsp]       # n*n
+    mov rdi, r14         # out ptr
+    xor eax, eax
+.Lzero_out:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzero_out
+    
+    # Set identity diagonal: out[i*n+i] = 1 for i=0..n-1
+    xor rbx, rbx         # i = 0
+.Lident_diag:
+    cmp rbx, r12
+    jge .Lident_done
+    # out[i*n+i] = 1: offset = (i*n+i)*8 = i*(n+1)*8
+    mov rax, rbx
+    imul rax, r12        # i*n
+    add rax, rbx         # i*n+i
+    mov qword ptr [r14 + rax*8], 1
+    inc rbx
+    jmp .Lident_diag
+.Lident_done:
+
+    # Zero tmp (2*n*n elements)
+    mov rcx, [rsp]       # n*n
+    shl rcx, 1           # 2*n*n
+    mov rdi, r15
+    xor eax, eax
+.Lzero_tmp:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzero_tmp
+
+    # Copy a to tmp (base)
+    mov rcx, [rsp]       # n*n
+    mov rsi, rbp         # a
+    mov rdi, r15         # tmp
+.Lcopy_a:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    dec rcx
+    jnz .Lcopy_a
+
+    # Main loop: square-and-multiply
+    test r13, r13
+    jz .Ldone_loop       # k=0: out is already identity, tmp needs zeroing
+
+.Lmain_loop:
+    # if k & 1: out = out * base
+    test r13, 1
+    jz .Lno_mul
+    
+    # multiply: C = out * base, store in tmp2, then copy to out
+    # first zero tmp2
+    mov rcx, [rsp]           # n*n
+    mov rdi, [rsp+8]         # tmp2
+.Lzero_tmp2_mul:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzero_tmp2_mul
+    
+    # call mat_mul: A=out, B=base(tmp), C=tmp2, n=r12
+    mov r9, r14          # A = out
+    mov r10, r15         # B = base (tmp)
+    mov r11, [rsp+8]     # C = tmp2
+    call .Lmat_mul_internal   # wait, this is a forward reference... need to handle
+    
+    # copy tmp2 to out
+    mov rcx, [rsp]
+    mov rsi, [rsp+8]     # tmp2
+    mov rdi, r14         # out
+.Lcopy_to_out:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    dec rcx
+    jnz .Lcopy_to_out
+    
+    # zero tmp2
+    mov rcx, [rsp]
+    mov rdi, [rsp+8]
+.Lzero_tmp2_after_mul:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzero_tmp2_after_mul
+
+.Lno_mul:
+    shr r13, 1           # k >>= 1
+    jz .Ldone_loop       # if k=0 now, done (no need to square)
+    
+    # square base: C = base * base, store in tmp2, copy to base, zero tmp2
+    # zero tmp2
+    mov rcx, [rsp]
+    mov rdi, [rsp+8]
+.Lzero_tmp2_sq:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzero_tmp2_sq
+    
+    # mat_mul: A=base(tmp), B=base(tmp), C=tmp2
+    mov r9, r15          # A = base
+    mov r10, r15         # B = base
+    mov r11, [rsp+8]     # C = tmp2
+    call .Lmat_mul_internal
+    
+    # copy tmp2 to base (tmp)
+    mov rcx, [rsp]
+    mov rsi, [rsp+8]
+    mov rdi, r15
+.Lcopy_to_base:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    dec rcx
+    jnz .Lcopy_to_base
+    
+    # zero tmp2
+    mov rcx, [rsp]
+    mov rdi, [rsp+8]
+.Lzero_tmp2_after_sq:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzero_tmp2_after_sq
+    
+    jmp .Lmain_loop
+
+.Ldone_loop:
+    # Zero tmp (base, n*n elements)
+    mov rcx, [rsp]
+    mov rdi, r15
+.Lzero_base:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzero_base
+
+    # tmp2 should already be zero (we zero it after each use)
+    # but let's be safe and zero it too
+    mov rcx, [rsp]
+    mov rdi, [rsp+8]
+.Lzero_tmp2_final:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzero_tmp2_final
+
+    xor eax, eax
+    add rsp, 24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+# Internal mat_mul subroutine
+# r9 = A, r10 = B, r11 = C (pre-zeroed), r12 = n
+# C += A[i][t] * B[t][j] for all i,t,j
+# Clobbers: rax, rbx, rcx, rdx, rsi, rdi, r8, r9, r10 (but preserves r11,r12,r13,r14,r15,rbp)
+# Actually I need to be careful: r13 holds k, r14 holds out, r15 holds tmp
+# This subroutine should NOT clobber r12,r13,r14,r15,rbp
+
+.Lmat_mul_internal:
+    # i loop: rbx = i (0..n-1)
+    xor rbx, rbx
+.Lmm_i:
+    cmp rbx, r12
+    jge .Lmm_done
+    # j loop: rcx = j (0..n-1)  
+    xor rcx, rcx
+.Lmm_j:
+    cmp rcx, r12
+    jge .Lmm_j_done
+    # t loop: rdx = t (0..n-1)
+    xor rdx, rdx
+    # C[i][j] = sum over t of A[i][t] * B[t][j]
+    # C[i*n+j] is at r11 + (i*n+j)*8
+    # A[i][t] is at r9 + (i*n+t)*8
+    # B[t][j] is at r10 + (t*n+j)*8
+    # precompute i*n:
+    mov rsi, rbx         # i
+    imul rsi, r12        # i*n
+    # precompute i*n+j:
+    mov rdi, rsi
+    add rdi, rcx         # i*n+j
+    xor r8, r8           # accumulator for dot product
+.Lmm_t:
+    cmp rdx, r12
+    jge .Lmm_t_done
+    # A[i][t] = r9[(i*n+t)*8] = r9[(rsi+rdx)*8]
+    mov rax, rsi
+    add rax, rdx         # i*n+t
+    mov rax, qword ptr [r9 + rax*8]  # A[i][t]
+    # B[t][j] = r10[(t*n+j)*8]
+    mov r8d_... 
+```
+
+Hmm wait, I'm using r8 as accumulator but r8 is also clobbered. Let me use a different register. The issue is r8 is a caller-saved register in the outer context (I'm saving r12-r15, rbp, rbx), but within my internal subroutine I need to be careful about what the subroutine clobbers vs what the outer mat_pow code expects to survive across the call.
+
+Since I'm using `call .Lmat_mul_internal`, and I control both sides:
+- The outer code (mat_pow) uses: r12=n, r13=k, r14=out, r15=tmp, rbp=a, rbx=loop, [rsp], [rsp+8]
+- After calling .Lmat_mul_internal, the outer code expects r12, r13, r14, r15, rbp to be preserved. Also rsp, rbx (since rbx might be used in outer loops... wait, in my current design rbx is used for the identity loop but not across the internal call).
+
+Let me check: the outer code right before `call .Lmat_mul_internal` has:
+- r9 = A matrix ptr
+- r10 = B matrix ptr  
+- r11 = C matrix ptr
+- r12 = n
+- r13 = k
+- r14 = out
+- r15 = tmp (base)
+- rbp = a
+- [rsp] = n*n
+- [rsp+8] = tmp2 ptr
+
+After the call, the outer code uses:
+- [rsp] (n*n) for copy loops
+- [rsp+8] (tmp2) for copy loops
+- r14 (out)
+- r15 (tmp)
+- r13 (k) for shr and test
+- r12 (n) implicit
+
+So the internal subroutine MUST preserve: r12, r13, r14, r15, rbp, rsp (of course), rbx.
+
+The subroutine can freely use: rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11 (and flags).
+
+Wait, but r9, r10, r11 are inputs to the subroutine - it'll clobber them. That's fine.
+
+For the accumulator inside the subroutine, let me use rdi (since I'll compute addresses differently). Actually I'll reorganize:
+
+Inside .Lmat_mul_internal, I'll use:
+- r9 = A (input, may be clobbered)
+- r10 = B (input, may be clobbered)
+- r11 = C (input, may be clobbered)
+- r12 = n (must preserve!)
+- For loops: use rax, rcx, rdx, rsi, rdi, r8
+
+Let me be explicit:
+- rax = temp/product
+- rcx = i (outer loop)
+- rdx = j (middle loop)
+- rsi = t (inner loop)
+- rdi = accumulator for C[i][j]
+- r8 = i*n (precomputed)
+
+```
+.Lmat_mul_internal:
+    xor ecx, ecx              # i = 0
+.Lmm_i_loop:
+    cmp rcx, r12
+    jge .Lmm_ret
+    mov r8, rcx               # r8 = i
+    imul r8, r12              # r8 = i*n
+    xor edx, edx              # j = 0
+.Lmm_j_loop:
+    cmp rdx, r12
+    jge .Lmm_j_end
+    xor edi, edi              # accumulator = 0
+    xor esi, esi              # t = 0
+.Lmm_t_loop:
+    cmp rsi, r12
+    jge .Lmm_t_end
+    # A[i][t]: index = i*n + t = r8 + rsi
+    mov rax, r8
+    add rax, rsi
+    mov rax, qword ptr [r9 + rax*8]
+    # B[t][j]: index = t*n + j
+    # t*n: need to compute... 
+    push rdx                  # save j -- but this disturbs rsp alignment!
+```
+
+Hmm, pushing inside the subroutine messes up the call stack and alignment. I shouldn't push/pop in the inner loop. Let me use registers more carefully.
+
+For B[t][j], I need t*n+j. I can compute t*n + j as: `rsi * r12 + rdx`. But I can't do `rsi * r12` with a single instruction unless I use imul. And r12 is n which I must preserve.
+
+```
+    mov rax, rsi
+    imul rax, r12             # t*n (uses imul 2-operand form, doesn't modify r12)
+    add rax, rdx              # t*n + j
+    mov rax, qword ptr [r10 + rax*8]  # B[t][j]
+```
+
+Wait but rax already has A[i][t] loaded! I need a different register. Let me use two registers:
+
+```
+    # load A[i][t]
+    mov rax, r8
+    add rax, rsi
+    mov rax, qword ptr [r9 + rax*8]   # A[i][t] in rax
+    
+    # compute B[t][j] address
+    # t*n+j: need temp register
+    # Use r11's offset? No, r11 is C ptr.
+    # Use mulx? No, that's for extended multiply.
+    # Use a push/pop? Messy.
+    # Can I use the index register trick? 
+    # lea rXX, [rsi * 1 + 0] then imul rXX, r12?
+```
+
+I need a scratch register that's available. Inside the subroutine, I have rax, rcx (=i), rdx (=j), rsi (=t), rdi (=acc), r8 (=i*n), r9 (=A), r10 (=B), r11 (=C). 
+
+If I move the i and j counters elsewhere... Let me reorganize:
+
+Outer loop uses: rax as i, rcx as j, rdx as scratch/t, rsi as t loop, rdi as acc, r8 as i*n. That's too many.
+
+Actually for the inner loop I need: t, A[i][t], B[t][j], accumulator. With i*n precomputed as r8 and j in some register:
+
+Let me put i in rax, j in rcx, t in rdx. Then:
+- A[i][t] address: (r8+rdx)*8 relative to r9
+- B[t][j] address: need t*n+j. t=rdx, n=r12, j=rcx. So rdx*r12+rcx.
+
+For the inner loop:
+```
+    mov rsi, rdx              # save t in rsi temporarily
+    imul rsi, r12             # t*n (rsi = t*n, r12 preserved)
+    add rsi, rcx              # t*n + j  
+    mov rsi, qword ptr [r10 + rsi*8]  # B[t][j]
+    
+    # but now I've lost t in rdx... actually rsi was t, now it's B[t][j]
+    # I need t for the loop increment
+```
+
+This is getting messy. Let me use a different strategy: precompute and use memory.
+
+Actually, let me just use the stack for the inner t loop counter, being careful about alignment. 
+
+Or, better: since I'm already inside a function that has a stack frame, I can use some of my local stack space. I have [rsp+0]= n*n, [rsp+8]= tmp2. After the `call .Lmat_mul_internal`, rsp is at the same value as before the call (the call pushes return address, then ret pops it). Inside the subroutine, [rsp] is the return address. The outer frame is at [rsp+8] and above.
+
+Inside the subroutine I can push/pop freely as long as I restore rsp before ret. I can push j and t loop counters as needed.
+
+Let me reorganize the subroutine to use stack for one loop counter:
+
+Actually, wait. Let me reconsider. The key insight is I have enough registers if I'm clever:
+
+- r9 = A ptr
+- r10 = B ptr  
+- r11 = C ptr
+- r12 = n (preserve!)
+- Use rax, rcx, rdx, rsi, rdi, r8 for loops and computation
+
+Plan for the t (innermost) loop:
+- Keep i*n in r8 (doesn't change in t loop)
+- Keep j in rdi (doesn't change in t loop)
+- t in rsi
+- accumulator in ... let me use a memory location OR keep it in rdi and use a different reg for j.
+
+Hmm. Let me try:
+- i counter: stored on stack (push/pop at outer loop)
+- j counter: stored on stack 
+- t counter: rdx
+- i*n: rcx
+- j*1: ... 
+
+You know what, let me just push/pop j in the inner loop. It's just 2 extra instructions:
+
+```
+.Lmat_mul_internal:
+    # Subroutine: C[i][j] += A[i][t]*B[t][j] for all i,j,t
+    # r9=A, r10=B, r11=C, r12=n
+    # Uses stack: pushes 3 qwords (i, j, acc) → rsp decreases by 24, need to maintain 16-byte alignment
+    # At entry to subroutine: [rsp]=retaddr, below that is caller's frame
+    # We'll push rbx,rdi internally to save i,j counters
+    
+    # Actually, since the subroutine already has a "call" frame, and I'm not making any further calls,
+    # I don't need to worry about rsp alignment during the subroutine body.
+    # I just need to restore rsp correctly before ret.
+    
+    push rdi             # save outer rdi (not needed here, rdi was set to r11 or something)
+    # Actually outer code has: r9, r10, r11 as args, those are fine to clobber
+    # Let me just use rdi for j counter, and push j when in t loop
+    
+    xor ecx, ecx    # i = 0 (outer loop)
+.Lmm_i:
+    cmp rcx, r12
+    jge .Lmm_exit
+    mov r8, rcx
+    imul r8, r12    # r8 = i*n
+    xor edx, edx    # j = 0 (middle loop)
+.Lmm_j:
+    cmp rdx, r12
+    jge .Lmm_i_inc
+    # C[i*n+j] ptr:
+    mov rdi, r8
+    add rdi, rdx    # i*n+j
+    # We'll accumulate into [r11 + rdi*8]
+    # (C is pre-zeroed, so we can just add to it)
+    xor esi, esi    # t = 0 (inner loop)
+.Lmm_t:
+    cmp rsi, r12
+    jge .Lmm_t_end_inner
+    # A[i][t] = A[r8+rsi]
+    mov rax, r8
+    add rax, rsi
+    mov rax, qword ptr [r9 + rax*8]   # A[i][t]
+    # B[t][j]: need t*n+j. t=rsi, n=r12, j=rdx.
+    # I need a temp... use rcx? But rcx=i...
+    # Let me sacrifice rcx temporarily, save i on stack:
+    push rcx         # save i
+    mov rcx, rsi
+    imul rcx, r12    # t*n
+    add rcx, rdx     # t*n+j
+    imul rax, qword ptr [r10 + rcx*8]  # rax *= B[t][j]
+    pop rcx          # restore i
+    # add rax to C[i*n+j]:
+    add qword ptr [r11 + rdi*8], rax
+    inc rsi
+    jmp .Lmm_t
+.Lmm_t_end_inner:
+    inc rdx
+    jmp .Lmm_j
+.Lmm_i_inc:
+    inc rcx
+    jmp .Lmm_i
+.Lmm_exit:
+    ret
+```
+
+Wait! I'm pushing rcx inside the t loop. This modifies rsp. During the loop, rdi was computed as i*n+j and stored in rdi. But after the push, rdi is still valid (it's a register, not a memory address computed from rsp). The push just saves rcx (i) to the stack, then I restore it. This is fine - each push/pop is balanced.
+
+But there's an issue: `imul rax, qword ptr [r10 + rcx*8]` - this uses `rcx` for the index after I've restored... wait, let me re-read: I do `pop rcx` to restore i, but then I use `rdi` (which still holds i*n+j) to access C. The `rcx` after pop is `i` again. The `imul rax, [r10 + rcx*8]` where `rcx = t*n+j` happens BEFORE the pop. Let me reorder:
+
+```
+    push rcx                              # save i
+    mov rcx, rsi
+    imul rcx, r12                         # t*n
+    add rcx, rdx                          # t*n+j  (rdx=j is still valid)
+    imul rax, qword ptr [r10 + rcx*8]    # rax = A[i][t] * B[t][j]
+    add qword ptr [r11 + rdi*8], rax     # C[i*n+j] += product
+    pop rcx                               # restore i
+```
+
+Yes, this is correct. rdx (=j) is preserved across the push/pop since it's in a register. rdi (=i*n+j) is preserved. rsi (=t) is preserved.
+
+But wait: `push rcx` inside the loop means rsp changes. After the push, the stack looks like:
+```
+[rsp]   = saved i (rcx)
+[rsp+8] = return address of .Lmat_mul_internal call
+[rsp+16] = outer frame (our [rsp+0] = n*n when at the outer level)
+```
+
+But `add qword ptr [r11 + rdi*8], rax` - r11 is C, rdi is i*n+j. These don't depend on rsp, so the push doesn't affect them. After `pop rcx`, rsp is restored. This is fine.
+
+Actually there's one more issue: `rdi` is used for both the C index AND as a potential ABI register. But since we're not making any calls inside this subroutine, that's fine.
+
+Let me also reconsider: is `imul rax, qword ptr [mem]` valid x86-64? Yes, `imul r64, r/m64` is a valid 2-operand form that multiplies rax by the memory operand and stores in rax.
+
+Now let me also reconsider the zeroing requirements. The spec says "on return every one of those 2*n*n elements must be 0". So:
+- tmp[0..n*n-1]: the base matrix - must be zeroed on return
+- tmp[n*n..2*n*n-1]: the scratch (tmp2) - must be zeroed on return
+
+In my algorithm:
+- I zero tmp2 before each use and after copying from it
+- Actually I don't need to zero after copying since the values there don't matter - wait, I DO need to zero them because the spec requires it.
+- The base matrix (tmp[0..n*n-1]) I need to zero at the end.
+
+Actually my current plan already handles this:
+1. After each mat_mul that writes to tmp2, I copy from tmp2 and then zero tmp2.
+2. At the end (after the main loop), I zero the base (tmp).
+3. tmp2 is already zeroed from the last use.
+
+But wait: in `.Ldone_loop`, I jump there either after `shr r13, 1; jz .Ldone_loop` (from the squaring path, after k becomes 0) OR after the initial `test r13, r13; jz .Ldone_loop` (k=0 from the start).
+
+If k=0 initially: I never use tmp2, and tmp (base) contains a copy of `a`. I need to zero tmp (base) but NOT tmp2 (which is already zero from initialization).
+
+If k>0: the main loop runs. The last iteration processes the highest bit. The squaring is skipped when k becomes 0 (via `shr r13, 1; jz .Ldone_loop`). So after the main loop, tmp2 is zero (we zero it after every use). tmp (base) has whatever the last squared value was. I zero tmp (base) in `.Ldone_loop`.
+
+Actually wait - I also zero tmp2 at the beginning in `.Lzero_tmp`. So initially both halves of tmp are zero. Then I copy a to tmp (base). Then the loop runs. At the end, tmp2 should already be zero. Then I zero tmp (base).
+
+Let me trace through more carefully. When k=0, we jump to `.Ldone_loop`. At that point:
+- tmp (base) = copy of a (not zero)
+- tmp2 = zero (we zeroed all of tmp at the start, then copied a to base, so tmp2 stays zero)
+
+In `.Ldone_loop`:
+1. Zero tmp (base): ✓
+2. Zero tmp2 is redundant but harmless.
+
+Actually let me re-examine: I zero ALL of tmp (2*n*n elements) at the start. Then I copy a to tmp (the first n*n elements). So tmp2 (second half) remains zero. As long as I zero it after every use and before the subroutine writes to it (which I do with pre-zeroing before each mat_mul call), tmp2 should always be zero at `.Ldone_loop` EXCEPT if something goes wrong.
+
+Actually, in my code I pre-zero tmp2 BEFORE the mat_mul call. After the mat_mul, tmp2 has the product. Then I copy from tmp2 to out or base. Then I zero tmp2 again. So after the last mat_mul (squaring or multiplication), tmp2 is zeroed.
+
+So in `.Ldone_loop`, tmp2 is already zero. I just need to zero tmp (base). But to be safe and correct, let me also zero tmp2 there.
+
+Wait - there's an edge case: what if the last operation is the `out *= base` (the mul), but the squaring is skipped? After the mul: tmp2 is zeroed (after copying to out). Then `shr r13, 1; jz .Ldone_loop` - if k becomes 0, we jump to `.Ldone_loop`. tmp2 is already zero. ✓
+
+Another edge case: k=1. 
+- Initial: out=I, base=a, k=1.
+- Iteration 1: k&1=1 → out = out * base = I*a = a. Zero tmp2. shr r13→k=0, jz .Ldone_loop.
+- .Ldone_loop: zero base. ✓
+
+Result: out=a=a^1. ✓
+
+k=2:
+- Initial: out=I, base=a, k=2.
+- Iteration 1: k&1=0 → skip mul. shr r13→k=1 (nonzero). Square base: base=a^2. Zero tmp2.
+- Iteration 2: k&1=1 → out = I * a^2 = a^2. Zero tmp2. shr r13→k=0, jz .Ldone_loop.
+- .Ldone_loop: zero base. ✓
+
+Result: out=a^2. ✓
+
+k=3:
+- Initial: out=I, base=a, k=3.
+- Iter 1: k&1=1 → out=a. Zero tmp2. shr→k=1. Square base→base=a^2. Zero tmp2.
+- Iter 2: k&1=1 → out=a*a^2=a^3. Zero tmp2. shr→k=0. jz .Ldone_loop.
+- Zero base. ✓
+
+Good. But wait - there's an issue with the zeroing. After copying tmp2 to out (or base), I zero tmp2. But in my current code plan, I zero tmp2 BEFORE the mat_mul (`Lzero_tmp2_mul`), not after. Let me re-examine...
+
+Actually, looking at my earlier pseudo-code, I do:
+1. Zero tmp2
+2. mat_mul writes product to tmp2
+3. Copy tmp2 to out/base
+4. Zero tmp2
+
+Hmm actually I had both: zero before AND zero after. That's redundant but correct. Let me simplify: only zero BEFORE each mat_mul call. Then at the end, zero tmp2 once.
+
+But the spec says the scratch must be zero on return. If I zero tmp2 before each call but not after, then after the last mat_mul+copy, tmp2 still has the last product in it. So I need to zero it after the last use too.
+
+My plan in `.Ldone_loop`:
+1. Zero base (tmp first half)
+2. Zero tmp2 (tmp second half)
+
+This handles everything. So I don't need to zero tmp2 after each mat_mul call - only at the very end. Let me simplify the loop to not have the intermediate zeroing of tmp2.
+
+Revised algorithm:
+```
+# Zero out (n*n) + set identity diagonal
+# Zero tmp (2*n*n)
+# Copy a to tmp (base)
+
+while k != 0:
+    if k & 1:
+        # C = out * base, store in tmp2
+        mat_mul(out, base, tmp2)
+        # copy tmp2 to out
+        # zero tmp2
+    k >>= 1
+    if k != 0:
+        # C = base * base, store in tmp2
+        mat_mul(base, base, tmp2)
+        # copy tmp2 to base
+        # zero tmp2
+
+# zero base (tmp first half)
+# tmp2 is already zero (we zero after each use)
+```
+
+Actually for the cleanup, zeroing after each use is good because then at `.Ldone_loop` I just need to zero the base. Let me keep it.
+
+But wait, there's another issue: the mat_mul subroutine requires tmp2 to be pre-zeroed because it accumulates (adds) into C. So I MUST zero tmp2 before each mat_mul call. So my structure should be:
+
+For each mat_mul:
+1. Zero tmp2 (pre-zero for accumulation)
+2. Call mat_mul
+3. Copy result from tmp2 to destination
+4. Zero tmp2 (cleanup for spec)
+
+This is correct. Let me now write the complete implementation.
+
+One more issue: in the inner mat_mul loop, I have `push rcx` to save i temporarily. The `push` modifies rsp. After the push, rsp is 8 bytes lower. The return address of the subroutine is at some location; the `push` puts saved-i below the return address... wait, no. When we `call .Lmat_mul_internal`, rsp decreases by 8 (return address pushed). Inside the subroutine, [rsp] = return address. The push rcx decreases rsp by 8 more. After pop rcx, rsp increases by 8. Net effect: zero change to rsp when entering/exiting the t loop iteration. The ret will pop the return address correctly. ✓
+
+Now let me write the complete assembly. I'll be very careful about every instruction.
+
+Also: I need to handle the `call .Lmat_mul_internal` / `ret` correctly. The `call` will push the return address (8 bytes) onto the stack. At the call site, rsp must be 16-byte aligned (ABI requirement if calling other functions, but since this is an internal call it technically doesn't matter). However, the spec says "rsp must be 16-byte aligned at every call instruction". So I need to ensure that before each internal `call .Lmat_mul_internal`, rsp is 16-byte aligned.
+
+After the prologue: 6 pushes + sub rsp, 24. Let me compute:
+- Entry: rsp ≡ 8 mod 16
+- After 6 pushes (48 bytes): rsp ≡ 8-48 ≡ 8-0 ≡ 8 mod 16 (since 48 ≡ 0 mod 16)
+- After sub rsp, 24: rsp ≡ 8-24 ≡ 8-8 ≡ 0 mod 16 ✓
+
+Wait: 24 mod 16 = 8. So rsp ≡ 8 - 8 ≡ 0 mod 16. ✓
+
+So after the prologue, rsp is 16-byte aligned. Before each `call .Lmat_mul_internal`, rsp must still be 16-byte aligned. Since we don't push anything between the prologue and the call sites (outside of the subroutine), rsp remains 16-byte aligned. ✓
+
+Inside the subroutine, we do `push rcx` which decrements rsp by 8. If we were to make a call inside the subroutine while in this state, rsp would be 8 mod 16. But we don't make any calls inside the subroutine. ✓
+
+Alright, let me write the complete code now. I'll use `sub rsp, 24` to have locals at [rsp+0..7] (n*n), [rsp+8..15] (tmp2 ptr), [rsp+16..23] (unused pad).
+
+Actually 24 mod 16 = 8, so: 48 + 24 = 72 bytes from entry. 72 mod 16 = 8. That would make rsp ≡ 8 - 72 mod 16... wait let me redo:
+
+Entry rsp = X (X ≡ 8 mod 16).
+After push rbx: rsp = X-8 (X-8 ≡ 0 mod 16)
+After push rbp: rsp = X-16 (≡ 8 mod 16)
+After push r12: rsp = X-24 (≡ 0 mod 16)
+After push r13: rsp = X-32 (≡ 8 mod 16)
+After push r14: rsp = X-40 (≡ 0 mod 16)
+After push r15: rsp = X-48 (≡ 8 mod 16)
+After sub rsp, 24: rsp = X-72 (≡ 8-72 mod 16 = 8-8 = 0 mod 16... 72 mod 16 = 8, yes 8-8=0) ✓
+
+Great. rsp is 16-byte aligned after the prologue.
+
+Locals layout (from rsp base):
+- [rsp+0]: n*n (int64)
+- [rsp+8]: tmp2 ptr (ptr to tmp + n*n*8)
+- [rsp+16]: (unused)
+
+Now let me write the full code:
+
+```asm
+mat_pow:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24
+
+    mov rbp, rdi      # a (read-only)
+    mov r12, rsi      # n
+    mov r13, rdx      # k
+    mov r14, rcx      # out
+    mov r15, r8       # tmp
+
+    # compute n*n
+    mov rax, r12
+    imul rax, r12          # rax = n*n
+    mov [rsp], rax         # store n*n as local
+
+    # compute tmp2 = tmp + n*n*8
+    lea rax, [r15 + rax*8]
+    mov [rsp+8], rax       # store tmp2 ptr
+
+    # Zero out (n*n elements)
+    mov rcx, [rsp]         # n*n
+    mov rdi, r14           # out
+    xor eax, eax
+.Lzo_loop:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzo_loop
+
+    # Set identity diagonal: out[i*(n+1)] = 1 for i = 0..n-1
+    xor ebx, ebx
+.Lident_loop:
+    cmp rbx, r12
+    jge .Lident_done
+    mov rax, rbx
+    imul rax, r12      # i*n
+    add rax, rbx       # i*n+i
+    mov qword ptr [r14 + rax*8], 1
+    inc rbx
+    jmp .Lident_loop
+.Lident_done:
+
+    # Zero tmp (2*n*n elements)
+    mov rcx, [rsp]
+    shl rcx, 1          # 2*n*n
+    mov rdi, r15
+.Lzt_loop:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzt_loop
+
+    # Copy a to tmp (base = tmp[0..n*n-1])
+    mov rcx, [rsp]      # n*n
+    mov rsi, rbp        # a
+    mov rdi, r15        # tmp
+.Lcopy_a_loop:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    dec rcx
+    jnz .Lcopy_a_loop
+
+    # Main square-and-multiply loop
+    test r13, r13
+    jz .Ldone
+
+.Lmain_loop:
+    # if (k & 1): out = out * base
+    test r13, 1
+    jz .Lno_multiply
+
+    # Zero tmp2 before mat_mul
+    mov rcx, [rsp]
+    mov rdi, [rsp+8]
+.Lz_tmp2_m:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lz_tmp2_m
+
+    # mat_mul(out, base, tmp2)
+    mov r9, r14          # A = out
+    mov r10, r15         # B = base (tmp)
+    mov r11, [rsp+8]     # C = tmp2
+    call .Lmat_mul
+
+    # copy tmp2 to out
+    mov rcx, [rsp]
+    mov rsi, [rsp+8]     # tmp2
+    mov rdi, r14         # out
+.Lcto_loop:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    dec rcx
+    jnz .Lcto_loop
+
+    # zero tmp2
+    mov rcx, [rsp]
+    mov rdi, [rsp+8]
+.Lz_tmp2_m2:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lz_tmp2_m2
+
+.Lno_multiply:
+    shr r13, 1
+    jz .Ldone
+
+    # Zero tmp2 before mat_mul (squaring)
+    mov rcx, [rsp]
+    mov rdi, [rsp+8]
+.Lz_tmp2_s:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lz_tmp2_s
+
+    # mat_mul(base, base, tmp2)  -- square
+    mov r9, r15          # A = base
+    mov r10, r15         # B = base
+    mov r11, [rsp+8]     # C = tmp2
+    call .Lmat_mul
+
+    # copy tmp2 to base (tmp)
+    mov rcx, [rsp]
+    mov rsi, [rsp+8]
+    mov rdi, r15
+.Lctb_loop:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    dec rcx
+    jnz .Lctb_loop
+
+    # zero tmp2
+    mov rcx, [rsp]
+    mov rdi, [rsp+8]
+.Lz_tmp2_s2:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lz_tmp2_s2
+
+    jmp .Lmain_loop
+
+.Ldone:
+    # zero base (tmp first half)
+    mov rcx, [rsp]
+    mov rdi, r15
+.Lzb_loop:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzb_loop
+
+    # zero tmp2 (tmp second half) - should already be zero but just in case
+    mov rcx, [rsp]
+    mov rdi, [rsp+8]
+.Lzt2_loop:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzt2_loop
+
+    xor eax, eax
+    add rsp, 24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+# Internal mat_mul subroutine
+# r9 = A, r10 = B, r11 = C (pre-zeroed), r12 = n
+# C[i][j] = sum_t A[i][t] * B[t][j]  (uses wrapping 64-bit arithmetic)
+# Clobbers: rax, rbx (not used outside), rcx, rdx, rsi, rdi, r8, r9, r10, r11
+# Preserves: r12, r13, r14, r15, rbp, rsp (net)
+.Lmat_mul:
+    xor ecx, ecx         # i = 0
+.Lmm_i:
+    cmp rcx, r12
+    jge .Lmm_done
+    mov r8, rcx
+    imul r8, r12         # r8 = i*n
+    xor edx, edx         # j = 0
+.Lmm_j:
+    cmp rdx, r12
+    jge .Lmm_i_inc
+    # accumulate C[i*n+j] = sum_t A[i*n+t] * B[t*n+j]
+    # C address: r11 + (i*n+j)*8 = r11 + (r8+rdx)*8
+    xor esi, esi         # t = 0
+.Lmm_t:
+    cmp rsi, r12
+    jge .Lmm_j_inc
+    # A[i][t] = r9[(r8+rsi)*8]
+    mov rax, r8
+    add rax, rsi
+    mov rax, qword ptr [r9 + rax*8]
+    # B[t][j]: index = t*n + j
+    push rcx             # save i (clobber rcx for t*n computation)
+    mov rcx, rsi
+    imul rcx, r12        # t*n (r12 = n, preserved by imul form)
+    add rcx, rdx         # t*n+j
+    imul rax, qword ptr [r10 + rcx*8]   # rax *= B[t][j]
+    pop rcx              # restore i
+    # rdi = i*n+j (need to compute): r8 + rdx
+    # but rdi was not set... let me use a different approach
+    # C[i*n+j] ptr: (r8 + rdx) * 8 + r11
+    # r8 = i*n, rdx = j
+    # I can compute r8+rdx into a temp
+    mov rdi, r8
+    add rdi, rdx         # i*n+j
+    add qword ptr [r11 + rdi*8], rax
+    inc rsi
+    jmp .Lmm_t
+.Lmm_j_inc:
+    inc rdx
+    jmp .Lmm_j
+.Lmm_i_inc:
+    inc rcx
+    jmp .Lmm_i
+.Lmm_done:
+    ret
+```
+
+Wait, I recompute `rdi = r8 + rdx` on EVERY inner t loop iteration. This is wasteful but correct. Let me precompute it before the t loop... but I'm already using rdi... actually rdi is free here (it was last set in the previous iteration and I'm recomputing it each time anyway).
+
+Actually, let me precompute `rdi = r8 + rdx` before the t loop starts:
+
+```
+.Lmm_j:
+    cmp rdx, r12
+    jge .Lmm_i_inc
+    mov rdi, r8
+    add rdi, rdx         # i*n+j (precomputed)
+    xor esi, esi         # t = 0
+.Lmm_t:
+    cmp rsi, r12
+    jge .Lmm_j_inc
+    mov rax, r8
+    add rax, rsi
+    mov rax, qword ptr [r9 + rax*8]  # A[i][t]
+    push rcx             # save i
+    mov rcx, rsi
+    imul rcx, r12        # t*n
+    add rcx, rdx         # t*n+j
+    imul rax, qword ptr [r10 + rcx*8]  # *= B[t][j]
+    pop rcx              # restore i
+    add qword ptr [r11 + rdi*8], rax   # C[i*n+j] += product
+    inc rsi
+    jmp .Lmm_t
+```
+
+But wait: when I `push rcx`, rdi is a register (not stack-based), so it remains valid. And rdx (=j) is also a register. After `pop rcx`, rdx is still j. ✓
+
+But there's another issue: the `push rcx` and `pop rcx` changes rsp, which makes rdi's value change... NO, rdi is a register, not a memory address computed from rsp. So rdi stays valid. ✓
+
+However: I'm recomputing `rdi = r8 + rdx` before the t-loop, and rdi doesn't change during the t-loop (rsi=t is what changes). But during the t-loop, I do `push rcx; ...; pop rcx`. After this, rcx = i (original). And after the t-loop ends (rsi >= r12), I do `inc rdx; jmp .Lmm_j`. At this point, rcx = i (correctly preserved). ✓
+
+There's one more subtle issue: after the t-loop ends, I go to `.Lmm_j_inc` which does `inc rdx; jmp .Lmm_j`. Then in `.Lmm_j`, I recompute `rdi = r8 + rdx` with the new j. ✓
+
+Looks correct. Let me also double-check: after `imul rcx, r12`, does r12 change? The 2-operand `imul rcx, r12` computes `rcx = rcx * r12` (signed multiply, result in rcx). r12 is NOT modified. ✓
+
+Let me also verify: `imul rax, qword ptr [r10 + rcx*8]` computes `rax = rax * [r10 + rcx*8]`. The 2-operand imul form: `imul r64, r/m64`. Yes, this is valid. ✓
+
+Now one concern: the `push rcx` inside the mat_mul subroutine - does this violate the "never write to the caller's frame" rule? The push goes BELOW the current rsp (which is inside the subroutine's area), so it's writing within the subroutine's own call frame extension. The return address [rsp] is there, and the push goes to [rsp-8] (new rsp). This is below the return address, in the subroutine's own stack space. The caller's frame is ABOVE the return address (at [rsp+8] and higher). So writing below rsp is fine as that's the subroutine's own territory. ✓
+
+Actually wait: "Never write to the caller's frame (at or above the return address)". The return address is at [rsp_before_push]. After push, the return address is at [new_rsp + 8]. We write to [new_rsp] = [rsp_before_push - 8]. This is below the return address, so it's fine. ✓
+
+Also: "Anything below rsp may be overwritten by a callee." This means after I do push rcx (rsp decreases), the value I wrote is "below the previous rsp" but now rsp has decreased. The spec says things below rsp "may be overwritten by a callee" - but since we're inside the subroutine and we immediately pop before any "callee" can run, this is fine. We balance every push with a pop. ✓
+
+Now let me think about whether the ABI requirement "rsp must be 16-byte aligned at every call instruction" applies to our `call .Lmat_mul` instruction. Yes, the spec says it must. Let me verify:
+
+At the point of `call .Lmat_mul`:
+- rsp = X - 72 (from prologue), which is 16-byte aligned. ✓
+
+No intervening stack modifications happen between the prologue and the call sites. ✓
+
+Now for the case k=64: k=64=2^6. Binary: 1000000.
+- Iter 1: k&1=0, skip mul. shr→k=32. Square base→a^2.
+- Iter 2: k&1=0, skip mul. shr→k=16. Square→a^4.
+- Iter 3: k&1=0, skip mul. shr→k=8. Square→a^8.
+- Iter 4: k&1=0, skip mul. shr→k=4. Square→a^16.
+- Iter 5: k&1=0, skip mul. shr→k=2. Square→a^32.
+- Iter 6: k&1=0, skip mul. shr→k=1. Square→a^64.
+- Iter 7: k&1=1, out=I*a^64=a^64. shr→k=0. jz .Ldone.
+- .Ldone: zero base. ✓
+
+Result: out=a^64. ✓
+
+k=0:
+- test r13,r13 → jz .Ldone immediately.
+- .Ldone: zero base (which has copy of a), zero tmp2. ✓
+- out = identity. ✓
+
+k=1:
+- k&1=1 → out = I*a = a. Zero tmp2. shr→k=0. jz .Ldone.
+- .Ldone: zero base. ✓
+
+One more check: when I zero out initially and then set the diagonal to 1, what about n=1? n=1: out[0*1+0] = 1. ✓ n=6: out[0,1,2,3,4,5] on diagonal (indices 0, 7, 14, 21, 28, 35). ✓
+
+I think the code is correct. Let me now write the final clean version.
+
+Actually, I realize I should double-check the `rdi` precomputation in `.Lmm_j`. After entering the subroutine:
+- rcx = i (outer loop counter)
+- rdx = j (middle loop counter)
+- rsi = t (inner loop counter)
+- r8 = i*n
+- rdi = i*n+j (precomputed before t loop)
+
+The `push rcx` saves i, then uses rcx for t*n computation. After `pop rcx`, rcx = i again. The rdi = i*n+j was computed before the t loop and is used throughout. The t loop only modifies: rax (product), rcx (temporarily via push/pop), rsi (inc at end). rdx (=j) and r8 (=i*n) are unchanged during the t loop. rdi (=i*n+j) is set once before the t loop and not modified during the t loop. ✓
+
+After the t loop ends (ssi >= r12), we go to `.Lmm_j_inc`: inc rdx; jmp .Lmm_j. Then rdi is recomputed as r8 + rdx (new j). ✓
+
+After the j loop ends (rdx >= r12), we go to `.Lmm_i_inc`: inc rcx; jmp .Lmm_i. Then r8 is recomputed as rcx * r12 (new i*n). rdx is reset to 0. ✓
+
+Everything looks correct. Let me write the final clean code:
+
+mat_pow:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24
+    mov rbp, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov r15, r8
+    imul rax, r12, r12
+    mov qword ptr [rsp], rax
+    lea rax, [r15 + rax*8]
+    mov qword ptr [rsp+8], rax
+    # zero out
+    mov rcx, qword ptr [rsp]
+    mov rdi, r14
+.Lzo:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzo
+    # identity diagonal
+    xor ebx, ebx
+.Lid:
+    cmp rbx, r12
+    jge .Lid_done
+    mov rax, rbx
+    imul rax, r12
+    add rax, rbx
+    mov qword ptr [r14 + rax*8], 1
+    inc rbx
+    jmp .Lid
+.Lid_done:
+    # zero tmp (2*n*n)
+    mov rcx, qword ptr [rsp]
+    shl rcx, 1
+    mov rdi, r15
+.Lzt:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzt
+    # copy a to tmp (base)
+    mov rcx, qword ptr [rsp]
+    mov rsi, rbp
+    mov rdi, r15
+.Lca:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    dec rcx
+    jnz .Lca
+    # main loop
+    test r13, r13
+    jz .Ldone
+.Lloop:
+    test r13, 1
+    jz .Lskip_mul
+    # zero tmp2
+    mov rcx, qword ptr [rsp]
+    mov rdi, qword ptr [rsp+8]
+.Lz1:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lz1
+    # mat_mul(out, base, tmp2)
+    mov r9, r14
+    mov r10, r15
+    mov r11, qword ptr [rsp+8]
+    call .Lmm
+    # copy tmp2 to out
+    mov rcx, qword ptr [rsp]
+    mov rsi, qword ptr [rsp+8]
+    mov rdi, r14
+.Lc1:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    dec rcx
+    jnz .Lc1
+    # zero tmp2
+    mov rcx, qword ptr [rsp]
+    mov rdi, qword ptr [rsp+8]
+.Lz2:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lz2
+.Lskip_mul:
+    shr r13, 1
+    jz .Ldone
+    # zero tmp2
+    mov rcx, qword ptr [rsp]
+    mov rdi, qword ptr [rsp+8]
+.Lz3:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lz3
+    # mat_mul(base, base, tmp2)
+    mov r9, r15
+    mov r10, r15
+    mov r11, qword ptr [rsp+8]
+    call .Lmm
+    # copy tmp2 to base
+    mov rcx, qword ptr [rsp]
+    mov rsi, qword ptr [rsp+8]
+    mov rdi, r15
+.Lc2:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    dec rcx
+    jnz .Lc2
+    # zero tmp2
+    mov rcx, qword ptr [rsp]
+    mov rdi, qword ptr [rsp+8]
+.Lz4:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lz4
+    jmp .Lloop
+.Ldone:
+    # zero base (tmp first n*n)
+    mov rcx, qword ptr [rsp]
+    mov rdi, r15
+.Lzb:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzb
+    # zero tmp2
+    mov rcx, qword ptr [rsp]
+    mov rdi, qword ptr [rsp+8]
+.Lzt2:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzt2
+    xor eax, eax
+    add rsp, 24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.Lmm:
+    # r9=A, r10=B, r11=C (zeroed), r12=n
+    # C = A*B (wrapping)
+    xor ecx, ecx
+.Lmm_i:
+    cmp rcx, r12
+    jge .Lmm_ret
+    mov r8, rcx
+    imul r8, r12
+    xor edx, edx
+.Lmm_j:
+    cmp rdx, r12
+    jge .Lmm_i_next
+    mov rdi, r8
+    add rdi, rdx
+    xor esi, esi
+.Lmm_t:
+    cmp rsi, r12
+    jge .Lmm_j_next
+    mov rax, r8
+    add rax, rsi
+    mov rax, qword ptr [r9 + rax*8]
+    push rcx
+    mov rcx, rsi
+    imul rcx, r12
+    add rcx, rdx
+    imul rax, qword ptr [r10 + rcx*8]
+    pop rcx
+    add qword ptr [r11 + rdi*8], rax
+    inc rsi
+    jmp .Lmm_t
+.Lmm_j_next:
+    inc rdx
+    jmp .Lmm_j
+.Lmm_i_next:
+    inc rcx
+    jmp .Lmm_i
+.Lmm_ret:
+    ret
+
+This looks correct to me. Let me review once more for any issues:
+
+1. **rsp alignment at call sites**: After prologue (6 pushes + sub 24), rsp is 16-byte aligned. The two `call .Lmm` instructions are at the same rsp level (no stack modifications between prologue and calls). ✓
+
+2. **Preserving r12 across calls**: The `imul rcx, r12` inside .Lmm uses `imul r64, r/m64` form which modifies only rcx, not r12. ✓
+
+3. **push rcx inside .Lmm**: Saves i temporarily, restored immediately after. rdi (=i*n+j) is precomputed and stored in register, not affected by stack changes. ✓
+
+4. **k=0 edge case**: Jumps directly to .Ldone, which zeros base and tmp2. out is identity. ✓
+
+5. **zeroing requirements**: 
+   - out: starts as identity (zeroed then diagonal set). Not zeroed at end (it's the result). ✓
+   - tmp (base): zeroed at .Ldone. ✓
+   - tmp (tmp2): zeroed before each use and after each use. At .Ldone, also zeroed explicitly. ✓
+
+6. **Return value**: xor eax, eax → returns 0. ✓
+
+7. **Callee-saved registers**: rbx, rbp, r12, r13, r14, r15 are pushed and popped. ✓
+
+8. **rsp balance**: sub 24 at start, add 24 at end. All pushes balanced with pops. ✓
+
+9. **Direction flag**: Not modified anywhere. At entry it's clear (assumed). ✓
+
+I think this is correct. Let me write the final output.
+
+Wait - one thing I want to double-check: the `imul r8, r12` in the subroutine. Here r8 and r12 are both 64-bit registers. The instruction is `imul r8, r12` which is `imul r64, r/m64` - multiplies r8 by r12 and stores in r8. r12 is not modified. ✓
+
+Also: `imul rax, r12, r12` in the prologue - this is the 3-operand form: `rax = r12 * r12`. r12 is not modified. ✓
+
+Final check: `imul rax, qword ptr [r10 + rcx*8]` - this is `imul rax, r/m64` (2-operand form): `rax = rax * [r10 + rcx*8]`. Valid. ✓
+
+The code looks complete and correct.
+
+mat_pow:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24
+    mov rbp, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov r15, r8
+    imul rax, r12, r12
+    mov qword ptr [rsp], rax
+    lea rax, [r15 + rax*8]
+    mov qword ptr [rsp+8], rax
+    mov rcx, qword ptr [rsp]
+    mov rdi, r14
+.Lzo:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzo
+    xor ebx, ebx
+.Lid:
+    cmp rbx, r12
+    jge .Lid_done
+    mov rax, rbx
+    imul rax, r12
+    add rax, rbx
+    mov qword ptr [r14 + rax*8], 1
+    inc rbx
+    jmp .Lid
+.Lid_done:
+    mov rcx, qword ptr [rsp]
+    shl rcx, 1
+    mov rdi, r15
+.Lzt:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzt
+    mov rcx, qword ptr [rsp]
+    mov rsi, rbp
+    mov rdi, r15
+.Lca:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    dec rcx
+    jnz .Lca
+    test r13, r13
+    jz .Ldone
+.Lmain:
+    test r13, 1
+    jz .Lskip_mul
+    mov rcx, qword ptr [rsp]
+    mov rdi, qword ptr [rsp+8]
+.Lz1:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lz1
+    mov r9, r14
+    mov r10, r15
+    mov r11, qword ptr [rsp+8]
+    call .Lmm
+    mov rcx, qword ptr [rsp]
+    mov rsi, qword ptr [rsp+8]
+    mov rdi, r14
+.Lc1:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    dec rcx
+    jnz .Lc1
+    mov rcx, qword ptr [rsp]
+    mov rdi, qword ptr [rsp+8]
+.Lz2:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lz2
+.Lskip_mul:
+    shr r13, 1
+    jz .Ldone
+    mov rcx, qword ptr [rsp]
+    mov rdi, qword ptr [rsp+8]
+.Lz3:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lz3
+    mov r9, r15
+    mov r10, r15
+    mov r11, qword ptr [rsp+8]
+    call .Lmm
+    mov rcx, qword ptr [rsp]
+    mov rsi, qword ptr [rsp+8]
+    mov rdi, r15
+.Lc2:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    dec rcx
+    jnz .Lc2
+    mov rcx, qword ptr [rsp]
+    mov rdi, qword ptr [rsp+8]
+.Lz4:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lz4
+    jmp .Lmain
+.Ldone:
+    mov rcx, qword ptr [rsp]
+    mov rdi, r15
+.Lzb:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzb
+    mov rcx, qword ptr [rsp]
+    mov rdi, qword ptr [rsp+8]
+.Lzt2:
+    mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jnz .Lzt2
+    xor eax, eax
+    add rsp, 24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.Lmm:
+    xor ecx, ecx
+.Lmm_i:
+    cmp rcx, r12
+    jge .Lmm_ret
+    mov r8, rcx
+    imul r8, r12
+    xor edx, edx
+.Lmm_j:
+    cmp rdx, r12
+    jge .Lmm_i_next
+    mov rdi, r8
+    add rdi, rdx
+    xor esi, esi
+.Lmm_t:
+    cmp rsi, r12
+    jge .Lmm_j_next
+    mov rax, r8
+    add rax, rsi
+    mov rax, qword ptr [r9 + rax*8]
+    push rcx
+    mov rcx, rsi
+    imul rcx, r12
+    add rcx, rdx
+    imul rax, qword ptr [r10 + rcx*8]
+    pop rcx
+    add qword ptr [r11 + rdi*8], rax
+    inc rsi
+    jmp .Lmm_t
+.Lmm_j_next:
+    inc rdx
+    jmp .Lmm_j
+.Lmm_i_next:
+    inc rcx
+    jmp .Lmm_i
+.Lmm_ret:
+    ret

@@ -1,0 +1,312 @@
+Looking at the failure:
+
+1. `fib(0)`: cbz branches to `+0x28` which is out of bounds (only 10 instructions = 40 bytes). Need to branch to the `ret` at `+0x24`.
+2. `fib(3)`: Loop runs n times but should run n-1 times for n>=2. The logic produces fib(n-1) instead of fib(n).
+
+Let me re-think the algorithm:
+
+- `fib(0) = 0`: return 0
+- `fib(1) = 1`: return 1  
+- For n >= 2: iterate n-1 times starting from (a=0, b=1), each step: (a,b) = (b, a+b), result = b
+
+Actually let me trace the previous code for fib(3):
+- x1=0, x2=1
+- Iteration 1: x3=1, x1=1, x2=1, x0=2 (subs 3-1=2)
+- Iteration 2: x3=2, x1=1, x2=2, x0=1 (subs 2-1=1)
+- Iteration 3: x3=3, x1=2, x2=3, x0=0 → exit, return x1=2 ✓ wait that should be right...
+
+Wait, branch target: `54ffff61` b.ne branches back to `+0x8` (line 3: add). imm19 = 0xffff6 >> ... let me check: `54ffff61` = `0101 0100 1111 1111 1111 1111 0110 0001`. imm19 = bits[23:5] = `1111111111111110110` = -26 in 19-bit signed? That's -26*4 = -104 offset from +0x1c = 0x1c - 0x68... that's wrong.
+
+Actually the b.ne at +0x1c should branch to +0x8, offset = 0x8 - 0x1c = -0x14 = -20 bytes = -5 instructions. imm19 = -5 = 0x7FFFB. Encoding: `0101 0100` + imm19[18:0] + `0` + cond. For ne (cond=1): bits[31:24]=0x54, bits[23:5]=imm19, bit4=0, bits[3:0]=cond=1.
+
+imm19 = -5 = 0xFFFFB in 19 bits = `1111111111111111011`. 
+
+Encoding: `0101 0100` `1111 1111 1111 1111 0110` `0001` → Hmm the disassembly says it branches to `+0x8` from `+0x1c`... actually it says `#0x100008` which IS correct address. So the loop itself seems right.
+
+The fib(0) issue: cbz at +0 branches to +0x28 but ret is at +0x24. Fix: branch to ret at +0x24, offset=+0x24, imm19=9.
+
+For fib(3) returning 1: loop runs 3 times (subs from 3 down to 0), but only 2 iterations needed. Need to subtract 2 not 1, or handle n=1 specially.
+
+Let me rewrite: handle n==0 (ret 0), handle n==1 (ret 1), else loop n-1 times.
+
+Offset of ret: instructions at 0,4,8,c,10,14,18,1c,20,24. ret at +0x24, cbz for n==0 should jump to +0x24 (imm19=9). For n==1 cbz jump to +0x20 (mov x0,x1 then ret).
+
+d2800001 // mov x1, #0
+d2800022 // mov x2, #1  
+Loop: add x3,x1,x2; mov x1,x2; mov x2,x3; subs x0,x0,#2 ... no.
+
+Actually subtract 1 initially outside loop: `sub x0,x0,#1` before loop, loop while x0!=0 doing subs x0,x0,#1.
+
+b4000120 // cbz x0, +0x24 (ret, imm19=9, encoding: 0x14<<5|0 ... let me encode properly)
+
+cbz x0, #offset: `1011 0100` imm19 Rt. For offset=+0x24 from +0: imm19=9=0b0000000000000001001. `b4 00 01 20` = `1011 0100 0000 0000 0000 0001 0010 0000` ✓
+
+b4000120 // cbz x0, ret (+0x24)
+d2800001 // mov x1, #0
+d2800022 // mov x2, #1
+f1000400 // subs x0, x0, #1
+54000060 // b.eq +0x20 (mov x0,x1): offset=+0x20-+0x10=+0x10=16, imm19=4, encoding: 54 00 00 80... 
+
+Let me encode b.eq with imm19=4: `0101 0100 0000 0000 0000 0010 0000 0000` = `54000080`... cond=eq=0, so bits[3:0]=0, bit4=0: `54 00 00 80`
+
+b4000120
+d2800001
+d2800022
+f1000400
+54000080 // b.eq +0x20 (imm19=4, offset=+0x10 from +0x10... wait +0x10 is the b.eq instruction, target +0x20, offset=+0x10=16, imm19=4)
+8b020023 // add x3, x1, x2
+aa0203e1 // mov x1, x2
+aa0303e2 // mov x2, x3
+f1000400 // subs x0, x0, #1
+54ffff41 // b.ne back to add (imm19=-5... offset=-20 from +0x24... wait)
+
+Let me lay out carefully:
+
+```
++0x00: cbz x0, #0x24   (imm19 = 0x24/4 = 9)
++0x04: mov x1, #0
++0x08: mov x2, #1
++0x0c: subs x0, x0, #1
++0x10: b.eq #0x20      (imm19 = (0x20-0x10)/4 = 4, cond=eq=0b0000)
++0x14: add x3, x1, x2
++0x18: mov x1, x2
++0x1c: mov x2, x3
++0x20: subs x0, x0, #1  -- wait this overwrites for the return case
+```
+
+Hmm, let me just use a cleaner approach: return x2 at end (not x1).
+
+```
++0x00: cbz x0, ret(+0x28)   imm19=10
++0x04: mov x1, #0
++0x08: mov x2, #1
++0x0c: subs x0, x0, #1
++0x10: b.eq ret2(+0x24)  imm19=(0x24-0x10)/4=5, cond=0 → 540000a0? 
+```
+
+Wait cond=eq=0: `0101 0100` imm19=5=`0000000000000000101` bits23:5, bit4=0, bits3:0=0: `54 00 00 A0` = `54 00 00 a0`
+
+```
++0x14: add x3, x1, x2
++0x18: mov x1, x2
++0x1c: mov x2, x3
++0x20: subs x0, x0, #1
++0x24: b.ne +0x14  imm19=(0x14-0x24)/4=-4=0x7FFFC in 19bits=`1111111111111111100`
+```
+
+b.ne: cond=ne=1: `0101 0100` + imm19 + `0` + `0001`
+imm19=-4 in 19 bits = 0xFFFC = `1111111111111100`... -4 in 19-bit two's complement: 2^19 - 4 = 524284 = 0x7FFFC = `111 1111 1111 1111 1100`
+
+bits[23:5] = imm19 = `1111111111111111100`
+bit4=0, bits[3:0]=0001
+
+word: `0101 0100` `1111 1111 1111 1111 1000` `0001` 
+= `54 FF FF 81`
+
+```
++0x28: mov x0, x2  -- wait but cbz branches here for n=0, need x0=0 not x2
+```
+
+Need to handle n=0 → return 0, and the loop exit when subs hits 0 → return x2.
+
+For n=0: x0=0, return 0. After cbz, x0 is not modified. Can do: return x0 directly (it's already 0).
+
+```
++0x00: cbz x0, +0x28  → branch to ret (x0 still 0)
++0x28: ret
+```
+
+But then for loop exit at +0x24 b.ne, if falls through goes to +0x28 ret, but needs to mov x2 to x0 first.
+
+Let me restructure:
+
+```
++0x00: cbz x0, +0x2c     imm19=11
++0x04: mov x1, #0
++0x08: mov x2, #1
++0x0c: subs x0, x0, #1
++0x10: b.eq +0x28         imm19=(0x28-0x10)/4=6, cond=0 → 540000c0
++0x14: add x3, x1, x2
++0x18: mov x1, x2
++0x1c: mov x2, x3
++0x20: subs x0, x0, #1
++0x24: b.ne +0x14         imm19=-4... from +0x24: (0x14-0x24)/4 = -4
++0x28: mov x0, x2
++0x2c: ret
+```
+
+For n=0: cbz branches to +0x2c ret, x0=0 ✓
+For n=1: subs x0,x0,#1 → x0=0, b.eq to +0x28, mov x0,x2=1, ret ✓
+For n=2: subs→x0=1, b.ne taken(not eq), add x3=1, x1=1,x2=1, subs→x0=0, b.ne not taken, mov x0,x2=1, ret. But fib(2)=1 ✓
+For n=3: after first subs x0=2, loop once: x1=1,x2=1, subs→x0=1≠0 b.ne→+0x14, add x3=2,x1=1,x2=2, subs→x0=0, exit, x0=x2=2 ✓
+
+Now encode:
+
+**cbz x0, +0x2c** (imm19=11=0xB):
+`1011 0100 0000 0000 0000 0101 1000 0000` = `B4 00 05 80`... 
+
+Actually let me be careful. CBZ encoding: `sf:1 | 011010 | imm19 | Rt:5`
+For 64-bit (sf=1): `1 0110100` = `B4` for top byte.
+imm19 in bits[23:5], Rt in bits[4:0].
+
+For imm19=11, Rt=0:
+bits[31:24] = 10110100 = B4
+bits[23:5] = 00000000000000001011 → that's 19 bits: `000 0000 0000 0001 011`
+bits[4:0] = 00000
+
+Full word: `1011 0100` `0000 0000 0000 0101 1000 0000`
+= B4 00 05 80
+
+Hmm: bits31-24=B4, bits23-5= `000 0000 0000 0001 011`, bits4-0=00000
+byte3=B4, byte2=bits23-16=`0000 0000`=00, byte1=bits15-8=`0000 1011`? 
+
+Let me do this more carefully by building the 32-bit word:
+
+bits[31:24] = 1011 0100
+bits[23:5] = imm19 = 0b000_0000_0000_0001_011 (11 decimal)
+bits[4:0] = Rt = 0b00000
+
+32-bit word (MSB first):
+31..24: 1011 0100
+23..16: 0000 0000
+15..8:  0000 0101  (bits15-8: imm19[13..6]= 0000 0000, then imm19[5..0] starts... 
+
+Let me just write all 32 bits:
+bit31: 1
+bit30: 0
+bit29: 1
+bit28: 1
+bit27: 0
+bit26: 1
+bit25: 0
+bit24: 0
+bits23-5 (imm19=11=0b0000000000000001011):
+bit23: 0
+bit22: 0
+bit21: 0
+bit20: 0
+bit19: 0
+bit18: 0
+bit17: 0
+bit16: 0
+bit15: 0
+bit14: 0
+bit13: 0
+bit12: 0
+bit11: 0
+bit10: 0
+bit9: 0
+bit8: 0
+bit7: 1
+bit6: 0
+bit5: 1
+bit4: 1 (Rt[4])
+bit3: 0
+bit2: 0
+bit1: 0
+bit0: 0
+
+Wait Rt=0, so bits[4:0]=00000.
+imm19=11: in binary 19 bits: 0000000000000001011
+bit23=imm19[18]=0
+bit22=imm19[17]=0
+...
+bit8=imm19[3]=1
+bit7=imm19[2]=0
+bit6=imm19[1]=1
+bit5=imm19[0]=1
+
+Full 32-bit word:
+1011 0100 | 0000 0000 | 0000 0001 | 0110 0000
+= B4 00 01 60
+
+Stored little-endian: bytes = 60 01 00 B4 → hex word = `b4000160`
+
+Let me verify: `b4000160` → bits:
+byte3=B4=1011 0100, byte2=00=0000 0000, byte1=01=0000 0001, byte0=60=0110 0000
+
+As 32-bit big-endian: B4 00 01 60 = 1011 0100 0000 0000 0000 0001 0110 0000
+bits[31:24]=10110100 ✓ (CBZ 64-bit)
+bits[23:5]=000 0000 0000 0001 011 = 11 ✓
+bits[4:0]=00000 = x0 ✓
+
+
+
+**b.eq +0x28 from +0x10** (imm19 = (0x28-0x10)/4 = 0x18/4 = 6):
+B.cond encoding: `0101 0100` imm19 `0` cond
+cond=eq=0000
+imm19=6=0b000_0000_0000_0000_110
+
+bits[31:24]=0101 0100=54
+bits[23:5]=imm19=0000000000000000110
+bit4=0
+bits[3:0]=0000
+
+32-bit: 0101 0100 | 0000 0000 | 0000 0011 | 0000 0000
+= 54 00 03 00
+
+As hex word (little-endian stored): `54000300`
+
+Verify: B4→54, imm19 in bits23:5:
+bit8=1(imm19[3]=0), bit7=1(imm19[2]=1), bit6=1(imm19[1]=1), bit5=0(imm19[0]=0)
+Actually imm19=6=0b000_0000_0000_0000_110:
+bit7=imm19[2]=1, bit6=imm19[1]=1, bit5=imm19[0]=0
+So byte1=0000 0011 = 03 ✓, byte0=0000 0000=00 ✓
+Word = 54 00 03 00 → stored little-endian → `54000300` ✓
+
+**b.ne +0x14 from +0x24** (imm19 = (0x14-0x24)/4 = -0x10/4 = -4):
+-4 in 19-bit two's complement: 2^19 - 4 = 524284 = 0x7FFFC = 0b111_1111_1111_1111_100
+
+cond=ne=0001
+imm19 bits[23:5]:
+imm19 = 0x7FFFC = 0b111_1111_1111_1111_100
+bit23=1,bit22=1,bit21=1,bit20=1,bit19=1,bit18=1,bit17=1,bit16=1
+bit15=1,bit14=1,bit13=1,bit12=1,bit11=1,bit10=1,bit9=1,bit8=1
+bit7=1,bit6=0,bit5=0
+bit4=0, bits3:0=0001
+
+32-bit: 54 FF FF 81
+= `54ffff81`
+
+Let me verify: 0101 0100 | 1111 1111 | 1111 1111 | 1000 0001
+bits[23:5] = 1111_1111_1111_1111_100 = 0x7FFFC = -4 in 19-bit ✓
+bits[4:0] = 00001... bit4=0, bits[3:0]=0001=ne ✓
+Word = `54ffff81` ✓
+
+Now the other instructions:
+- `mov x1, #0` = `d2800001`
+- `mov x2, #1` = `d2800022`  
+- `subs x0, x0, #1` = `f1000400`
+- `add x3, x1, x2` = `8b020023`
+- `mov x1, x2` = `aa0203e1`
+- `mov x2, x3` = `aa0303e2`
+- `mov x0, x2` = `aa0203e0`
+- `ret` = `d65f03c0`
+
+```
+b4000160 // cbz x0, +0x2c (ret with x0=0)
+d2800001 // mov x1, #0
+d2800022 // mov x2, #1
+f1000400 // subs x0, x0, #1
+54000300 // b.eq +0x28 (mov x0,x2 then ret)
+8b020023 // add x3, x1, x2
+aa0203e1 // mov x1, x2
+aa0303e2 // mov x2, x3
+f1000400 // subs x0, x0, #1
+54ffff81 // b.ne +0x14
+aa0203e0 // mov x0, x2
+d65f03c0 // ret
+```
+
+b4000160
+d2800001
+d2800022
+f1000400
+54000300
+8b020023
+aa0203e1
+aa0303e2
+f1000400
+54ffff81
+aa0203e0
+d65f03c0

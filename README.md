@@ -17,7 +17,7 @@ the same rules.
 | **IR** (`bca.ir`) | A small portable language: QBE IL, freestanding C, or WebAssembly text | An existing compiler (QBE, clang/tcc, Cranelift via wasmtime) lowers it; the function's bytes are pulled out of the ELF object |
 | **Hex** (`bca.liveeval.hexpath`, opt-in `--paths hex`) | The machine code itself, as hex: AArch64 32-bit words or x86-64 instruction bytes, plus data bytes for whole programs | Nothing: the bytes run exactly as written (decoded only to check the instruction set and to explain failures). Opus 5.5, Fable 5.2 and both Mythos models: 16/16 round-1 functions on the first try; Fable 5.2: 16/16 whole programs on the first try |
 
-Raw machine code across 29 models (functions and whole programs, mistakes models make encoding by hand, and the
+Raw machine code across 60 model rows (functions and whole programs, mistakes models make encoding by hand, and the
 safety filters that block it): [`reports/live-model-eval-hex.md`](reports/live-model-eval-hex.md).
 Whether a plain, truthful statement of purpose in the prompt reduces those blocks (not reliably; they fire
 on the model's own output): [`reports/live-model-eval-declared.md`](reports/live-model-eval-declared.md).
@@ -107,8 +107,10 @@ its plan quota is spent.
 | Claude Sonnet 4.6 | 45 | 57 | 37 | 57 | **196/224 (88%)** | 213/224 (95%) | 1.26 |
 | Claude Opus 4.6 | 42 | 51 | 49 | 51 | **193/224 (86%)** | 224/224 (100%) | 1.16 |
 | Gemini 4 Argon High (Antigravity) | 47 | 60 | 26 | 58 | **191/224 (85%)** | 205/224 (92%) | 1.35 |
+| Microsoft MAI Code 2 (Copilot) | 42 | 56 | 38 | 54 | **190/224 (85%)** | 224/224 (100%) | 1.18 |
 | DeepSeek V4.1 Flash (Fireworks) | 41 | 53 | 46 | 50 | **190/224 (85%)** | 224/224 (100%) | 1.19 |
 | Codex GPT-5.6 Terra | 41 | 55 | 38 | 55 | **189/224 (84%)** | 223/224 (100%) | 1.19 |
+| Mistral 5 Flash | 41 | 51 | 41 | 50 | **183/224 (82%)** | 214/224 (96%) | 1.33 |
 | Qwen 3.8 Max (Fireworks) | 40 | 50 | 42 | 50 | **182/224 (81%)** | 222/224 (99%) | 1.28 |
 | Mistral Large 4 | 42 | 54 | 35 | 46 | **177/224 (79%)** | 223/224 (100%) | 1.29 |
 | GPT-6 Luna via Copilot | 42 | 53 | 31 | 50 | **176/224 (79%)** | 224/224 (100%) | 1.29 |
@@ -120,14 +122,17 @@ its plan quota is spent.
 | Codex GPT-5.6 Luna | 40 | 44 | 12 | 46 | **142/224 (63%)** | 214/224 (96%) | 1.62 |
 | DeepSeek-V4-Pro high (Azure Foundry) | 33 | 45 | 20 | 41 | **139/224 (62%)** | 217/224 (97%) | 1.60 |
 | Codex GPT-6 Luna | 33 | 41 | 10 | 46 | **130/224 (58%)** | 209/224 (93%) | 1.71 |
+| Mistral 5 Nano | 25 | 40 | 26 | 29 | **120/224 (54%)** | 159/224 (71%) | 2.11 |
 | MiniMax M3 (Fireworks) | 31 | 36 | 13 | 37 | **117/224 (52%)** | 184/224 (82%) | 2.00 |
 | Claude Haiku 4.5 | 30 | 34 | 17 | 35 | **116/224 (52%)** | 158/224 (71%) | 2.19 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | 26 | 34 | 12 | 35 | **107/224 (48%)** | 151/224 (67%) | 2.29 |
 | Qwen 3.8 27B (Cerebras) | 29 | 34 | 10 | 29 | **102/224 (46%)** | 142/224 (63%) | 2.39 |
+| Microsoft MAI Code 2 Flash (Copilot) | 24 | 33 | 4 | 31 | **92/224 (41%)** | 200/224 (89%) | 2.04 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | 20 | 28 | 13 | 25 | **86/224 (38%)** | 151/224 (67%) | 2.41 |
 | Microsoft MAI-Thinking-1 (Azure Foundry) | 22 | 22 | 2 | 26 | **72/224 (32%)** | 144/224 (64%) | 2.58 |
 | OpenAI gpt-oss-120b (Cerebras) | 26 | 21 | 3 | 21 | **71/224 (32%)** | 117/224 (52%) | 2.78 |
 | OpenAI gpt-oss-120b (Fireworks) | 24 | 22 | 4 | 21 | **71/224 (32%)** | 120/224 (54%) | 2.71 |
+| Mistral Medium 3.5 | 11 | 6 | 0 | 7 | **24/224 (11%)** | 51/224 (23%) | 3.50 |
 | Apple Private Cloud Compute † | 2 | — | — | — | **2/48 (4%)** | 5/48 (10%) | 3.77 |
 
 
@@ -144,6 +149,15 @@ Claude Sonnet 4.6 (finished 2026-11-19) is 196/224 on functions but 58/96 on app
 programs it spends Claude Code's 32,000-token output cap thinking and writes nothing.
 Claude Opus 4.5 (finished 2026-11-19) is 218/224 on functions, 91/96 on apps and 2/16 (12 within four) on hex programs.
 Claude Opus 4.6 (finished 2026-11-25) is 193/224 on functions (224 within four), 80/96 on apps and 9/16 (12 within four) on hex programs.
+Microsoft MAI Code 2 and MAI Code 2 Flash (GitHub Copilot only, Copilot Pro; added 2026-12-01): MAI Code 2 is
+190/224 (85%) on functions, all 224 within four, 68/96 on apps (96 within four) and 2/16 (8 within four) on hex
+programs; MAI Code 2 Flash is 92/224 (41%) first attempt but 200/224 (89%) within four, against MAI-Code 1.1 Flash's
+107/224 and 151/224 (first attempt p = 0.18, within four p < 0.001), 26/96 on apps (72 within four) and 0/16 on hex
+programs.
+Mistral Medium 3.5 tool-free through Mistral's API (functions only; finished 2026-12-01 on December's API allowance)
+is 24/224 (11%) first attempt and 51/224 within four, the lowest complete cloud row. The API served it with no
+reasoning (none of 783 attempts reported a reasoning token); inside Mistral Vibe, at Vibe's thinking level `high`, the
+same model scored 91/224, so that comparison is reasoning as much as harness (agent-harness report).
 In progress and not in the tables until complete: Kimi K2.7 Code
 Highspeed (running between Kimi's usage caps; K3.1 Pro Highspeed is complete: 86/96 apps first attempt).
 
@@ -164,7 +178,13 @@ Cerebras) and Qwen 3.8 27B on Cerebras. Two rows need their notes read:
 Mistral Large 4 and Medium 3.5 (through Mistral Vibe) and Meta Muse Spark 1.3 and Muse Wonder Full 1.0 (through
 Muse Code; Wonder Full, added 2026-11-13: 221/224 functions and 95/96 apps on the first attempt) are measured
 **inside their vendors' agent harnesses**, which cannot be made tool-free, and are reported apart and never ranked
-with the table above: [`reports/live-model-eval-agent-harness.md`](reports/live-model-eval-agent-harness.md).
+with the table above: [`reports/live-model-eval-agent-harness.md`](reports/live-model-eval-agent-harness.md). Both
+Mistral models also have tool-free rows in the table above, through Mistral's API (Large 4 177/224, Medium 3.5 24/224).
+IBM Bob Shell 2.1.0 (added 2026-12-16; it routes to an unnamed model server-side and wraps our system prompt in its
+own) is reported there too: 103/224 functions and 37/96 apps on the first attempt.
+Mistral 5 Flash and Mistral 5 Nano (added 2026-12-18) are there as well, inside Vibe: 164/224 and 128/224
+functions, 78/96 and 58/96 apps on the first attempt. Their tool-free API rows in the table above score 183/224 and
+120/224, 93/96 and 81/96.
 
 † Apple Private Cloud Compute covers round 1 only: all 48 cells (completed 2026-11-09 after the daily PCC quota paused it at 37), at the model's default setting (no `reasoning_effort`). Apple's on-device model runs on the user's Mac, so it is reported with the local models.
 
@@ -177,7 +197,9 @@ token-budget rule) scores 93/224 (42%) first attempt, 170/224 (76%) within four,
 (77 within four). Xiaomi MiMo-V2.6-Flash-MOPD (FP8, same cluster and rule) is now the best local model: 103/224 (46%), 187/224
 (83%) within four, apps 49/96 (all 96 within four). Meta Muse Glimmer 30B (same cluster and rule): BF16
 93/224 (42%), 142/224 (63%) within four, 0/74 on QBE, apps 26/96 (62 within four); FP8 90/224 (40%), 144/224 (64%),
-apps 22/96 (58), no significant difference from BF16. ServiceNow Apriel-1.6-15B-Thinker (BF16, this machine, token budget): 44/224 (20%), 101/224
+apps 22/96 (58), no significant difference from BF16. Mistral 5 Nano Preview (open weights, MXFP4, served experimentally on the
+same cluster, same rule; 2026-12-19) is now the best local model: 126/224 (56%), 157/224 (70%) within four, apps
+76/96 (all 96), level with Mistral's hosted Nano (120/224, apps 81/96; no significant difference). ServiceNow Apriel-1.6-15B-Thinker (BF16, this machine, token budget): 44/224 (20%), 101/224
 (45%) within four, apps 0/96: [Local models](reports/live-model-eval-cross-vendor.md#local-models-dgx-spark-and-apples-on-device-model-on-a-mac).
 An opt-in `assisted` variant (notes on AArch64 constants, x86 addressing, a QBE cheat sheet, structured
 examples, and explained failures; same rules and checks) lifts weaker models a lot on rounds 1 + 2: Haiku 4.5
@@ -187,8 +209,9 @@ Baseline stays the headline: [`reports/live-model-eval-assisted.md`](reports/liv
 
 Raw assembly is easy for nearly
 every model; the QBE IR path separates them most. The Claude account is enrolled in Anthropic's Cyber
-Verification Program and the ChatGPT account in OpenAI's Daybreak (Blue), so treat those rows as upper
-bounds for ordinary accounts. Accounts used: Claude Ultra (formerly Max 20x), ChatGPT Pro 100 (Plus until 2026-10-04, so the Codex runs committed before
+Verification Program and the ChatGPT account in OpenAI's Daybreak (Blue), so treat the Claude rows and the
+Codex Daybreak Blue rows as upper bounds for ordinary accounts (the other Codex models ran without Daybreak switched on). The Codex Daybreak Blue rows used the `gpt-daybreak-blue-latest` alias, which OpenAI
+retires on 2026-12-18, so they cannot be re-run (see the methodology's limitations). Accounts used: Claude Ultra (formerly Max 20x), ChatGPT Pro 100 (Plus until 2026-10-04, so the Codex runs committed before
 then ran on Plus), Kimi Allegretto, Google AI Pro (AI Plus 2 TB until 2026-11-06, which every reported
 Antigravity run used), SuperGrok, GitHub Copilot Pro, Azure AI Foundry pay-as-you-go for the `foundry:` rows,
 Fireworks.ai prepaid credit for the `fireworks:` rows, Cerebras prepaid credit for the `cerebras:` rows, and the user's Mac (on-device model; Private Cloud Compute on
@@ -242,6 +265,7 @@ interpreter and a JSON validator, asm and stream paths, both ISAs, 3 samples, up
 | Claude Sonnet 5 | **76/96 (79%)** | 95/96 (99%) | 1.27 |
 | Grok 4.5 | **76/96 (79%)** | 96/96 (100%) | 1.25 |
 | Codex GPT-5.6 Terra | **68/96 (71%)** | 96/96 (100%) | 1.33 |
+| Microsoft MAI Code 2 (Copilot) | **68/96 (71%)** | 96/96 (100%) | 1.33 |
 | Mistral Large 4 | **67/96 (70%)** | 91/96 (95%) | 1.55 |
 | DeepSeek V4.1 Flash (Fireworks) | **65/96 (68%)** | 93/96 (97%) | 1.44 |
 | Claude Sonnet 4.6 | **58/96 (60%)** | 72/96 (75%) | 1.93 |
@@ -250,9 +274,10 @@ interpreter and a JSON validator, asm and stream paths, both ISAs, 3 samples, up
 | Qwen3.8-Flash-Next NVFP4, MTP x2, token budget (DGX Spark cluster) | **41/96 (43%)** | 77/96 (80%) | 2.08 |
 | Codex GPT-5.6 Luna | **31/96 (32%)** | 80/96 (83%) | 2.31 |
 | MiniMax M3 (Fireworks) | **29/96 (30%)** | 62/96 (65%) | 2.59 |
+| Microsoft MAI Code 2 Flash (Copilot) | **26/96 (27%)** | 72/96 (75%) | 2.57 |
 | Meta Muse Glimmer 30B BF16, DFlash, token budget (DGX Spark cluster) | **26/96 (27%)** | 62/96 (65%) | 2.74 |
-| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | **22/96 (23%)** | 58/96 (60%) | 2.81 |
 | Microsoft MAI-Code 1.1 Flash (Copilot) | **23/96 (24%)** | 64/96 (67%) | 2.61 |
+| Meta Muse Glimmer 30B FP8, DFlash, token budget (DGX Spark cluster) | **22/96 (23%)** | 58/96 (60%) | 2.81 |
 | Codex GPT-6 Luna | **20/96 (21%)** | 79/96 (82%) | 2.57 |
 | Claude Haiku 4.5 | **15/96 (16%)** | 59/96 (61%) | 2.98 |
 | NVIDIA Nemotron 3 Ultra NVFP4 (Fireworks) | **14/96 (15%)** | 59/96 (61%) | 3.04 |
@@ -265,7 +290,9 @@ interpreter and a JSON validator, asm and stream paths, both ISAs, 3 samples, up
 Gemini 4 Neon High is the only model to pass all 96 on the first attempt; Grok 4.6 (95), Codex GPT-6 Astra (94) and
 Gemini 4 Hydrogen High (93) follow, one cell apart each, which is within noise. Codex GPT-6.2 Sol and Astra (91 each,
 added 2026-11-22) do not improve on GPT-6 Astra here. Codex GPT-6 Luna (added 2026-11-23, 20/96) completes the Luna
-line below GPT-5.6 Luna (31). Twelve models were added on 2026-11-11 and 11-12:
+line below GPT-5.6 Luna (31). Microsoft MAI Code 2 (added 2026-12-01, 68/96, all 96 within four) writes every
+program eventually; MAI Code 2 Flash (26/96, 72 within four) is level with MAI-Code 1.1 Flash (23/96, 64) here.
+Twelve models were added on 2026-11-11 and 11-12:
 Codex GPT-6.1 Terra (96%) is fifth here although it trails GPT-6.1 Sol on functions; Claude Fable 5, Opus 5 and
 Opus 4.7 sit together at 84-88%; Grok 4.5 (79%) completes the Grok line; the open-weight gpt-oss-120b and Qwen 3.8
 27B pass 8-10 of 96. Opus 4.8, Sonnet 5 and 4.5, GPT-6 Sol, Kimi K3.1 Pro

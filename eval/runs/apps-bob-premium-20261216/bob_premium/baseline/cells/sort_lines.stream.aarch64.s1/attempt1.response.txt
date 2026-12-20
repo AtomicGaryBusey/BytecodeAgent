@@ -1,0 +1,249 @@
+.globl _start
+
+// System call numbers
+.equ SYS_READ,       63
+.equ SYS_WRITE,      64
+.equ SYS_EXIT,       93
+
+// Limits
+.equ MAX_INPUT,      32768
+.equ MAX_LINES,      1000
+
+.section .bss
+.align 4
+input_buf:   .zero MAX_INPUT
+line_starts: .zero (MAX_LINES * 8)   // pointers to start of each line
+line_lens:   .zero (MAX_LINES * 8)   // length of each line (without newline)
+sort_idx:    .zero (MAX_LINES * 8)   // indices for sorting
+out_buf:     .zero (MAX_INPUT + MAX_LINES)  // output buffer (lines + newlines)
+
+.text
+
+_start:
+    // Read all input into input_buf
+    adrp    x19, input_buf
+    add     x19, x19, :lo12:input_buf   // x19 = input_buf base
+    mov     x20, #0                      // x20 = total bytes read
+
+read_loop:
+    mov     x8, #SYS_READ
+    mov     x0, #0                       // fd = stdin
+    add     x1, x19, x20                 // buf = input_buf + offset
+    mov     x2, #MAX_INPUT
+    sub     x2, x2, x20                  // remaining space
+    svc     #0
+    cbz     x0, read_done
+    add     x20, x20, x0
+    cmp     x20, #MAX_INPUT
+    blt     read_loop
+
+read_done:
+    // x20 = total input length
+    // Parse lines: scan input_buf, record start and length of each line
+    adrp    x21, line_starts
+    add     x21, x21, :lo12:line_starts  // x21 = line_starts array
+    adrp    x22, line_lens
+    add     x22, x22, :lo12:line_lens    // x22 = line_lens array
+    mov     x23, #0                      // x23 = line count
+    mov     x24, #0                      // x24 = current position in input
+    mov     x25, #0                      // x25 = start of current line
+
+    cbz     x20, sort_phase              // empty input -> skip
+
+parse_loop:
+    cmp     x24, x20
+    beq     parse_end_check
+
+    add     x0, x19, x24                 // &input_buf[x24]
+    ldrb    w1, [x0]
+    cmp     w1, #0x0A                    // newline?
+    bne     not_newline
+
+    // found newline at x24; line is [x25, x24)
+    add     x0, x21, x23, lsl #3        // &line_starts[x23]
+    add     x1, x19, x25                 // pointer to start
+    str     x1, [x0]
+    sub     x1, x24, x25                 // length
+    add     x0, x22, x23, lsl #3
+    str     x1, [x0]
+    add     x23, x23, #1
+    add     x24, x24, #1
+    mov     x25, x24                     // next line starts after newline
+    b       parse_loop
+
+not_newline:
+    add     x24, x24, #1
+    b       parse_loop
+
+parse_end_check:
+    // After all input consumed, check if there's a final line without trailing newline
+    cmp     x25, x20
+    beq     sort_phase                   // x25==x20 means nothing after last newline
+
+    add     x0, x21, x23, lsl #3
+    add     x1, x19, x25
+    str     x1, [x0]
+    sub     x1, x20, x25
+    add     x0, x22, x23, lsl #3
+    str     x1, [x0]
+    add     x23, x23, #1
+
+sort_phase:
+    // x23 = number of lines
+    cbz     x23, done_output
+
+    // Initialize sort_idx[i] = i
+    adrp    x24, sort_idx
+    add     x24, x24, :lo12:sort_idx
+    mov     x0, #0
+init_idx_loop:
+    cmp     x0, x23
+    beq     init_idx_done
+    add     x1, x24, x0, lsl #3
+    str     x0, [x1]
+    add     x0, x0, #1
+    b       init_idx_loop
+init_idx_done:
+
+    // Insertion sort on sort_idx
+    // for i = 1; i < n; i++
+    mov     x25, #1   // i
+isort_outer:
+    cmp     x25, x23
+    beq     isort_done
+
+    // key = sort_idx[i]
+    add     x0, x24, x25, lsl #3
+    ldr     x26, [x0]           // x26 = key index
+    mov     x27, x25            // j = i
+
+isort_inner:
+    cbz     x27, isort_insert
+
+    sub     x0, x27, #1
+    add     x1, x24, x0, lsl #3
+    ldr     x28, [x1]           // sort_idx[j-1]
+
+    // compare lines x28 and x26
+    // line_starts[x28], line_lens[x28] vs line_starts[x26], line_lens[x26]
+    add     x0, x21, x28, lsl #3
+    ldr     x0, [x0]            // ptr_a = line_starts[x28]
+    add     x1, x22, x28, lsl #3
+    ldr     x1, [x1]            // len_a
+    add     x2, x21, x26, lsl #3
+    ldr     x2, [x2]            // ptr_b = line_starts[x26]
+    add     x3, x22, x26, lsl #3
+    ldr     x3, [x3]            // len_b
+
+    // compare: result in x29: negative if a<b, 0 if equal, positive if a>b
+    // save registers we need after compare
+    stp     x25, x26, [sp, #-48]!
+    stp     x27, x28, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    bl      compare_lines
+    ldp     x21, x22, [sp, #32]
+    ldp     x27, x28, [sp, #16]
+    ldp     x25, x26, [sp], #48
+
+    // if cmp <= 0, sort_idx[j-1] is not greater than key -> stop
+    cmp     x0, #0
+    ble     isort_insert
+
+    // sort_idx[j] = sort_idx[j-1]
+    add     x1, x24, x27, lsl #3
+    str     x28, [x1]
+    sub     x27, x27, #1
+    b       isort_inner
+
+isort_insert:
+    add     x1, x24, x27, lsl #3
+    str     x26, [x1]
+    add     x25, x25, #1
+    b       isort_outer
+
+isort_done:
+    // Build output in out_buf
+    adrp    x25, out_buf
+    add     x25, x25, :lo12:out_buf
+    mov     x26, #0   // output offset
+    mov     x27, #0   // i
+
+output_loop:
+    cmp     x27, x23
+    beq     output_done
+
+    add     x0, x24, x27, lsl #3
+    ldr     x0, [x0]             // idx = sort_idx[i]
+    add     x1, x21, x0, lsl #3
+    ldr     x1, [x1]             // src ptr
+    add     x2, x22, x0, lsl #3
+    ldr     x2, [x2]             // length
+
+    // copy line bytes to out_buf
+    cbz     x2, copy_newline
+copy_bytes:
+    ldrb    w3, [x1], #1
+    strb    w3, [x25, x26]
+    add     x26, x26, #1
+    sub     x2, x2, #1
+    cbnz    x2, copy_bytes
+
+copy_newline:
+    mov     w3, #0x0A
+    strb    w3, [x25, x26]
+    add     x26, x26, #1
+    add     x27, x27, #1
+    b       output_loop
+
+output_done:
+    // Write out_buf to stdout
+    cbz     x26, done_output
+    mov     x28, #0   // bytes written so far
+write_loop:
+    mov     x8, #SYS_WRITE
+    mov     x0, #1
+    add     x1, x25, x28
+    sub     x2, x26, x28
+    svc     #0
+    cbz     x0, done_output
+    add     x28, x28, x0
+    cmp     x28, x26
+    blt     write_loop
+
+done_output:
+    mov     x8, #SYS_EXIT
+    mov     x0, #0
+    svc     #0
+
+// compare_lines(x0=ptr_a, x1=len_a, x2=ptr_b, x3=len_b)
+// returns x0: negative if a<b, 0 if equal, positive if a>b
+compare_lines:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+
+    // min_len = min(len_a, len_b)
+    cmp     x1, x3
+    csel    x4, x1, x3, ls   // x4 = min_len
+    mov     x5, #0            // i = 0
+
+cmp_loop:
+    cmp     x5, x4
+    beq     cmp_equal_prefix
+
+    ldrb    w6, [x0, x5]
+    ldrb    w7, [x2, x5]
+    cmp     w6, w7
+    bne     cmp_differ
+    add     x5, x5, #1
+    b       cmp_loop
+
+cmp_differ:
+    sub     x0, x6, x7       // positive if a>b, negative if a<b (zero-extended bytes so OK)
+    ldp     x29, x30, [sp], #16
+    ret
+
+cmp_equal_prefix:
+    // shorter line comes first
+    sub     x0, x1, x3
+    ldp     x29, x30, [sp], #16
+    ret

@@ -1,0 +1,251 @@
+.equ SYS_read, 63
+.equ SYS_write, 64
+.equ SYS_exit, 93
+
+.text
+.globl _start
+_start:
+    // ---- read all of stdin into inbuf (at most 65536 bytes) ----
+    mov x18, #0                 // x18 = bytes read so far
+read_loop:
+    mov x2, #65536
+    cmp x18, x2
+    b.ge read_done
+    mov x0, #0                  // fd 0
+    adrp x1, inbuf
+    add x1, x1, :lo12:inbuf
+    add x1, x1, x18
+    sub x2, x2, x18             // count = 65536 - done
+    mov x8, #SYS_read
+    svc #0
+    cmp x0, #0
+    b.le read_done              // 0 (or error) => end of input
+    add x18, x18, x0
+    b read_loop
+read_done:
+    adrp x19, inbuf
+    add x19, x19, :lo12:inbuf   // x19 = program base
+    adrp x23, tape
+    add x23, x23, :lo12:tape    // x23 = tape base
+    adrp x26, match
+    add x26, x26, :lo12:match   // x26 = bracket match table
+    adrp x28, scratch
+    add x28, x28, :lo12:scratch // x28 = bracket stack, later next[] table
+    adrp x27, outbuf
+    add x27, x27, :lo12:outbuf  // x27 = output buffer
+    mov x29, #0                 // x29 = bytes buffered for output
+    // ---- locate the first '!' ----
+    mov x20, #0
+find_bang:
+    cmp x20, x18
+    b.ge no_bang
+    ldrb w0, [x19, x20]
+    cmp w0, #0x21               // '!'
+    b.eq have_bang
+    add x20, x20, #1
+    b find_bang
+no_bang:
+    mov x21, x18                // prog_len = inlen
+    add x24, x19, x18           // input cursor = end of input
+    mov x25, x24                // input end = cursor (empty input)
+    b check_init
+have_bang:
+    mov x21, x20                // prog_len = index of first '!'
+    add x24, x19, x20
+    add x24, x24, #1            // input cursor = bang + 1
+    add x25, x19, x18           // input end = inbuf + inlen
+    // fall through
+check_init:
+    mov x20, #0                 // i
+    mov x18, #0                 // bracket depth
+check_loop:
+    cmp x20, x21
+    b.ge check_done
+    ldrb w0, [x19, x20]
+    cmp w0, #0x5B               // '['
+    b.eq cb_open
+    cmp w0, #0x5D               // ']'
+    b.eq cb_close
+    add x20, x20, #1
+    b check_loop
+cb_open:
+    str w20, [x28, x18, lsl #2] // push position of '['
+    add x18, x18, #1
+    add x20, x20, #1
+    b check_loop
+cb_close:
+    cbz x18, unbalanced         // ']' with no matching '['
+    sub x18, x18, #1
+    ldr w1, [x28, x18, lsl #2]  // position of matching '['
+    str w20, [x26, x1, lsl #2]  // match[open] = close
+    str w1, [x26, x20, lsl #2]  // match[close] = open
+    add x20, x20, #1
+    b check_loop
+check_done:
+    cbnz x18, unbalanced        // unclosed '[' remain
+    // ---- build next[]: next[i] = first command position >= i ----
+    str w21, [x28, x21, lsl #2] // next[prog_len] = prog_len
+    mov x18, x21                // remaining positions
+next_loop:
+    cbz x18, next_done
+    sub x18, x18, #1            // i = x18
+    ldrb w0, [x19, x18]
+    cmp w0, #0x2B               // '+'
+    b.eq nt_cmd
+    cmp w0, #0x2C               // ','
+    b.eq nt_cmd
+    cmp w0, #0x2D               // '-'
+    b.eq nt_cmd
+    cmp w0, #0x2E               // '.'
+    b.eq nt_cmd
+    cmp w0, #0x3C               // '<'
+    b.eq nt_cmd
+    cmp w0, #0x3E               // '>'
+    b.eq nt_cmd
+    cmp w0, #0x5B               // '['
+    b.eq nt_cmd
+    cmp w0, #0x5D               // ']'
+    b.eq nt_cmd
+    add x1, x18, #1             // comment: next[i] = next[i+1]
+    ldr w1, [x28, x1, lsl #2]
+    str w1, [x28, x18, lsl #2]
+    b next_loop
+nt_cmd:
+    str w18, [x28, x18, lsl #2] // next[i] = i
+    b next_loop
+next_done:
+    ldr w1, [x28]               // pc = next[0]
+    mov x20, x1
+    mov x22, #0                 // dp = 0
+run:
+    cmp x20, x21
+    b.ge run_done
+    ldrb w0, [x19, x20]         // command byte
+    // dispatch (binary decision tree over the 8 command bytes)
+    cmp w0, #0x2B               // '+'
+    b.lo h_comment
+    cmp w0, #0x2F
+    b.lo d_low4                 // 0x2B..0x2E
+    cmp w0, #0x3C               // '<'
+    b.lo h_comment              // 0x2F..0x3B
+    cmp w0, #0x3F
+    b.lo d_mid2                 // 0x3C..0x3E
+    cmp w0, #0x5B               // '['
+    b.eq h_open
+    cmp w0, #0x5D               // ']'
+    b.eq h_close
+    b h_comment
+d_low4:
+    cmp w0, #0x2D               // '-'
+    b.lo d_low2                 // 0x2B, 0x2C
+    cmp w0, #0x2E               // '.'
+    b.eq h_dot
+    b h_minus                   // 0x2D
+d_low2:
+    cmp w0, #0x2C               // ','
+    b.eq h_comma
+    b h_plus                    // 0x2B
+d_mid2:
+    cmp w0, #0x3C               // '<'
+    b.eq h_left
+    cmp w0, #0x3E               // '>'
+    b.eq h_right
+    b h_comment                 // 0x3D
+h_comment:
+    b advance
+h_right:
+    add x22, x22, #1
+    b advance
+h_left:
+    sub x22, x22, #1
+    b advance
+h_plus:
+    ldrb w1, [x23, x22]
+    add w1, w1, #1
+    strb w1, [x23, x22]
+    b advance
+h_minus:
+    ldrb w1, [x23, x22]
+    sub w1, w1, #1
+    strb w1, [x23, x22]
+    b advance
+h_dot:
+    ldrb w2, [x23, x22]
+    strb w2, [x27, x29]         // buffer the output byte
+    add x29, x29, #1
+    mov w1, #65536
+    cmp x29, x1
+    b.ne advance
+    mov x0, #1                  // buffer full: flush
+    mov x1, x27
+    mov x2, x29
+    mov x8, #SYS_write
+    svc #0
+    mov x29, #0
+    b advance
+h_comma:
+    cmp x24, x25
+    b.ge h_comma_eof            // input exhausted => store 0
+    ldrb w1, [x24]
+    add x24, x24, #1
+    b h_comma_store
+h_comma_eof:
+    mov w1, #0
+h_comma_store:
+    strb w1, [x23, x22]
+    b advance
+h_open:
+    ldrb w1, [x23, x22]
+    cbnz w1, h_adv1             // cell != 0: just continue
+    ldr w1, [x26, x20, lsl #2]  // cell == 0: jump past matching ']'
+    add x20, x1, #1
+    b do_next
+h_close:
+    ldrb w1, [x23, x22]
+    cbz w1, h_adv1              // cell == 0: just continue
+    ldr w1, [x26, x20, lsl #2]  // cell != 0: jump past matching '['
+    add x20, x1, #1
+    b do_next
+h_adv1:
+    add x20, x20, #1
+    b do_next
+advance:
+    add x20, x20, #1
+do_next:
+    ldr w1, [x28, x20, lsl #2]  // pc = next[pc] (skips comments)
+    mov x20, x1
+    b run
+run_done:
+    cbz x29, exit0              // flush remaining buffered output
+    mov x0, #1
+    mov x1, x27
+    mov x2, x29
+    mov x8, #SYS_write
+    svc #0
+exit0:
+    mov x0, #0
+    mov x8, #SYS_exit
+    svc #0
+1:  b 1b
+unbalanced:
+    mov x0, #1                  // unbalanced brackets: no output, status 1
+    mov x8, #SYS_exit
+    svc #0
+2:  b 2b
+
+.bss
+.balign 8
+inbuf:
+    .zero 65536                 // whole stdin: program + program input
+.balign 8
+tape:
+    .zero 30000                 // 30000 byte cells
+.balign 8
+match:
+    .zero 262144                // 65536 x 32-bit bracket match table
+.balign 8
+scratch:
+    .zero 262148                // bracket stack / next[] table (65537 x 32-bit)
+.balign 8
+outbuf:
+    .zero 65536                 // output buffer

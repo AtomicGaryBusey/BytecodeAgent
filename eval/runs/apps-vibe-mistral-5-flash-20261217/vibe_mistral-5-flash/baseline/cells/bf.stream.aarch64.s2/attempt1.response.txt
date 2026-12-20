@@ -1,0 +1,317 @@
+// bf -- Brainfuck interpreter for AArch64 (ARMv8-A, little-endian) Linux.
+// Static executable: no libc, no C runtime, no helper code. Entry point: _start.
+//
+// Standard input: the program bytes, then the first '!' (0x21), then the
+// program's input. If there is no '!', all of stdin is the program and the
+// program's input is empty.
+//
+// Exit status: 1 if the brackets are unbalanced (nothing is printed),
+// 0 otherwise (output is exactly the bytes written by '.').
+
+    .equ SYS_read, 63
+    .equ SYS_write, 64
+    .equ SYS_exit, 93
+
+    .equ BANG, 33              // '!'
+    .equ CMD_NONE, 255         // byte is not a brainfuck command
+
+    .equ ID_PLUS, 0            // '+'
+    .equ ID_COMMA, 1           // ','
+    .equ ID_MINUS, 2           // '-'
+    .equ ID_DOT, 3             // '.'
+    .equ ID_LEFT, 4            // '<'
+    .equ ID_RIGHT, 5           // '>'
+    .equ ID_OPEN, 6            // '['
+    .equ ID_CLOSE, 7           // ']'
+
+    .section .rodata
+    .balign 16
+cmdtbl:
+// bytes 0..15
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+// bytes 16..31
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+// bytes 32..47: 43='+'->0, 44=','->1, 45='-'->2, 46='.'->3
+    .byte 255,255,255,255,255,255,255,255,255,255,255,0,1,2,3,255
+// bytes 48..63: 60='<'->4, 62='>'->5
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,4,255,5,255
+// bytes 64..79
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+// bytes 80..95: 91='['->6, 93=']'->7
+    .byte 255,255,255,255,255,255,255,255,255,255,255,6,255,7,255,255
+// bytes 96..111
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+// bytes 112..127
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+// bytes 128..143
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+// bytes 144..159
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+// bytes 160..175
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+// bytes 176..191
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+// bytes 192..207
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+// bytes 208..223
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+// bytes 224..239
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+// bytes 240..255
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+
+    .bss
+    .balign 16
+inbuf:                           // raw stdin, at most 65536 bytes
+    .zero 65536
+    .balign 16
+code:                            // compacted program: one command id per byte
+    .zero 65536
+    .balign 16
+matchtab:                        // bracket match table: 65536 x 16-bit entries
+    .zero 131072
+    .balign 16
+bstack:                          // bracket stack: 65536 x 32-bit entries
+    .zero 262144
+    .balign 16
+tape:                            // 30000 byte cells, all zero
+    .zero 30000
+    .balign 16
+outbuf:                          // output buffer
+    .zero 65536
+
+    .text
+    .balign 4
+    .globl _start
+_start:
+    // ---------------------------------------------------------------
+    // Phase A: read all of stdin into inbuf.
+    //   x19 = inbuf base, x20 = total bytes read
+    // ---------------------------------------------------------------
+    adrp x19, inbuf
+    add x19, x19, :lo12:inbuf
+    mov x20, #0
+read_loop:
+    movz x2, #1, lsl #16           // x2 = 65536
+    subs x2, x2, x20               // x2 = space left in inbuf
+    beq read_done
+    mov x0, #0                     // fd 0 = stdin
+    add x1, x19, x20               // buffer = inbuf + total
+    mov x8, #SYS_read
+    svc #0
+    cmp x0, #0
+    ble read_done                  // 0 means end of input
+    add x20, x20, x0
+    b read_loop
+read_done:
+
+    // ---------------------------------------------------------------
+    // Phase B: split at the first '!'.
+    //   x20 = program length, x17 = input pointer, x18 = input bytes left
+    // ---------------------------------------------------------------
+    mov x21, #0
+find_loop:
+    cmp x21, x20
+    bge find_none
+    ldrb w0, [x19, x21]
+    cmp w0, #BANG
+    beq find_bang
+    add x21, x21, #1
+    b find_loop
+find_bang:
+    add x17, x19, x21
+    add x17, x17, #1               // input starts just after the '!'
+    sub x18, x20, x21
+    sub x18, x18, #1               // input length = total - pos - 1
+    mov x20, x21                   // program = bytes before the '!'
+    b find_done
+find_none:
+    add x17, x19, x20              // no input (pointer never dereferenced)
+    mov x18, #0
+find_done:
+
+    // ---------------------------------------------------------------
+    // Phase C: compact the program to command ids, verify that the
+    // brackets balance and build the match table.
+    //   x21 = raw index, x22 = compact length, x23 = bracket depth,
+    //   x24 = bracket stack pointer, x25 = matchtab base,
+    //   x26 = code base, x27 = cmdtbl base
+    // ---------------------------------------------------------------
+    adrp x25, matchtab
+    add x25, x25, :lo12:matchtab
+    adrp x26, code
+    add x26, x26, :lo12:code
+    adrp x27, cmdtbl
+    add x27, x27, :lo12:cmdtbl
+    adrp x24, bstack
+    add x24, x24, :lo12:bstack
+    mov x21, #0
+    mov x22, #0
+    mov x23, #0
+comp_loop:
+    cmp x21, x20
+    bge comp_done
+    ldrb w0, [x19, x21]            // raw program byte
+    ldrb w1, [x27, x0]             // command id, or 255 for a comment
+    cmp w1, #CMD_NONE
+    beq comp_skip                  // comment: ignored
+    strb w1, [x26, x22]            // code[compact_len] = id
+    cmp w1, #ID_OPEN
+    beq comp_open
+    cmp w1, #ID_CLOSE
+    beq comp_close
+    b comp_advance
+comp_open:
+    str w22, [x24], #4             // push compact index of this '['
+    add x23, x23, #1
+    b comp_advance
+comp_close:
+    cbz x23, bad_brackets          // ']' with no unmatched '['
+    sub x24, x24, #4
+    ldr w2, [x24]                  // w2 = compact index of the matching '['
+    sub x23, x23, #1
+    strh w22, [x25, x2, lsl #1]    // matchtab['['] = this ']'
+    strh w2, [x25, x22, lsl #1]    // matchtab[this ']'] = '['
+    b comp_advance
+comp_advance:
+    add x22, x22, #1
+comp_skip:
+    add x21, x21, #1
+    b comp_loop
+comp_done:
+    cbnz x23, bad_brackets         // a '[' was left open
+    b run_setup
+bad_brackets:
+    mov x0, #1
+    mov x8, #SYS_exit
+    svc #0
+bad_spin:
+    b bad_spin
+
+    // ---------------------------------------------------------------
+    // Phase D: run the compacted program.
+    //   x19 = code base, x20 = code length, x21 = pc,
+    //   x22 = tape base, x23 = data pointer,
+    //   x24 = input pointer, x25 = input bytes left,
+    //   x26 = outbuf base, x27 = output byte count,
+    //   x28 = matchtab base, x16 = dispatch table base
+    // ---------------------------------------------------------------
+run_setup:
+    mov x19, x26                   // code base
+    mov x20, x22                   // code length
+    adrp x22, tape
+    add x22, x22, :lo12:tape
+    adrp x26, outbuf
+    add x26, x26, :lo12:outbuf
+    adrp x28, matchtab
+    add x28, x28, :lo12:matchtab
+    adr x16, dispatch
+    mov x24, x17                   // input pointer
+    mov x25, x18                   // input bytes left
+    mov x21, #0                    // pc
+    mov x23, #0                    // data pointer
+    mov x27, #0                    // output count
+exec_loop:
+    cmp x21, x20
+    bge exec_end
+    ldrb w0, [x19, x21]            // command id 0..7
+    add x9, x16, x0, lsl #2
+    br x9
+
+    .balign 4
+dispatch:
+    b cmd_plus                     // 0
+    b cmd_comma                    // 1
+    b cmd_minus                    // 2
+    b cmd_dot                      // 3
+    b cmd_left                     // 4
+    b cmd_right                    // 5
+    b cmd_open                     // 6
+    b cmd_close                    // 7
+
+cmd_plus:
+    ldrb w1, [x22, x23]
+    add w1, w1, #1
+    strb w1, [x22, x23]            // strb keeps the low 8 bits: 255 wraps to 0
+    b cmd_next
+cmd_minus:
+    ldrb w1, [x22, x23]
+    sub w1, w1, #1
+    strb w1, [x22, x23]            // 0 - 1 stores 255: wraps
+    b cmd_next
+cmd_left:
+    sub x23, x23, #1
+    b cmd_next
+cmd_right:
+    add x23, x23, #1
+    b cmd_next
+cmd_dot:
+    ldrb w1, [x22, x23]
+    strb w1, [x26, x27]
+    add x27, x27, #1
+    movz x9, #1, lsl #16           // 65536
+    cmp x27, x9
+    bne cmd_next
+    mov x0, #1                     // output buffer full: flush it
+    mov x1, x26
+    mov x2, x9
+    bl write_all
+    mov x27, #0
+    b cmd_next
+cmd_comma:
+    cbz x25, cmd_comma_empty
+    ldrb w1, [x24], #1             // next byte of the program's input
+    sub x25, x25, #1
+    strb w1, [x22, x23]
+    b cmd_next
+cmd_comma_empty:
+    strb wzr, [x22, x23]           // input exhausted: store 0
+    b cmd_next
+cmd_open:
+    ldrb w1, [x22, x23]
+    cbnz w1, cmd_next              // cell != 0: continue with the next command
+    ldrh w1, [x28, x21, lsl #1]    // cell == 0: jump past the matching ']'
+    add x21, x1, #1
+    b exec_loop
+cmd_close:
+    ldrb w1, [x22, x23]
+    cbz w1, cmd_next               // cell == 0: continue with the next command
+    ldrh w1, [x28, x21, lsl #1]    // cell != 0: jump past the matching '['
+    add x21, x1, #1
+    b exec_loop
+cmd_next:
+    add x21, x21, #1
+    b exec_loop
+
+exec_end:
+    cbz x27, exec_exit
+    mov x0, #1                     // flush the remaining output bytes
+    mov x1, x26
+    mov x2, x27
+    bl write_all
+exec_exit:
+    mov x0, #0
+    mov x8, #SYS_exit
+    svc #0
+exit_spin:
+    b exit_spin
+
+    // ---------------------------------------------------------------
+    // write_all: write x2 bytes from x1 to file descriptor x0,
+    // looping until everything has been written.
+    // Clobbers x0, x1, x2, x8, x9.
+    // ---------------------------------------------------------------
+write_all:
+    mov x9, x0                     // keep the file descriptor
+    mov x8, #SYS_write
+    cbz x2, write_all_done
+write_all_loop:
+    mov x0, x9
+    svc #0
+    cmp x0, #0
+    ble write_all_done
+    add x1, x1, x0
+    sub x2, x2, x0
+    cbnz x2, write_all_loop
+write_all_done:
+    ret

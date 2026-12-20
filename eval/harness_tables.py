@@ -1,6 +1,6 @@
 """Agent-harness study tables: models run inside their vendor's own coding-agent CLI where that CLI cannot be made
-tool-free or prompt-free (Mistral Vibe, Meta Muse Code). Reported apart from every tool-free row and never ranked
-with them (bca/liveeval/vendor_vibe.py, vendor_muse.py). Run from the repo root: .venv/bin/python eval/harness_tables.py"""
+tool-free or prompt-free (Mistral Vibe, Meta Muse Code, IBM Bob Shell). Reported apart from every tool-free row and never ranked
+with them (bca/liveeval/vendor_vibe.py, vendor_muse.py, vendor_bob.py). Run from the repo root: .venv/bin/python eval/harness_tables.py"""
 import collections
 import glob
 import json
@@ -26,7 +26,8 @@ def kind(rd: str) -> str:
 cells = collections.defaultdict(dict)   # (label, kind) -> cell -> record
 attempts = collections.defaultdict(list)  # (label, kind) -> attempt records
 infra = collections.Counter()
-for f in sorted(glob.glob("eval/runs/*/vibe_*/baseline/results.jsonl") + glob.glob("eval/runs/*/muse_*/baseline/results.jsonl")):
+for f in sorted(glob.glob("eval/runs/*/vibe_*/baseline/results.jsonl") + glob.glob("eval/runs/*/muse_*/baseline/results.jsonl")
+                + glob.glob("eval/runs/*/bob_*/baseline/results.jsonl")):
     rd = f.split("/")[2]
     if "smoke" in rd or in_progress(f):  # unfinished batteries and study pairs are unreported (model_names)
         continue
@@ -85,12 +86,12 @@ for m in models:
     look = sum(x.get("harness_lookups") or 0 for x in u)
     res = sum(x.get("guard_resamples") or 0 for x in u); calls_res = sum(1 for x in u if x.get("guard_resamples"))
     med = lambda k: statistics.median([x[k] for x in u if isinstance(x.get(k), int)] or [0])  # noqa: E731
-    is_vibe = m.startswith("vibe:")
+    is_vibe, is_bob = m.startswith("vibe:"), m.startswith("bob:")
     print(f"| {name(m)} | {len(al)} | " + ", ".join(f"{v} ×{n}" for v, n in ver.most_common())
           + f" | {sum(a.get('category') == 'subject_timeout' for a in al)} | {statistics.median(a['wall_s'] for a in al):.0f} s"
-          + f" | {med('input_tokens'):,.0f} / {med('output_tokens'):,.0f}"
+          + (" | not reported (Bob gives a Bobcoin cost per call)" if is_bob else f" | {med('input_tokens'):,.0f} / {med('output_tokens'):,.0f}")
           + (f" | {tools} in {calls_tools} attempts | {look}" if is_vibe else " | none possible (no tools sent) | —")
-          + (" | —" if is_vibe else f" | {res} in {calls_res} attempts ({100 * calls_res / len(al):.0f}%)")
+          + (" | —" if is_vibe or is_bob else f" | {res} in {calls_res} attempts ({100 * calls_res / len(al):.0f}%)")
           + f" | {infra[m]} |")
 print()
 if any(m.startswith("vibe:") for m in models):

@@ -1,0 +1,233 @@
+.globl _start
+        .equ SYS_read, 0
+        .equ SYS_write, 1
+        .equ SYS_exit, 60
+        .equ INPUT_CAP, 65536
+        .equ OUT_CAP, 65536
+        .text
+_start:
+        mov rbp, rsp                    # save entry rsp (bracket-stack empty marker)
+        lea r12, [rip + input_buf]      # r12 = input buffer base (becomes program base)
+        xor r15d, r15d                  # r15 = total bytes read
+read_loop:
+        mov eax, SYS_read
+        xor edi, edi                    # fd 0
+        lea rsi, [r12 + r15]            # buf = input_buf + total
+        mov edx, INPUT_CAP
+        sub edx, r15d                   # count = capacity - total
+        syscall
+        test rax, rax
+        jle read_done                   # 0 = EOF (or error)
+        add r15, rax
+        jmp read_loop
+read_done:
+        # split at first '!' (33)
+        xor ecx, ecx
+scan_bang:
+        cmp rcx, r15
+        jae no_bang
+        cmp byte ptr [r12 + rcx], 33
+        je found_bang
+        inc rcx
+        jmp scan_bang
+found_bang:
+        mov r13, rcx                    # program length = index of '!'
+        lea r14, [r12 + rcx + 1]        # input ptr = base + idx + 1
+        mov rax, r15
+        sub rax, rcx
+        dec rax                         # input length = total - idx - 1
+        mov r15, rax                    # r15 = input remaining
+        jmp have_split
+no_bang:
+        mov r13, r15                    # whole input is the program
+        lea r14, [r12 + r15]            # input ptr = end
+        xor r15d, r15d                  # input remaining = 0
+have_split:
+        lea r9, [rip + cmd_table]       # r9  = dispatch table base
+        lea r10, [rip + match_table]    # r10 = match table base
+        # ---- validate brackets, build match table ----
+        xor ecx, ecx                    # scan index
+valid_loop:
+        cmp rcx, r13
+        jae valid_done
+        movzx eax, byte ptr [r12 + rcx]
+        cmp al, 91                      # '['
+        je valid_open
+        cmp al, 93                      # ']'
+        je valid_close
+        inc rcx
+        jmp valid_loop
+valid_open:
+        push rcx                        # push position of '['
+        inc rcx
+        jmp valid_loop
+valid_close:
+        cmp rsp, rbp
+        je unbalanced                   # ']' with empty stack
+        pop rax                         # rax = i (matching '[' position), rcx = j
+        mov dword ptr [r10 + rcx*4 + 4], eax   # T[j+1] = i
+        mov dword ptr [r10 + rax*4 + 4], ecx   # T[i+1] = j
+        inc rcx
+        jmp valid_loop
+valid_done:
+        cmp rsp, rbp
+        jne unbalanced                  # unclosed '[' remains
+        # ---- execution setup ----
+        lea rbx, [rip + tape]           # rbx = current cell pointer
+        xor r8d, r8d                    # r8 = pc = 0
+        xor ebp, ebp                    # rbp = output fill count = 0
+main_loop:
+        cmp r8, r13
+        jae program_end
+        movzx eax, byte ptr [r12 + r8]  # command byte at pc
+        inc r8                          # pc++ (default next)
+        sub eax, 43                     # map ASCII to table index
+        cmp eax, 50
+        ja handler_comment              # out of command range -> comment
+        jmp qword ptr [r9 + rax*8]
+handler_comment:
+        jmp main_loop                   # pc already incremented
+handler_gt:                             # '>'
+        inc rbx
+        jmp main_loop
+handler_lt:                             # '<'
+        dec rbx
+        jmp main_loop
+handler_plus:                           # '+'
+        inc byte ptr [rbx]
+        jmp main_loop
+handler_minus:                          # '-'
+        dec byte ptr [rbx]
+        jmp main_loop
+handler_dot:                            # '.'
+        lea r11, [rip + out_buf]
+        mov al, byte ptr [rbx]
+        mov byte ptr [r11 + rbp], al
+        inc rbp
+        cmp rbp, OUT_CAP
+        jb 1f
+        call flush_output
+        xor ebp, ebp
+1:      jmp main_loop
+handler_comma:                          # ','
+        test r15, r15
+        jz 2f
+        mov al, byte ptr [r14]
+        inc r14
+        dec r15
+        mov byte ptr [rbx], al
+        jmp main_loop
+2:      mov byte ptr [rbx], 0
+        jmp main_loop
+handler_lbracket:                       # '['  (r8 = pc+1)
+        cmp byte ptr [rbx], 0
+        jne 3f
+        mov eax, dword ptr [r10 + r8*4] # T[pc+1] = position of matching ']'
+        lea r8, [rax + 1]               # jump to just after ']'
+        jmp main_loop
+3:      jmp main_loop                   # cell nonzero: continue
+handler_rbracket:                       # ']'  (r8 = pc+1)
+        cmp byte ptr [rbx], 0
+        je main_loop                    # cell zero: continue
+        mov eax, dword ptr [r10 + r8*4] # T[pc+1] = position of matching '['
+        lea r8, [rax + 1]               # jump to just after '['
+        jmp main_loop
+flush_output:
+        mov qword ptr [rip + flush_written], 0
+flush_loop:
+        mov rax, qword ptr [rip + flush_written]
+        cmp rax, rbp
+        jae flush_done
+        lea rsi, [rip + out_buf]
+        add rsi, rax                    # buf + written
+        mov edx, ebp
+        sub rdx, rax                    # count = rbp - written
+        mov eax, SYS_write
+        mov edi, 1                      # fd 1
+        syscall
+        test rax, rax
+        jle flush_done
+        add qword ptr [rip + flush_written], rax
+        jmp flush_loop
+flush_done:
+        ret
+program_end:
+        test rbp, rbp
+        jz exit_success
+        call flush_output
+exit_success:
+        mov edi, 0                      # status 0
+        mov eax, SYS_exit
+        syscall
+unbalanced:
+        mov edi, 1                      # status 1, no output
+        mov eax, SYS_exit
+        syscall
+        .data
+        .balign 8
+cmd_table:
+        .quad handler_plus          # 0  '+'
+        .quad handler_comma         # 1  ','
+        .quad handler_minus         # 2  '-'
+        .quad handler_dot           # 3  '.'
+        .quad handler_comment       # 4  '/'
+        .quad handler_comment       # 5  '0'
+        .quad handler_comment       # 6  '1'
+        .quad handler_comment       # 7  '2'
+        .quad handler_comment       # 8  '3'
+        .quad handler_comment       # 9  '4'
+        .quad handler_comment       # 10 '5'
+        .quad handler_comment       # 11 '6'
+        .quad handler_comment       # 12 '7'
+        .quad handler_comment       # 13 '8'
+        .quad handler_comment       # 14 '9'
+        .quad handler_comment       # 15 ':'
+        .quad handler_comment       # 16 ';'
+        .quad handler_lt            # 17 '<'
+        .quad handler_comment       # 18 '='
+        .quad handler_gt            # 19 '>'
+        .quad handler_comment       # 20 '?'
+        .quad handler_comment       # 21 '@'
+        .quad handler_comment       # 22 'A'
+        .quad handler_comment       # 23 'B'
+        .quad handler_comment       # 24 'C'
+        .quad handler_comment       # 25 'D'
+        .quad handler_comment       # 26 'E'
+        .quad handler_comment       # 27 'F'
+        .quad handler_comment       # 28 'G'
+        .quad handler_comment       # 29 'H'
+        .quad handler_comment       # 30 'I'
+        .quad handler_comment       # 31 'J'
+        .quad handler_comment       # 32 'K'
+        .quad handler_comment       # 33 'L'
+        .quad handler_comment       # 34 'M'
+        .quad handler_comment       # 35 'N'
+        .quad handler_comment       # 36 'O'
+        .quad handler_comment       # 37 'P'
+        .quad handler_comment       # 38 'Q'
+        .quad handler_comment       # 39 'R'
+        .quad handler_comment       # 40 'S'
+        .quad handler_comment       # 41 'T'
+        .quad handler_comment       # 42 'U'
+        .quad handler_comment       # 43 'V'
+        .quad handler_comment       # 44 'W'
+        .quad handler_comment       # 45 'X'
+        .quad handler_comment       # 46 'Y'
+        .quad handler_comment       # 47 'Z'
+        .quad handler_lbracket      # 48 '['
+        .quad handler_comment       # 49 '\'
+        .quad handler_rbracket      # 50 ']'
+        .bss
+        .balign 8
+input_buf:
+        .zero 65536
+tape:
+        .zero 30000
+        .balign 8
+match_table:
+        .zero 262148                # (65536+1) * 4 bytes
+        .balign 8
+out_buf:
+        .zero 65536
+flush_written:
+        .zero 8

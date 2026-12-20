@@ -1,0 +1,326 @@
+```asm
+.globl _start
+
+// System call numbers
+.equ SYS_READ,       63
+.equ SYS_WRITE,      64
+.equ SYS_EXIT,       93
+
+// BF constants
+.equ TAPE_SIZE,      30000
+.equ INPUT_BUF_SIZE, 65536
+.equ OUTPUT_BUF_SIZE,65536
+.equ MAX_NEST,       1000
+
+.section .bss
+.align 4
+tape:       .zero TAPE_SIZE
+.align 4
+bf_prog:    .zero INPUT_BUF_SIZE
+.align 4
+bf_input:   .zero INPUT_BUF_SIZE
+.align 4
+out_buf:    .zero OUTPUT_BUF_SIZE
+.align 4
+// bracket jump table: for each '[' store address of matching ']'+1
+// for each ']' store address of matching '['+1
+// We'll store as byte offsets into bf_prog, 4 bytes each
+// Max program size 65536, need 65536 entries of 4 bytes = 256KB
+jump_table: .zero INPUT_BUF_SIZE * 4
+// Stack for bracket matching: store indices, up to MAX_NEST
+.align 4
+nest_stack: .zero MAX_NEST * 4
+
+.text
+
+// Helper: read all stdin into a buffer
+// x0 = buffer address, x1 = max size
+// returns: x0 = total bytes read
+read_all:
+    stp x29, x30, [sp, #-48]!
+    mov x29, sp
+    str x0, [sp, #16]   // buf
+    str x1, [sp, #24]   // max
+    str xzr, [sp, #32]  // total = 0
+1:
+    ldr x1, [sp, #16]   // buf
+    ldr x2, [sp, #32]   // total
+    add x1, x1, x2       // buf + total
+    ldr x3, [sp, #24]   // max
+    sub x2, x3, x2       // remaining
+    cbz x2, 2f
+    mov x0, #0           // fd=stdin
+    mov x8, #SYS_READ
+    svc #0
+    cmp x0, #0
+    ble 2f
+    ldr x2, [sp, #32]
+    add x2, x2, x0
+    str x2, [sp, #32]
+    b 1b
+2:
+    ldr x0, [sp, #32]
+    ldp x29, x30, [sp], #48
+    ret
+
+// Helper: write buffer to stdout
+// x0 = buf, x1 = count
+write_stdout:
+    cbz x1, 1f
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    mov x2, x1
+    mov x1, x0
+    mov x0, #1
+    mov x8, #SYS_WRITE
+    svc #0
+    ldp x29, x30, [sp], #16
+1:
+    ret
+
+// exit with status
+// x0 = status
+do_exit:
+    mov x8, #SYS_EXIT
+    svc #0
+
+_start:
+    // Read all stdin
+    adrp x0, bf_prog
+    add  x0, x0, :lo12:bf_prog
+    mov  x1, #INPUT_BUF_SIZE
+    bl   read_all
+    // x0 = total bytes in bf_prog
+    mov  x19, x0   // x19 = total_input_size
+
+    // Find first '!' to split program and input
+    adrp x20, bf_prog
+    add  x20, x20, :lo12:bf_prog  // x20 = bf_prog base
+    mov  x21, xzr   // x21 = prog_len
+    mov  x22, x19   // x22 = input_len (default: no '!' found)
+    adrp x23, bf_input
+    add  x23, x23, :lo12:bf_input  // x23 = bf_input base
+
+    // scan for '!'
+    mov  x1, xzr
+1:
+    cmp  x1, x19
+    bge  2f
+    ldrb w2, [x20, x1]
+    cmp  w2, #0x21
+    beq  3f
+    add  x1, x1, #1
+    b    1b
+3:
+    // found '!' at index x1
+    mov  x21, x1       // prog_len = x1
+    add  x1, x1, #1
+    sub  x22, x19, x1  // input_len = total - (bang+1)
+    // copy input portion
+    cbz  x22, 2f
+    // source = bf_prog + x1
+    add  x4, x20, x1
+    mov  x5, x23
+    mov  x6, x22
+4:
+    cbz  x6, 2f
+    ldrb w7, [x4], #1
+    strb w7, [x5], #1
+    sub  x6, x6, #1
+    b    4b
+    b    2f
+2:
+    // x21 = prog_len, x22 = input_len
+    // If no '!' was found, x21 stays 0 and x22=total? No, let's re-check:
+    // If we didn't find '!', x21=0 from init... we need to fix that.
+    // Actually let me redo: if branch to 2f from loop end (x1==x19), x21 not set yet
+    // Let me restructure: use a flag
+    // Actually I need to rethink the no-'!' case
+    // Let me use: after the scan loop exits via 'bge', set x21=x19, x22=0
+    // But the scan loop exits via 'beq 3f' or falls through to after 'b 1b'
+    // The 'bge 2f' jumps here when no '!' found
+    // So here x21=0 still... need fix
+
+    // Check if we got here from "no bang" path: x21==0 && x1==x19
+    // If x21==0 and x19>0, it means no bang was found
+    cmp  x21, xzr
+    bne  5f
+    // no '!' found: whole input is program
+    mov  x21, x19
+    mov  x22, xzr
+5:
+
+    // Now build jump table for brackets
+    // x20 = bf_prog, x21 = prog_len
+    // jump_table[i] = target index (4 bytes each)
+    adrp x24, jump_table
+    add  x24, x24, :lo12:jump_table  // x24 = jump_table
+    adrp x25, nest_stack
+    add  x25, x25, :lo12:nest_stack  // x25 = nest_stack
+    mov  x26, xzr   // nest depth
+    mov  x1, xzr    // i = 0
+    mov  x27, #0    // balanced ok flag = 0 (will check)
+    // scan program for brackets
+bracket_scan:
+    cmp  x1, x21
+    bge  bracket_done
+    ldrb w2, [x20, x1]
+    cmp  w2, #0x5B   // '['
+    beq  found_open
+    cmp  w2, #0x5D   // ']'
+    beq  found_close
+    add  x1, x1, #1
+    b    bracket_scan
+found_open:
+    // check nesting depth
+    cmp  x26, #MAX_NEST
+    bge  unbalanced
+    // push i onto nest_stack
+    str  w1, [x25, x26, lsl #2]
+    add  x26, x26, #1
+    add  x1, x1, #1
+    b    bracket_scan
+found_close:
+    cbz  x26, unbalanced
+    sub  x26, x26, #1
+    ldr  w3, [x25, x26, lsl #2]  // open_idx = stack top
+    // jump_table[open_idx] = i+1
+    add  x4, x1, #1
+    str  w4, [x24, x3, lsl #2]
+    // jump_table[i] = open_idx+1
+    add  x4, x3, #1
+    str  w4, [x24, x1, lsl #2]
+    add  x1, x1, #1
+    b    bracket_scan
+bracket_done:
+    cbnz x26, unbalanced
+    // balanced!
+    b    run_bf
+unbalanced:
+    mov  x0, #1
+    b    do_exit
+
+run_bf:
+    // x20 = bf_prog, x21 = prog_len
+    // x22 = input_len, x23 = bf_input
+    // x24 = jump_table
+    adrp x0, tape
+    add  x0, x0, :lo12:tape
+    mov  x28, x0    // x28 = tape pointer (current cell address)
+    mov  x9,  xzr   // x9  = program counter (index into bf_prog)
+    mov  x10, xzr   // x10 = input pointer
+    mov  x11, xzr   // x11 = output count
+    adrp x12, out_buf
+    add  x12, x12, :lo12:out_buf  // x12 = output buffer
+
+bf_loop:
+    cmp  x9, x21
+    bge  bf_done
+    ldrb w13, [x20, x9]
+    // dispatch
+    cmp  w13, #0x3E  // '>'
+    beq  cmd_right
+    cmp  w13, #0x3C  // '<'
+    beq  cmd_left
+    cmp  w13, #0x2B  // '+'
+    beq  cmd_plus
+    cmp  w13, #0x2D  // '-'
+    beq  cmd_minus
+    cmp  w13, #0x2E  // '.'
+    beq  cmd_dot
+    cmp  w13, #0x2C  // ','
+    beq  cmd_comma
+    cmp  w13, #0x5B  // '['
+    beq  cmd_open
+    cmp  w13, #0x5D  // ']'
+    beq  cmd_close
+    // ignore
+    add  x9, x9, #1
+    b    bf_loop
+
+cmd_right:
+    add  x28, x28, #1
+    add  x9, x9, #1
+    b    bf_loop
+
+cmd_left:
+    sub  x28, x28, #1
+    add  x9, x9, #1
+    b    bf_loop
+
+cmd_plus:
+    ldrb w14, [x28]
+    add  w14, w14, #1
+    and  w14, w14, #0xFF
+    strb w14, [x28]
+    add  x9, x9, #1
+    b    bf_loop
+
+cmd_minus:
+    ldrb w14, [x28]
+    sub  w14, w14, #1
+    and  w14, w14, #0xFF
+    strb w14, [x28]
+    add  x9, x9, #1
+    b    bf_loop
+
+cmd_dot:
+    ldrb w14, [x28]
+    strb w14, [x12, x11]
+    add  x11, x11, #1
+    // flush if full
+    cmp  x11, #OUTPUT_BUF_SIZE
+    blt  1f
+    mov  x0, x12
+    mov  x1, x11
+    bl   write_stdout
+    mov  x11, xzr
+1:
+    add  x9, x9, #1
+    b    bf_loop
+
+cmd_comma:
+    cmp  x10, x22
+    bge  1f
+    ldrb w14, [x23, x10]
+    add  x10, x10, #1
+    b    2f
+1:
+    mov  w14, #0
+2:
+    strb w14, [x28]
+    add  x9, x9, #1
+    b    bf_loop
+
+cmd_open:
+    ldrb w14, [x28]
+    cbnz w14, 1f
+    // jump to after matching ']'
+    ldr  w15, [x24, x9, lsl #2]
+    mov  x9, x15
+    b    bf_loop
+1:
+    add  x9, x9, #1
+    b    bf_loop
+
+cmd_close:
+    ldrb w14, [x28]
+    cbz  w14, 1f
+    // jump back to after matching '['
+    ldr  w15, [x24, x9, lsl #2]
+    mov  x9, x15
+    b    bf_loop
+1:
+    add  x9, x9, #1
+    b    bf_loop
+
+bf_done:
+    // flush output
+    cbz  x11, 1f
+    mov  x0, x12
+    mov  x1, x11
+    bl   write_stdout
+1:
+    mov  x0, #0
+    b    do_exit
+```

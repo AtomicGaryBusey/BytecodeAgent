@@ -54,6 +54,8 @@ def label_of(r: dict) -> str:
         return "local:" + (r.get("model") or subj[6:]) + ("" if think is None else "@think" if think else "@nothink")
     if subj.startswith("vllm_"):
         return "local:vllm:" + (r.get("model") or subj[5:])
+    if subj.startswith("llamacpp_"):
+        return "local:llamacpp:" + (r.get("model") or subj[9:])
     if subj.startswith("claude-"):
         return subj
     return r.get("model") or subj
@@ -63,7 +65,7 @@ def load():
     fn, apps = {}, {}
     files = sorted(glob.glob("eval/runs/*/**/results.jsonl", recursive=True) + glob.glob("eval/runs/*/results.jsonl"))
     for f in files:
-        if "/vibe_" in f or "/muse_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
+        if "/vibe_" in f or "/muse_" in f or "/bob_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
             continue
         if "smoke" in f or f.startswith(EXCLUDED_RUNS) or "untuned-trial" in f:
             continue
@@ -677,7 +679,7 @@ def variants(by_fn):
     vrecs = {}
     hexbase = {}
     for f in sorted(glob.glob("eval/runs/*/**/results.jsonl", recursive=True)):
-        if "/vibe_" in f or "/muse_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
+        if "/vibe_" in f or "/muse_" in f or "/bob_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
             continue
         if "smoke" in f or f.startswith(EXCLUDED_RUNS):
             continue
@@ -726,7 +728,7 @@ def load_all():
     """Every recorded cell, all variants, batteries and paths (hex included): (label, variant, battery, cell) -> r."""
     out = {}
     for f in sorted(glob.glob("eval/runs/*/**/results.jsonl", recursive=True) + glob.glob("eval/runs/*/results.jsonl")):
-        if "/vibe_" in f or "/muse_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
+        if "/vibe_" in f or "/muse_" in f or "/bob_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
             continue
         if "smoke" in f or f.startswith(EXCLUDED_RUNS) or "untuned-trial" in f:
             continue
@@ -1159,7 +1161,7 @@ def audit():
     cnt = collections.defaultdict(collections.Counter)
     first_last = {}
     for f in glob.glob("eval/runs/*/**/infra.jsonl", recursive=True) + glob.glob("eval/runs/*/infra.jsonl"):
-        if "/vibe_" in f or "/muse_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
+        if "/vibe_" in f or "/muse_" in f or "/bob_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
             continue
         if "smoke" in f or f.startswith(EXCLUDED_RUNS):
             continue
@@ -1177,7 +1179,7 @@ def audit():
                 first_last[m] = (min(lo, t), max(hi, t))
     attempts = collections.Counter()
     for f in glob.glob("eval/runs/*/**/attempts.jsonl", recursive=True):
-        if "/vibe_" in f or "/muse_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
+        if "/vibe_" in f or "/muse_" in f or "/bob_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
             continue
         if "smoke" in f or f.startswith(EXCLUDED_RUNS):
             continue

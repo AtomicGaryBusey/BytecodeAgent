@@ -1,0 +1,563 @@
+The issue is in `parse_string`: the check `cmp cl, 0x20` rejects bytes >= 0x80 since `cl` is treated as signed when compared. The byte 0xC3 (195) when loaded with `movzx` into `ecx` gives 195, which is >= 0x20, so it should pass. Wait, let me re-read...
+
+Actually `movzx ecx, byte ptr [rax + r13]` zero-extends, so 0xC3 becomes 195 in ecx. Then `cmp cl, 0x20` — but cl is the low byte, 0xC3 = 195, and 0x20 = 32. The comparison `cmp cl, 0x20` is an unsigned byte comparison, 195 >= 32, so `jl .Lpstr_err` would NOT jump. That seems correct.
+
+Wait, the issue: `cmp cl, 0x20` followed by `jl .Lpstr_err` — `jl` is signed less than. 0xC3 as a signed byte is -61, which IS less than 0x20 (32). So the signed jump `jl` incorrectly rejects bytes >= 0x80.
+
+The fix is to use `jb` (unsigned below) instead of `jl` for the `cmp cl, 0x20` check in `parse_string`.
+
+.globl _start
+
+.section .rodata
+msg_ok:
+    .ascii "ok\n"
+msg_ok_len = . - msg_ok
+msg_err_prefix:
+    .ascii "error at "
+msg_err_prefix_len = . - msg_err_prefix
+msg_newline:
+    .ascii "\n"
+msg_newline_len = . - msg_newline
+
+.bss
+.align 16
+input_buf:
+    .zero 65536
+.align 16
+num_buf:
+    .zero 32
+
+.text
+
+_start:
+    xor r12, r12
+.Lread_loop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov edx, 65536
+    sub edx, r12d
+    syscall
+    test rax, rax
+    jz .Lread_done
+    add r12, rax
+    jmp .Lread_loop
+.Lread_done:
+    xor r13, r13
+    call skip_ws
+    cmp r13, r12
+    jge error_at_pos
+    call parse_value
+    test eax, eax
+    jnz error_at_pos
+    call skip_ws
+    cmp r13, r12
+    jl error_at_pos
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + msg_ok]
+    mov edx, msg_ok_len
+    syscall
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+error_at_pos:
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + msg_err_prefix]
+    mov edx, msg_err_prefix_len
+    syscall
+    mov rdi, r13
+    call itoa
+    mov rdx, rax
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + num_buf]
+    syscall
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + msg_newline]
+    mov edx, msg_newline_len
+    syscall
+    mov eax, 60
+    mov edi, 1
+    syscall
+
+itoa:
+    lea rsi, [rip + num_buf]
+    test rdi, rdi
+    jnz .Litoa_nonzero
+    mov byte ptr [rsi], 0x30
+    mov eax, 1
+    ret
+.Litoa_nonzero:
+    sub rsp, 24
+    xor ecx, ecx
+    mov rax, rdi
+    mov r8, 10
+.Litoa_loop:
+    test rax, rax
+    jz .Litoa_rev
+    xor edx, edx
+    div r8
+    add dl, 0x30
+    mov byte ptr [rsp + rcx], dl
+    inc ecx
+    jmp .Litoa_loop
+.Litoa_rev:
+    xor r9d, r9d
+    mov r10d, ecx
+.Litoa_copy:
+    test ecx, ecx
+    jz .Litoa_done
+    dec ecx
+    movzx eax, byte ptr [rsp + rcx]
+    mov byte ptr [rsi + r9], al
+    inc r9d
+    jmp .Litoa_copy
+.Litoa_done:
+    mov eax, r10d
+    add rsp, 24
+    ret
+
+skip_ws:
+    cmp r13, r12
+    jge .Lsw_ret
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x20
+    je .Lsw_skip
+    cmp cl, 0x09
+    je .Lsw_skip
+    cmp cl, 0x0A
+    je .Lsw_skip
+    cmp cl, 0x0D
+    je .Lsw_skip
+    ret
+.Lsw_skip:
+    inc r13
+    jmp skip_ws
+.Lsw_ret:
+    ret
+
+parse_value:
+    cmp r13, r12
+    jge .Lpv_err
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x22
+    je parse_string
+    cmp cl, 0x7B
+    je parse_object
+    cmp cl, 0x5B
+    je parse_array
+    cmp cl, 0x74
+    je parse_true
+    cmp cl, 0x66
+    je parse_false
+    cmp cl, 0x6E
+    je parse_null
+    cmp cl, 0x2D
+    je parse_number
+    cmp cl, 0x30
+    jb .Lpv_err
+    cmp cl, 0x39
+    jbe parse_number
+.Lpv_err:
+    mov eax, 1
+    ret
+
+parse_string:
+    inc r13
+.Lpstr_loop:
+    cmp r13, r12
+    jge .Lpstr_err
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x22
+    je .Lpstr_done
+    cmp cl, 0x5C
+    je .Lpstr_esc
+    cmp cl, 0x20
+    jb .Lpstr_err
+    inc r13
+    jmp .Lpstr_loop
+.Lpstr_esc:
+    inc r13
+    cmp r13, r12
+    jge .Lpstr_err
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x22
+    je .Lpstr_esc_ok
+    cmp cl, 0x5C
+    je .Lpstr_esc_ok
+    cmp cl, 0x2F
+    je .Lpstr_esc_ok
+    cmp cl, 0x62
+    je .Lpstr_esc_ok
+    cmp cl, 0x66
+    je .Lpstr_esc_ok
+    cmp cl, 0x6E
+    je .Lpstr_esc_ok
+    cmp cl, 0x72
+    je .Lpstr_esc_ok
+    cmp cl, 0x74
+    je .Lpstr_esc_ok
+    cmp cl, 0x75
+    je .Lpstr_uni
+    jmp .Lpstr_err
+.Lpstr_esc_ok:
+    inc r13
+    jmp .Lpstr_loop
+.Lpstr_uni:
+    inc r13
+    mov r9d, 4
+.Lpstr_hex:
+    test r9d, r9d
+    jz .Lpstr_loop
+    cmp r13, r12
+    jge .Lpstr_err
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x30
+    jb .Lpstr_err
+    cmp cl, 0x39
+    jbe .Lpstr_hex_ok
+    cmp cl, 0x41
+    jb .Lpstr_err
+    cmp cl, 0x46
+    jbe .Lpstr_hex_ok
+    cmp cl, 0x61
+    jb .Lpstr_err
+    cmp cl, 0x66
+    jbe .Lpstr_hex_ok
+    jmp .Lpstr_err
+.Lpstr_hex_ok:
+    inc r13
+    dec r9d
+    jmp .Lpstr_hex
+.Lpstr_done:
+    inc r13
+    xor eax, eax
+    ret
+.Lpstr_err:
+    mov eax, 1
+    ret
+
+parse_number:
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x2D
+    jne .Lpnum_int
+    inc r13
+    cmp r13, r12
+    jge .Lpnum_err
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+.Lpnum_int:
+    cmp cl, 0x30
+    je .Lpnum_zero
+    cmp cl, 0x31
+    jb .Lpnum_err
+    cmp cl, 0x39
+    ja .Lpnum_err
+    inc r13
+.Lpnum_int_digs:
+    cmp r13, r12
+    jge .Lpnum_frac_exp
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x30
+    jb .Lpnum_frac_exp
+    cmp cl, 0x39
+    ja .Lpnum_frac_exp
+    inc r13
+    jmp .Lpnum_int_digs
+.Lpnum_zero:
+    inc r13
+.Lpnum_frac_exp:
+    cmp r13, r12
+    jge .Lpnum_ok
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x2E
+    je .Lpnum_frac
+    cmp cl, 0x65
+    je .Lpnum_exp
+    cmp cl, 0x45
+    je .Lpnum_exp
+    jmp .Lpnum_ok
+.Lpnum_frac:
+    inc r13
+    cmp r13, r12
+    jge .Lpnum_err
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x30
+    jb .Lpnum_err
+    cmp cl, 0x39
+    ja .Lpnum_err
+    inc r13
+.Lpnum_frac_digs:
+    cmp r13, r12
+    jge .Lpnum_check_exp
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x30
+    jb .Lpnum_check_exp
+    cmp cl, 0x39
+    ja .Lpnum_check_exp
+    inc r13
+    jmp .Lpnum_frac_digs
+.Lpnum_check_exp:
+    cmp r13, r12
+    jge .Lpnum_ok
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x65
+    je .Lpnum_exp
+    cmp cl, 0x45
+    je .Lpnum_exp
+    jmp .Lpnum_ok
+.Lpnum_exp:
+    inc r13
+    cmp r13, r12
+    jge .Lpnum_err
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x2B
+    je .Lpnum_exp_sign
+    cmp cl, 0x2D
+    je .Lpnum_exp_sign
+    jmp .Lpnum_exp_digs1
+.Lpnum_exp_sign:
+    inc r13
+.Lpnum_exp_digs1:
+    cmp r13, r12
+    jge .Lpnum_err
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x30
+    jb .Lpnum_err
+    cmp cl, 0x39
+    ja .Lpnum_err
+    inc r13
+.Lpnum_exp_digs:
+    cmp r13, r12
+    jge .Lpnum_ok
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x30
+    jb .Lpnum_ok
+    cmp cl, 0x39
+    ja .Lpnum_ok
+    inc r13
+    jmp .Lpnum_exp_digs
+.Lpnum_ok:
+    xor eax, eax
+    ret
+.Lpnum_err:
+    mov eax, 1
+    ret
+
+parse_true:
+    lea rax, [rip + input_buf]
+    inc r13
+    cmp r13, r12
+    jge .Lptrue_err
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x72
+    jne .Lptrue_err
+    inc r13
+    cmp r13, r12
+    jge .Lptrue_err
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x75
+    jne .Lptrue_err
+    inc r13
+    cmp r13, r12
+    jge .Lptrue_err
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x65
+    jne .Lptrue_err
+    inc r13
+    xor eax, eax
+    ret
+.Lptrue_err:
+    mov eax, 1
+    ret
+
+parse_false:
+    lea rax, [rip + input_buf]
+    inc r13
+    cmp r13, r12
+    jge .Lpfalse_err
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x61
+    jne .Lpfalse_err
+    inc r13
+    cmp r13, r12
+    jge .Lpfalse_err
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x6C
+    jne .Lpfalse_err
+    inc r13
+    cmp r13, r12
+    jge .Lpfalse_err
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x73
+    jne .Lpfalse_err
+    inc r13
+    cmp r13, r12
+    jge .Lpfalse_err
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x65
+    jne .Lpfalse_err
+    inc r13
+    xor eax, eax
+    ret
+.Lpfalse_err:
+    mov eax, 1
+    ret
+
+parse_null:
+    lea rax, [rip + input_buf]
+    inc r13
+    cmp r13, r12
+    jge .Lpnull_err
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x75
+    jne .Lpnull_err
+    inc r13
+    cmp r13, r12
+    jge .Lpnull_err
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x6C
+    jne .Lpnull_err
+    inc r13
+    cmp r13, r12
+    jge .Lpnull_err
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x6C
+    jne .Lpnull_err
+    inc r13
+    xor eax, eax
+    ret
+.Lpnull_err:
+    mov eax, 1
+    ret
+
+parse_array:
+    inc r13
+    call skip_ws
+    cmp r13, r12
+    jge .Lparr_eof
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x5D
+    je .Lparr_close
+    call parse_value
+    test eax, eax
+    jnz .Lparr_err
+.Lparr_comma_loop:
+    call skip_ws
+    cmp r13, r12
+    jge .Lparr_eof
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x5D
+    je .Lparr_close
+    cmp cl, 0x2C
+    jne .Lparr_err
+    inc r13
+    call skip_ws
+    call parse_value
+    test eax, eax
+    jnz .Lparr_err
+    jmp .Lparr_comma_loop
+.Lparr_close:
+    inc r13
+    xor eax, eax
+    ret
+.Lparr_eof:
+    mov eax, 1
+    ret
+.Lparr_err:
+    mov eax, 1
+    ret
+
+parse_object:
+    inc r13
+    call skip_ws
+    cmp r13, r12
+    jge .Lpobj_eof
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x7D
+    je .Lpobj_close
+    call parse_member
+    test eax, eax
+    jnz .Lpobj_err
+.Lpobj_comma_loop:
+    call skip_ws
+    cmp r13, r12
+    jge .Lpobj_eof
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x7D
+    je .Lpobj_close
+    cmp cl, 0x2C
+    jne .Lpobj_err
+    inc r13
+    call skip_ws
+    call parse_member
+    test eax, eax
+    jnz .Lpobj_err
+    jmp .Lpobj_comma_loop
+.Lpobj_close:
+    inc r13
+    xor eax, eax
+    ret
+.Lpobj_eof:
+    mov eax, 1
+    ret
+.Lpobj_err:
+    mov eax, 1
+    ret
+
+parse_member:
+    cmp r13, r12
+    jge .Lpmem_eof
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x22
+    jne .Lpmem_err
+    call parse_string
+    test eax, eax
+    jnz .Lpmem_ret_err
+    call skip_ws
+    cmp r13, r12
+    jge .Lpmem_eof
+    lea rax, [rip + input_buf]
+    movzx ecx, byte ptr [rax + r13]
+    cmp cl, 0x3A
+    jne .Lpmem_err
+    inc r13
+    call skip_ws
+    call parse_value
+    test eax, eax
+    jnz .Lpmem_ret_err
+    xor eax, eax
+    ret
+.Lpmem_eof:
+    mov eax, 1
+    ret
+.Lpmem_err:
+    mov eax, 1
+    ret
+.Lpmem_ret_err:
+    mov eax, 1
+    ret

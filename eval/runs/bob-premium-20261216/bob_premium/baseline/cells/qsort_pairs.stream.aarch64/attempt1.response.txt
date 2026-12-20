@@ -1,0 +1,258 @@
+Looking at the requirements carefully:
+
+- Recursive quicksort on pairs of int64
+- Sort by key, then by value for equal keys
+- Must use `bl qsort_pairs` for recursion
+- Full ABI compliance (callee-saved regs, 16-byte aligned sp)
+- No directives, no literal pools
+
+Let me implement a standard recursive quicksort with median-of-three pivot selection for robustness:
+
+```
+qsort_pairs:
+    // x0 = a (pointer to records), x1 = n (number of records)
+    // Each record is 2 x int64_t = 16 bytes
+    // Returns 0
+
+    // Base case: n <= 1, nothing to sort
+    cmp     x1, #1
+    b.le    .Lreturn_zero
+
+    // Save callee-saved registers and return address
+    // We need: x19=a, x20=n, x21=pivot_key, x22=pivot_val
+    // x23=lo, x24=hi (partition indices)
+    stp     x29, x30, [sp, #-64]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+
+    mov     x19, x0          // x19 = a
+    mov     x20, x1          // x20 = n
+
+    // Choose pivot: median of first, middle, last record
+    // first = record 0, mid = record (n/2), last = record (n-1)
+    // We'll use a simple approach: move median to index 0 as pivot
+
+    // x9 = mid index = n/2
+    lsr     x9, x20, #1
+
+    // Load first record (index 0): key=a[0], val=a[1]
+    ldp     x0, x1, [x19]
+
+    // Load mid record: key=a[2*mid], val=a[2*mid+1]
+    lsl     x10, x9, #4       // x10 = mid * 16
+    add     x10, x19, x10
+    ldp     x2, x3, [x10]
+
+    // Load last record (index n-1): key=a[2*(n-1)], val=a[2*(n-1)+1]
+    sub     x11, x20, #1
+    lsl     x11, x11, #4
+    add     x11, x19, x11
+    ldp     x4, x5, [x11]
+
+    // Sort first, mid, last to get median at mid position
+    // Compare first vs mid, swap if first > mid
+    cmp     x0, x2
+    b.lt    .Lfm_ordered
+    b.gt    .Lfm_swap
+    cmp     x1, x3
+    b.le    .Lfm_ordered
+.Lfm_swap:
+    // swap records at index 0 and mid
+    stp     x2, x3, [x19]
+    lsl     x10, x9, #4
+    add     x10, x19, x10
+    stp     x0, x1, [x10]
+    // update local copies
+    mov     x6, x0
+    mov     x7, x1
+    mov     x0, x2
+    mov     x1, x3
+    mov     x2, x6
+    mov     x3, x7
+.Lfm_ordered:
+    // Now first<=mid. Compare mid vs last, swap if mid > last
+    cmp     x2, x4
+    b.lt    .Lml_ordered
+    b.gt    .Lml_swap
+    cmp     x3, x5
+    b.le    .Lml_ordered
+.Lml_swap:
+    // swap records at mid and last
+    lsl     x10, x9, #4
+    add     x10, x19, x10
+    stp     x4, x5, [x10]
+    stp     x2, x3, [x11]
+    mov     x6, x2
+    mov     x7, x3
+    mov     x2, x4
+    mov     x3, x5
+    mov     x4, x6
+    mov     x5, x7
+.Lml_ordered:
+    // Now mid<=last. Compare first vs mid again, swap if first > mid
+    cmp     x0, x2
+    b.lt    .Lpivot_ready
+    b.gt    .Lfm_swap2
+    cmp     x1, x3
+    b.le    .Lpivot_ready
+.Lfm_swap2:
+    // swap records at index 0 and mid
+    stp     x2, x3, [x19]
+    lsl     x10, x9, #4
+    add     x10, x19, x10
+    stp     x0, x1, [x10]
+    mov     x6, x0
+    mov     x7, x1
+    mov     x0, x2
+    mov     x1, x3
+    mov     x2, x6
+    mov     x3, x7
+.Lpivot_ready:
+    // median is at mid index, move it to index 0 as pivot
+    // pivot key = a[0], pivot val = a[1] (already there after median sort?)
+    // Actually after the 3-sort, first<=mid<=last
+    // The median is at mid. Swap mid to index 0.
+    // But wait - after the sorts above, index 0 has min, mid has median, last has max.
+    // We want median as pivot at index 0.
+    ldp     x21, x22, [x19]        // current first record
+    lsl     x10, x9, #4
+    add     x10, x19, x10
+    ldp     x0, x1, [x10]          // mid record = median
+    stp     x0, x1, [x19]          // put median at index 0
+    stp     x21, x22, [x10]        // put old first at mid
+
+    // x21 = pivot key, x22 = pivot val
+    mov     x21, x0
+    mov     x22, x1
+
+    // Lomuto-style partition:
+    // lo walks from index 1, hi from n-1
+    // We'll use Hoare-like two-pointer partition
+    // lo = 1, hi = n-1
+    mov     x23, #1              // lo index
+    sub     x24, x20, #1         // hi index
+
+.Lpartition_loop:
+    cmp     x23, x24
+    b.gt    .Lpartition_done
+
+    // Find from left: record[lo] >= pivot
+    b       .Lleft_scan_check
+.Lleft_scan:
+    add     x23, x23, #1
+.Lleft_scan_check:
+    cmp     x23, x24
+    b.gt    .Lpartition_done
+    lsl     x9, x23, #4
+    add     x9, x19, x9
+    ldp     x0, x1, [x9]
+    // compare (x0,x1) vs pivot (x21,x22)
+    // if record[lo] < pivot => advance lo
+    cmp     x0, x21
+    b.lt    .Lleft_scan
+    b.gt    .Lleft_scan_done
+    cmp     x1, x22
+    b.lt    .Lleft_scan
+.Lleft_scan_done:
+
+    // Find from right: record[hi] <= pivot
+    b       .Lright_scan_check
+.Lright_scan:
+    sub     x24, x24, #1
+.Lright_scan_check:
+    cmp     x24, x23
+    b.lt    .Lpartition_done
+    lsl     x10, x24, #4
+    add     x10, x19, x10
+    ldp     x2, x3, [x10]
+    // if record[hi] > pivot => move hi left
+    cmp     x2, x21
+    b.gt    .Lright_scan
+    b.lt    .Lright_scan_done
+    cmp     x3, x22
+    b.gt    .Lright_scan
+.Lright_scan_done:
+
+    cmp     x23, x24
+    b.ge    .Lpartition_done
+
+    // Swap records[lo] and records[hi]
+    // x9 points to records[lo] (set above), reload x10 for records[hi]
+    lsl     x9, x23, #4
+    add     x9, x19, x9
+    ldp     x0, x1, [x9]
+    lsl     x10, x24, #4
+    add     x10, x19, x10
+    ldp     x2, x3, [x10]
+    stp     x2, x3, [x9]
+    stp     x0, x1, [x10]
+
+    add     x23, x23, #1
+    sub     x24, x24, #1
+    b       .Lpartition_loop
+
+.Lpartition_done:
+    // Now find where pivot belongs.
+    // All records[1..lo-1] < pivot, records[lo..n-1] >= pivot (approximately)
+    // We need to place pivot correctly.
+    // Scan from lo-1 downward to find last record < pivot
+    // lo = x23 (first position >= pivot, or > hi if all < pivot)
+    // The pivot is at index 0. We need to swap it with records[lo-1].
+
+    // Find the correct position for pivot:
+    // Everything in [1, lo-1] should be < pivot
+    // Everything in [lo, n-1] should be >= pivot
+    // But we need strict: left part all < pivot, right part all >= pivot
+
+    // Actually let's re-examine: after Hoare partition with lo>=hi,
+    // lo-1 is the last index <= pivot. Swap pivot(index 0) with records[lo-1].
+    // Actually the standard Hoare says elements [0..hi] <= pivot, [hi+1..n-1] >= pivot
+    // Let me use hi (x24) as the split point.
+
+    // After partition: x24 is the final hi value.
+    // Records [1..x24] <= pivot (more or less), records [x24+1..n-1] >= pivot.
+    // Swap pivot at index 0 with record at x24.
+    lsl     x9, x24, #4
+    add     x9, x19, x9
+    ldp     x0, x1, [x9]
+    ldp     x2, x3, [x19]      // pivot record
+    stp     x0, x1, [x19]      // put record[hi] at index 0
+    stp     x2, x3, [x9]       // put pivot at index hi
+
+    // Now pivot is at index x24.
+    // Left part: [0 .. x24-1], size = x24
+    // Right part: [x24+1 .. n-1], size = n-1-x24
+
+    // Recurse on left part: a=x19, n=x24
+    // Recurse on right part: a=x19 + (x24+1)*16, n=x20-x24-1
+
+    // Save x24 (hi) so we can compute right part after first call
+    // x19=a, x20=n, x24=pivot_index are already in callee-saved regs
+
+    // Call left part: qsort_pairs(x19, x24)
+    mov     x0, x19
+    mov     x1, x24
+    bl      qsort_pairs
+
+    // Compute right part: a = x19 + (x24+1)*16, n = x20 - x24 - 1
+    add     x9, x24, #1
+    lsl     x9, x9, #4
+    add     x0, x19, x9        // a + (pivot+1)*16
+    sub     x1, x20, x24
+    sub     x1, x1, #1         // n - pivot - 1
+    bl      qsort_pairs
+
+    // Restore callee-saved registers
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    mov     x0, #0
+    ret
+
+.Lreturn_zero:
+    mov     x0, #0
+    ret
+```

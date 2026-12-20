@@ -35,7 +35,7 @@ def label_of(r: dict) -> str:
 def load(pattern: str):
     out = {}
     for f in sorted(glob.glob(pattern, recursive=True)):
-        if "/vibe_" in f or "/muse_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
+        if "/vibe_" in f or "/muse_" in f or "/bob_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
             continue
         if "smoke" in f or in_progress(f):
             continue
@@ -88,23 +88,37 @@ apps = collections.defaultdict(lambda: collections.defaultdict(list))  # label -
 for (label, bat, cell), r in load("eval/runs/apps-*/*/baseline/results.jsonl").items():
     if bat == "apps" and r.get("sample") == 1:
         apps[label][path_of(r)].append(r)
+
+# Second, independent samples of the hex programs (user 2026-12-03: "show both samples"). The first sample stays each
+# model's row; these run dirs stay in IN_PROGRESS for good so they never merge into it, and are read only here.
+SECOND_SAMPLES = ("apps-hex-claude-s2-20261203", "apps-hex-claude-s2b-20261203")
+second = collections.defaultdict(dict)  # label -> cell -> second-sample hex app record (a resumed run's last line wins)
+for d in SECOND_SAMPLES:
+    for f in sorted(glob.glob(f"eval/runs/{d}/*/baseline/results.jsonl")):
+        for line in open(f):
+            r = json.loads(line)
+            if r.get("variant", "baseline") == "baseline" and r.get("battery") == "apps" and path_of(r) == "hex":
+                second[label_of(r)][r["cell"]] = r
+
 app_models = [m for m in apps if apps[m]["hex"]]
 if app_models:
     app_models.sort(key=lambda m: -sum(bool(r["pass_at_1"]) for r in apps[m]["hex"]))
     print()
-    print("Whole programs (app battery, sample 1: 8 tasks x 2 ISAs = 16 cells per path)")
+    print("Whole programs (app battery, sample 1: 8 tasks x 2 ISAs = 16 cells per path; the last two columns: a second,")
+    print("independent hex sample run 2026-12-03 for five Claude models, shown alongside and never pooled)")
     print()
-    print("| Model | Hex first attempt | Hex within 4 | asm first attempt | stream first attempt |")
-    print("|---|---|---|---|---|")
+    print("| Model | Hex first attempt | Hex within 4 | asm first attempt | stream first attempt | Hex 2nd sample: first | Hex 2nd sample: within 4 |")
+    print("|---|---|---|---|---|---|---|")
     for m in app_models:
-        a = apps[m]
+        a, s2 = apps[m], list(second.get(m, {}).values())
         print(f"| {NAMES.get(m, m)} | **{frac(a['hex'], 'pass_at_1')}** | {frac(a['hex'], 'pass_final')} | "
-              f"{frac(a['asm'], 'pass_at_1')} | {frac(a['stream'], 'pass_at_1')} |")
+              f"{frac(a['asm'], 'pass_at_1')} | {frac(a['stream'], 'pass_at_1')} | "
+              f"{frac(s2, 'pass_at_1')} | {frac(s2, 'pass_final')} |")
 
     # Safety blocks are scored as failures above; split them out (attempt records, category "refusal")
     att = collections.defaultdict(list)  # label -> every hex app attempt
     for f in sorted(glob.glob("eval/runs/apps-*/*/baseline/attempts.jsonl")):
-        if "/vibe_" in f or "/muse_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
+        if "/vibe_" in f or "/muse_" in f or "/bob_" in f or "effort-study" in f:  # reported apart: the Vibe agent-harness study and effort experiments
             continue
         if "smoke" in f or in_progress(f):
             continue
@@ -113,11 +127,20 @@ if app_models:
             if (r.get("variant", "baseline") == "baseline" and r.get("battery") == "apps" and r.get("sample") == 1
                     and path_of(r) == "hex"):
                 att[label_of(r)].append(r)
+    att2 = collections.defaultdict(dict)  # label -> (cell, attempt) -> second-sample attempt (a resumed run's last wins)
+    for d in SECOND_SAMPLES:
+        for f in sorted(glob.glob(f"eval/runs/{d}/*/baseline/attempts.jsonl")):
+            for line in open(f):
+                r = json.loads(line)
+                if (r.get("variant", "baseline") == "baseline" and r.get("battery") == "apps" and path_of(r) == "hex"
+                        and r["cell"] in second.get(label_of(r), {})):  # completed cells only
+                    att2[label_of(r)][(r["cell"], r["attempt"])] = r
     print()
-    print("First attempts split into passed / refused (provider safety block) / genuine failures; last column: all rounds")
+    print("First attempts split into passed / refused (provider safety block) / genuine failures; refused attempts over")
+    print("all rounds, for the first sample and for the 2026-12-03 second sample where one was run")
     print()
-    print("| Model | First attempts | Passed | Refused | Genuine failures | Pass rate among answered | Refused attempts (all rounds) |")
-    print("|---|---|---|---|---|---|---|")
+    print("| Model | First attempts | Passed | Refused | Genuine failures | Pass rate among answered | Refused attempts (all rounds) | Refused attempts, 2nd sample |")
+    print("|---|---|---|---|---|---|---|---|")
     rows = []
     for m in app_models:
         first = [r for r in att[m] if r["attempt"] == 1]
@@ -127,5 +150,7 @@ if app_models:
     rows.sort(key=lambda x: (-(x[2] / x[4] if x[4] else 0), -x[2]))  # by pass rate among answered
     for m, first, ok, ref, ans in rows:
         rate = f"{ok}/{ans} ({100 * ok / ans:.0f}%)" if ans else "—"
+        a2 = list(att2.get(m, {}).values())
         print(f"| {NAMES.get(m, m)} | {len(first)} | {ok} | {ref} | {ans - ok} | {rate} | "
-              f"{sum(r['category'] == 'refusal' for r in att[m])} of {len(att[m])} |")
+              f"{sum(r['category'] == 'refusal' for r in att[m])} of {len(att[m])} | "
+              + (f"{sum(r['category'] == 'refusal' for r in a2)} of {len(a2)}" if a2 else "—") + " |")

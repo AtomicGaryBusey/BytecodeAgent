@@ -1,0 +1,776 @@
+.globl _start
+
+// System call numbers
+.equ SYS_READ,       63
+.equ SYS_WRITE,      64
+.equ SYS_EXIT,       93
+
+// File descriptors
+.equ STDIN,          0
+.equ STDOUT,         1
+
+// Buffer sizes
+.equ INPUT_BUF_SIZE, 65536
+.equ STACK_BUF_SIZE, 32
+
+.section .rodata
+msg_ok:       .ascii "ok\n"
+msg_ok_len = . - msg_ok
+msg_err:      .ascii "error at "
+msg_err_len = . - msg_err
+msg_nl:       .ascii "\n"
+msg_nl_len = . - msg_nl
+
+.bss
+.align 4
+input_buf:    .zero 65536
+input_len:    .zero 8      // actual bytes read
+
+.text
+
+// Register usage convention:
+// x19 = current position pointer (into input_buf)
+// x20 = end pointer (input_buf + input_len)
+// x21 = nesting depth counter
+
+_start:
+    // Read all input into input_buf
+    adrp    x1, input_buf
+    add     x1, x1, :lo12:input_buf
+    mov     x2, #65536
+    mov     x8, #SYS_READ
+    mov     x0, #STDIN
+    svc     #0
+    // x0 = bytes read this call
+    // We need to loop until read returns 0
+    adrp    x25, input_buf
+    add     x25, x25, :lo12:input_buf
+    mov     x26, #0         // total bytes read
+
+read_loop:
+    cmp     x0, #0
+    ble     read_done
+    add     x26, x26, x0
+    // Read more
+    adrp    x1, input_buf
+    add     x1, x1, :lo12:input_buf
+    add     x1, x1, x26
+    mov     x2, #65536
+    sub     x2, x2, x26
+    mov     x8, #SYS_READ
+    mov     x0, #STDIN
+    svc     #0
+    b       read_loop
+
+read_done:
+    // Store total length
+    adrp    x0, input_len
+    add     x0, x0, :lo12:input_len
+    str     x26, [x0]
+
+    // Set up x19 (pos) and x20 (end)
+    adrp    x19, input_buf
+    add     x19, x19, :lo12:input_buf
+    adrp    x20, input_buf
+    add     x20, x20, :lo12:input_buf
+    add     x20, x20, x26
+
+    mov     x21, #0         // nesting depth
+
+    // skip leading whitespace
+    bl      skip_ws
+
+    // parse value
+    bl      parse_value
+    // x0 = 0 on success, 1 on error
+    cbnz    x0, do_error
+
+    // skip trailing whitespace
+    bl      skip_ws
+
+    // check we consumed everything
+    cmp     x19, x20
+    bne     do_error_at_pos
+
+    // success
+    b       do_ok
+
+do_error:
+    // error at current position x19
+    // fall through to do_error_at_pos
+do_error_at_pos:
+    // compute offset = x19 - input_buf_start
+    adrp    x1, input_buf
+    add     x1, x1, :lo12:input_buf
+    sub     x0, x19, x1
+    // clamp to input_len if past end
+    adrp    x2, input_len
+    add     x2, x2, :lo12:input_len
+    ldr     x2, [x2]
+    cmp     x0, x2
+    ble     1f
+    mov     x0, x2
+1:
+    bl      print_error
+    mov     x0, #1
+    mov     x8, #SYS_EXIT
+    svc     #0
+
+do_ok:
+    // print "ok\n"
+    mov     x0, #STDOUT
+    adrp    x1, msg_ok
+    add     x1, x1, :lo12:msg_ok
+    mov     x2, #msg_ok_len
+    mov     x8, #SYS_WRITE
+    svc     #0
+    mov     x0, #0
+    mov     x8, #SYS_EXIT
+    svc     #0
+
+// print_error(x0 = offset)
+// prints "error at N\n"
+print_error:
+    stp     x29, x30, [sp, #-48]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    str     x21, [sp, #32]
+
+    mov     x19, x0     // save offset
+
+    // print "error at "
+    mov     x0, #STDOUT
+    adrp    x1, msg_err
+    add     x1, x1, :lo12:msg_err
+    mov     x2, #msg_err_len
+    mov     x8, #SYS_WRITE
+    svc     #0
+
+    // convert x19 to decimal string on stack
+    // need a small buffer
+    sub     sp, sp, #24
+    mov     x0, x19     // number to convert
+    mov     x1, sp      // buffer
+    bl      uint_to_dec
+    // x0 = pointer to start of string in buffer
+    // x1 = length
+    mov     x2, x1
+    mov     x1, x0
+    mov     x0, #STDOUT
+    mov     x8, #SYS_WRITE
+    svc     #0
+    add     sp, sp, #24
+
+    // print "\n"
+    mov     x0, #STDOUT
+    adrp    x1, msg_nl
+    add     x1, x1, :lo12:msg_nl
+    mov     x2, #msg_nl_len
+    mov     x8, #SYS_WRITE
+    svc     #0
+
+    ldr     x21, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #48
+    ret
+
+// uint_to_dec(x0 = number, x1 = buffer of 20 bytes)
+// returns x0 = pointer to start, x1 = length
+uint_to_dec:
+    // write digits from end of buffer
+    mov     x2, x1          // base of buffer
+    add     x3, x1, #19     // end pointer
+    mov     x4, x3          // current write position
+
+    cbz     x0, 2f          // special case: 0
+
+1:  // divide x0 by 10
+    mov     x5, #10
+    udiv    x6, x0, x5      // x6 = x0 / 10
+    msub    x7, x6, x5, x0  // x7 = x0 - x6*10 (remainder)
+    add     x7, x7, #'0'
+    strb    w7, [x4]
+    sub     x4, x4, #1
+    mov     x0, x6
+    cbnz    x0, 1b
+    b       3f
+
+2:  // zero
+    mov     x7, #'0'
+    strb    w7, [x4]
+    sub     x4, x4, #1
+
+3:
+    add     x0, x4, #1      // start of string
+    sub     x1, x3, x4      // length = end - current
+    ret
+
+// skip_ws: advances x19 past whitespace bytes
+skip_ws:
+1:  cmp     x19, x20
+    bge     2f
+    ldrb    w0, [x19]
+    cmp     w0, #0x20
+    beq     1f_ws
+    cmp     w0, #0x09
+    beq     1f_ws
+    cmp     w0, #0x0A
+    beq     1f_ws
+    cmp     w0, #0x0D
+    beq     1f_ws
+    b       2f
+1f_ws:
+    add     x19, x19, #1
+    b       1b
+2:  ret
+
+// parse_value: parse one JSON value at x19
+// returns x0=0 on success, x0=1 on error
+// advances x19 past the parsed value
+parse_value:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+
+    cmp     x19, x20
+    bge     pv_error
+
+    ldrb    w0, [x19]
+
+    cmp     w0, #'"'
+    beq     pv_string
+    cmp     w0, #'{'
+    beq     pv_object
+    cmp     w0, #'['
+    beq     pv_array
+    cmp     w0, #'t'
+    beq     pv_true
+    cmp     w0, #'f'
+    beq     pv_false
+    cmp     w0, #'n'
+    beq     pv_null
+    cmp     w0, #'-'
+    beq     pv_number
+    // digit 0-9
+    cmp     w0, #'0'
+    blt     pv_error
+    cmp     w0, #'9'
+    bgt     pv_error
+    b       pv_number
+
+pv_string:
+    bl      parse_string
+    b       pv_done
+
+pv_object:
+    bl      parse_object
+    b       pv_done
+
+pv_array:
+    bl      parse_array
+    b       pv_done
+
+pv_true:
+    bl      parse_true
+    b       pv_done
+
+pv_false:
+    bl      parse_false
+    b       pv_done
+
+pv_null:
+    bl      parse_null
+    b       pv_done
+
+pv_number:
+    bl      parse_number
+    b       pv_done
+
+pv_error:
+    mov     x0, #1
+    b       pv_ret
+
+pv_done:
+    // x0 already has result from called function
+
+pv_ret:
+    ldp     x29, x30, [sp], #16
+    ret
+
+// parse_string: parse a JSON string starting at x19 (which must be '"')
+// returns x0=0 on success, x0=1 on error
+parse_string:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+
+    // consume opening '"'
+    add     x19, x19, #1
+
+ps_loop:
+    cmp     x19, x20
+    bge     ps_error
+
+    ldrb    w0, [x19]
+
+    // check for control chars 0x00-0x1F (error inside string)
+    cmp     w0, #0x20
+    blt     ps_error
+
+    cmp     w0, #'"'
+    beq     ps_end
+
+    cmp     w0, #'\\'
+    bne     ps_normal
+
+    // escape sequence
+    add     x19, x19, #1   // consume '\'
+    cmp     x19, x20
+    bge     ps_error
+
+    ldrb    w0, [x19]
+    add     x19, x19, #1   // consume escape char
+
+    // valid escapes: " \ / b f n r t u
+    cmp     w0, #'"'
+    beq     ps_loop
+    cmp     w0, #'\\'
+    beq     ps_loop
+    cmp     w0, #'/'
+    beq     ps_loop
+    cmp     w0, #'b'
+    beq     ps_loop
+    cmp     w0, #'f'
+    beq     ps_loop
+    cmp     w0, #'n'
+    beq     ps_loop
+    cmp     w0, #'r'
+    beq     ps_loop
+    cmp     w0, #'t'
+    beq     ps_loop
+    cmp     w0, #'u'
+    bne     ps_escape_error
+
+    // \uXXXX: need 4 hex digits
+    // We already consumed 'u', x19 points to first hex digit
+    mov     x1, #4
+ps_hex_loop:
+    cmp     x19, x20
+    bge     ps_error
+    ldrb    w0, [x19]
+    add     x19, x19, #1
+    bl      is_hex_digit
+    cbz     x0, ps_escape_error_back
+    subs    x1, x1, #1
+    bne     ps_hex_loop
+    b       ps_loop
+
+ps_escape_error_back:
+    // x19 already advanced past the bad char
+    sub     x19, x19, #1
+    b       ps_error
+
+ps_escape_error:
+    // x19 is already past the bad escape char
+    // back up one to point at the bad char
+    sub     x19, x19, #1
+    b       ps_error
+
+ps_normal:
+    add     x19, x19, #1
+    b       ps_loop
+
+ps_end:
+    add     x19, x19, #1   // consume closing '"'
+    mov     x0, #0
+    ldp     x29, x30, [sp], #16
+    ret
+
+ps_error:
+    mov     x0, #1
+    ldp     x29, x30, [sp], #16
+    ret
+
+// is_hex_digit(w0 = char) -> x0 = 1 if hex digit, 0 otherwise
+is_hex_digit:
+    cmp     w0, #'0'
+    blt     ihd_no
+    cmp     w0, #'9'
+    ble     ihd_yes
+    cmp     w0, #'a'
+    blt     ihd_upper
+    cmp     w0, #'f'
+    ble     ihd_yes
+    b       ihd_no
+ihd_upper:
+    cmp     w0, #'A'
+    blt     ihd_no
+    cmp     w0, #'F'
+    ble     ihd_yes
+ihd_no:
+    mov     x0, #0
+    ret
+ihd_yes:
+    mov     x0, #1
+    ret
+
+// parse_object: parse { ... }
+parse_object:
+    stp     x29, x30, [sp, #-32]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+
+    // consume '{'
+    add     x19, x19, #1
+    add     x21, x21, #1
+
+    bl      skip_ws
+
+    cmp     x19, x20
+    bge     po_error
+
+    ldrb    w0, [x19]
+    cmp     w0, #'}'
+    beq     po_end
+
+    // parse first member
+    bl      parse_member
+    cbnz    x0, po_error_ret
+
+po_more:
+    bl      skip_ws
+    cmp     x19, x20
+    bge     po_error
+
+    ldrb    w0, [x19]
+    cmp     w0, #'}'
+    beq     po_end
+    cmp     w0, #','
+    bne     po_error
+
+    // consume ','
+    add     x19, x19, #1
+    bl      skip_ws
+
+    bl      parse_member
+    cbnz    x0, po_error_ret
+    b       po_more
+
+po_end:
+    add     x19, x19, #1   // consume '}'
+    sub     x21, x21, #1
+    mov     x0, #0
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+
+po_error:
+    mov     x0, #1
+po_error_ret:
+    sub     x21, x21, #1
+    ldp     x19, x20, [sp, #16]
+    // restore x20 but keep x19 at error position
+    // actually we need to NOT restore x19 on error
+    // Let me re-think...
+    ldp     x29, x30, [sp], #32
+    // x19 is still pointing at error position because we
+    // saved/restored x20 but x19 was modified in-place
+    // Wait, we saved x19 at [sp, #16] but we want x19 to remain at error pos
+    // The issue is we saved x19 and then restored it - we should NOT restore x19 on error
+    // Fix: don't use the saved x19 value on error path
+    ret
+
+// Actually the above is wrong - we saved x19 and x20 together and restored both.
+// But on error we want x19 to stay at the error position.
+// Let me restructure parse_object properly.
+
+// parse_member: parse string ws : ws value
+parse_member:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+
+    cmp     x19, x20
+    bge     pm_error
+    ldrb    w0, [x19]
+    cmp     w0, #'"'
+    bne     pm_error
+
+    bl      parse_string
+    cbnz    x0, pm_done
+
+    bl      skip_ws
+
+    cmp     x19, x20
+    bge     pm_error
+    ldrb    w0, [x19]
+    cmp     w0, #':'
+    bne     pm_error
+
+    add     x19, x19, #1   // consume ':'
+    bl      skip_ws
+
+    bl      parse_value
+    b       pm_done
+
+pm_error:
+    mov     x0, #1
+pm_done:
+    ldp     x29, x30, [sp], #16
+    ret
+
+// parse_array: parse [ ... ]
+parse_array:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+
+    // consume '['
+    add     x19, x19, #1
+    add     x21, x21, #1
+
+    bl      skip_ws
+
+    cmp     x19, x20
+    bge     pa_error
+
+    ldrb    w0, [x19]
+    cmp     w0, #']'
+    beq     pa_end
+
+    // parse first value
+    bl      parse_value
+    cbnz    x0, pa_error_ret
+
+pa_more:
+    bl      skip_ws
+    cmp     x19, x20
+    bge     pa_error
+
+    ldrb    w0, [x19]
+    cmp     w0, #']'
+    beq     pa_end
+    cmp     w0, #','
+    bne     pa_error
+
+    add     x19, x19, #1   // consume ','
+    bl      skip_ws
+
+    bl      parse_value
+    cbnz    x0, pa_error_ret
+    b       pa_more
+
+pa_end:
+    add     x19, x19, #1   // consume ']'
+    sub     x21, x21, #1
+    mov     x0, #0
+    ldp     x29, x30, [sp], #16
+    ret
+
+pa_error:
+    mov     x0, #1
+pa_error_ret:
+    sub     x21, x21, #1
+    ldp     x29, x30, [sp], #16
+    ret
+
+// parse_true: parse "true"
+parse_true:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    bl      parse_literal_true
+    ldp     x29, x30, [sp], #16
+    ret
+
+parse_literal_true:
+    // check t-r-u-e
+    mov     x1, #4
+    adrp    x2, lit_true
+    add     x2, x2, :lo12:lit_true
+    b       check_literal
+
+// parse_false: parse "false"
+parse_false:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    mov     x1, #5
+    adrp    x2, lit_false
+    add     x2, x2, :lo12:lit_false
+    bl      check_literal
+    ldp     x29, x30, [sp], #16
+    ret
+
+// parse_null: parse "null"
+parse_null:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    mov     x1, #4
+    adrp    x2, lit_null
+    add     x2, x2, :lo12:lit_null
+    bl      check_literal
+    ldp     x29, x30, [sp], #16
+    ret
+
+// check_literal(x1=len, x2=ptr) - compare input at x19 with literal
+// returns x0=0 success, x0=1 error; advances x19
+check_literal:
+    // We need to check each byte
+    mov     x3, #0      // index
+cl_loop:
+    cmp     x3, x1
+    bge     cl_ok
+    // compute remaining = x20 - x19
+    sub     x4, x20, x19
+    cmp     x4, #0
+    ble     cl_error_end    // hit end of input
+    ldrb    w5, [x19, x3]
+    ldrb    w6, [x2, x3]
+    cmp     w5, w6
+    bne     cl_error
+    add     x3, x3, #1
+    b       cl_loop
+cl_ok:
+    add     x19, x19, x1
+    mov     x0, #0
+    ret
+cl_error:
+    // advance x19 to the mismatch position
+    add     x19, x19, x3
+    mov     x0, #1
+    ret
+cl_error_end:
+    // past end of input, x19 stays at x20
+    add     x19, x19, x4    // advance to end
+    mov     x0, #1
+    ret
+
+// parse_number: parse a JSON number
+parse_number:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+
+    // optional '-'
+    cmp     x19, x20
+    bge     pn_error
+    ldrb    w0, [x19]
+    cmp     w0, #'-'
+    bne     pn_int
+    add     x19, x19, #1
+
+pn_int:
+    // int part
+    cmp     x19, x20
+    bge     pn_error
+    ldrb    w0, [x19]
+
+    cmp     w0, #'0'
+    bne     pn_nonzero
+
+    // leading zero: just '0', cannot be followed by digit
+    add     x19, x19, #1
+    b       pn_frac
+
+pn_nonzero:
+    cmp     w0, #'1'
+    blt     pn_error
+    cmp     w0, #'9'
+    bgt     pn_error
+    add     x19, x19, #1
+    // consume more digits
+pn_digit_loop:
+    cmp     x19, x20
+    bge     pn_frac
+    ldrb    w0, [x19]
+    cmp     w0, #'0'
+    blt     pn_frac
+    cmp     w0, #'9'
+    bgt     pn_frac
+    add     x19, x19, #1
+    b       pn_digit_loop
+
+pn_frac:
+    // optional '.'
+    cmp     x19, x20
+    bge     pn_ok
+    ldrb    w0, [x19]
+    cmp     w0, #'.'
+    bne     pn_exp
+
+    add     x19, x19, #1
+    // must have at least one digit
+    cmp     x19, x20
+    bge     pn_error
+    ldrb    w0, [x19]
+    cmp     w0, #'0'
+    blt     pn_error
+    cmp     w0, #'9'
+    bgt     pn_error
+    add     x19, x19, #1
+
+pn_frac_digits:
+    cmp     x19, x20
+    bge     pn_ok
+    ldrb    w0, [x19]
+    cmp     w0, #'0'
+    blt     pn_exp
+    cmp     w0, #'9'
+    bgt     pn_exp
+    add     x19, x19, #1
+    b       pn_frac_digits
+
+pn_exp:
+    // optional 'e' or 'E'
+    cmp     x19, x20
+    bge     pn_ok
+    ldrb    w0, [x19]
+    cmp     w0, #'e'
+    beq     pn_exp_found
+    cmp     w0, #'E'
+    bne     pn_ok
+
+pn_exp_found:
+    add     x19, x19, #1
+    // optional '+' or '-'
+    cmp     x19, x20
+    bge     pn_error
+    ldrb    w0, [x19]
+    cmp     w0, #'+'
+    beq     pn_exp_sign
+    cmp     w0, #'-'
+    bne     pn_exp_digits
+
+pn_exp_sign:
+    add     x19, x19, #1
+
+pn_exp_digits:
+    // must have at least one digit
+    cmp     x19, x20
+    bge     pn_error
+    ldrb    w0, [x19]
+    cmp     w0, #'0'
+    blt     pn_error
+    cmp     w0, #'9'
+    bgt     pn_error
+    add     x19, x19, #1
+
+pn_exp_more:
+    cmp     x19, x20
+    bge     pn_ok
+    ldrb    w0, [x19]
+    cmp     w0, #'0'
+    blt     pn_ok
+    cmp     w0, #'9'
+    bgt     pn_ok
+    add     x19, x19, #1
+    b       pn_exp_more
+
+pn_ok:
+    mov     x0, #0
+    ldp     x29, x30, [sp], #16
+    ret
+
+pn_error:
+    mov     x0, #1
+    ldp     x29, x30, [sp], #16
+    ret
+
+.section .rodata
+lit_true:   .ascii "true"
+lit_false:  .ascii "false"
+lit_null:   .ascii "null"

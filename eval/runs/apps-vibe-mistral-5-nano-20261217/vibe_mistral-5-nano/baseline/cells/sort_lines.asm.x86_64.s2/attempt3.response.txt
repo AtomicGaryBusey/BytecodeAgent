@@ -1,0 +1,185 @@
+.globl _start
+
+.text
+
+# ------------------------------------------------------------------
+# cmp_lines(p1=rdi, len1=rsi, p2=rdx, len2=rcx)
+#   -> eax < 0 / 0 / > 0  (unsigned byte-wise memcmp semantics:
+#      first differing byte decides; a proper prefix sorts first)
+#   clobbers rax, rcx, rdx, rsi, rdi, r8-r11, xmm0, xmm1
+# ------------------------------------------------------------------
+cmp_lines:
+    mov r8, rdi                 # r8 = current ptr1
+    mov r9, rdx                 # r9 = current ptr2
+    mov r10, rsi                # r10 = len1 (preserved)
+    mov r11, rcx                # r11 = len2 (preserved)
+    mov rax, rsi
+    cmp rax, rcx
+    cmova rax, rcx              # rax = min(len1, len2), bytes left to compare
+cl_block:
+    cmp rax, 16
+    jb cl_tail
+    movdqu xmm0, xmmword ptr [r8]
+    movdqu xmm1, xmmword ptr [r9]
+    pcmpeqb xmm0, xmm1
+    pmovmskb edx, xmm0
+    cmp edx, 0xFFFF
+    je cl_block_eq
+    not edx
+    and edx, 0xFFFF             # nonzero mask of differing bytes
+    bsf ecx, edx                # index of first differing byte
+    movzx eax, byte ptr [r8 + rcx]
+    movzx edx, byte ptr [r9 + rcx]
+    sub eax, edx
+    ret
+cl_block_eq:
+    add r8, 16
+    add r9, 16
+    sub rax, 16
+    jmp cl_block
+cl_tail:
+    test rax, rax
+    jz cl_lengths               # rax < 16 bytes left; compare them one by one
+cl_tail_loop:
+    movzx ecx, byte ptr [r8]
+    movzx edx, byte ptr [r9]
+    sub ecx, edx
+    jnz cl_diff                 # ecx = b1 - b2 (nonzero => they differ)
+    inc r8
+    inc r9
+    dec rax
+    jnz cl_tail_loop
+cl_lengths:
+    mov eax, r10d
+    cmp eax, r11d
+    jb cl_less
+    ja cl_greater
+    xor eax, eax
+    ret
+cl_diff:
+    mov eax, ecx
+    ret
+cl_less:
+    mov eax, -1
+    ret
+cl_greater:
+    mov eax, 1
+    ret
+
+# ------------------------------------------------------------------
+# _start: read stdin, split into lines, sort, print
+# ------------------------------------------------------------------
+_start:
+    # read stdin to EOF into input_buf (input is at most 32768 bytes)
+    lea r12, [rip + input_buf]
+    xor r13d, r13d              # bytes read so far
+read_loop:
+    xor eax, eax                # sys_read
+    xor edi, edi                # fd 0
+    mov rsi, r12
+    mov edx, 32768
+    sub rdx, r13                # space left in input_buf
+    syscall
+    test rax, rax
+    jle read_done               # 0 = EOF (or error): stop
+    add r13, rax
+    add r12, rax
+    jmp read_loop
+read_done:
+    # r13 = total input length; split the buffer into lines
+    lea r12, [rip + input_buf]  # start of current line
+    xor ebx, ebx                # line count
+parse_loop:
+    test r13, r13
+    jz parse_done
+    mov rdi, r12
+    mov rcx, r13
+    mov al, 0x0A
+    repne scasb                 # scan for '\n'
+    cmp byte ptr [rdi - 1], 0x0A
+    je parse_nl
+    # no newline in the remainder: it is the final line
+    mov qword ptr [line_ptr + rbx*8], r12
+    mov qword ptr [line_len + rbx*8], r13
+    inc rbx
+    jmp parse_done
+parse_nl:
+    mov rax, rdi
+    sub rax, r12
+    dec rax                     # length without the newline
+    mov qword ptr [line_ptr + rbx*8], r12
+    mov qword ptr [line_len + rbx*8], rax
+    inc rbx
+    mov r12, rdi                # next line starts after the newline
+    mov r13, rcx                # bytes left after the newline
+    jmp parse_loop
+parse_done:
+    # insertion sort the (ptr, len) pairs; rbx = number of lines
+    mov r12, 1                  # i
+sort_outer:
+    cmp r12, rbx
+    jae sort_done
+    mov r14, qword ptr [line_ptr + r12*8]   # key pointer
+    mov r15, qword ptr [line_len + r12*8]   # key length
+    mov r13, r12                # j = i
+sort_inner:
+    test r13, r13
+    jz sort_place
+    mov rax, r13
+    dec rax                     # j-1
+    mov rdi, qword ptr [line_ptr + rax*8]
+    mov rsi, qword ptr [line_len + rax*8]
+    mov rdx, r14
+    mov rcx, r15
+    call cmp_lines
+    test eax, eax
+    jle sort_place              # line[j-1] <= key: stop shifting
+    mov rax, r13
+    dec rax
+    mov rdi, qword ptr [line_ptr + rax*8]   # shift line[j-1] into line[j]
+    mov qword ptr [line_ptr + r13*8], rdi
+    mov rdi, qword ptr [line_len + rax*8]
+    mov qword ptr [line_len + r13*8], rdi
+    dec r13
+    jmp sort_inner
+sort_place:
+    mov qword ptr [line_ptr + r13*8], r14
+    mov qword ptr [line_len + r13*8], r15
+    inc r12
+    jmp sort_outer
+sort_done:
+    # print every line followed by one '\n'
+    xor r12d, r12d
+out_loop:
+    cmp r12, rbx
+    jae out_done
+    mov eax, 1                  # sys_write
+    mov edi, 1                  # fd 1
+    mov rsi, qword ptr [line_ptr + r12*8]
+    mov rdx, qword ptr [line_len + r12*8]
+    syscall
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rip + newline_byte]
+    mov edx, 1
+    syscall
+    inc r12
+    jmp out_loop
+out_done:
+    mov eax, 60                 # sys_exit
+    xor edi, edi                # status 0
+    syscall
+
+.section .rodata
+newline_byte:
+    .byte 0x0A
+
+.section .bss
+.balign 16
+input_buf:
+    .zero 32784                 # 32768 data bytes + 16 slack
+.balign 8
+line_ptr:
+    .zero 262144                # 32768 entries x 8 bytes
+line_len:
+    .zero 262144

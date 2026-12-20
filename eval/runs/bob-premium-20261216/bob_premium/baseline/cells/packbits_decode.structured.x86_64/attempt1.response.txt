@@ -1,0 +1,145 @@
+I'll analyze the PackBits decode algorithm carefully before implementing it.
+
+**Algorithm:**
+1. Loop while source bytes remain (`src_pos < n`)
+2. Read header byte `h` (signed)
+3. If `h == -128`: skip (NOP)
+4. If `h >= 0`: literal run - need `h+1` more src bytes; check src bounds; copy `h+1` bytes to out (capped)
+5. If `-127 <= h <= -1`: repeat run - need 1 more src byte; check src bounds; write `1-h` copies (capped)
+6. Return bytes written, or -1 if cap exceeded, or -2 if src exhausted mid-packet
+
+**Register allocation:**
+- `r12` = src pointer
+- `r13` = n (src length)
+- `r14` = out pointer  
+- `r15` = cap
+- `rbx` = src_pos (index into src)
+- `rbp` = out_pos (bytes written so far)
+- `r10` = overflow flag (-1 return needed)
+
+{"instructions":[
+  {"op":"push","src":["rbx"],"comment":"save callee-saved"},
+  {"op":"push","src":["rbp"]},
+  {"op":"push","src":["r12"]},
+  {"op":"push","src":["r13"]},
+  {"op":"push","src":["r14"]},
+  {"op":"push","src":["r15"]},
+  {"op":"sub","dst":"rsp","src":[{"imm":8}],"comment":"align stack (6 pushes = 48 bytes, +8 = 56, entry rsp was 8 mod 16, now 56+8=64 mod 16 = 0, good)"},
+  {"op":"mov","dst":"r12","src":["rdi"],"comment":"r12 = src"},
+  {"op":"mov","dst":"r13","src":["rsi"],"comment":"r13 = n"},
+  {"op":"mov","dst":"r14","src":["rdx"],"comment":"r14 = out"},
+  {"op":"mov","dst":"r15","src":["rcx"],"comment":"r15 = cap"},
+  {"op":"xor","dst":"ebx","src":[{"imm":0}],"comment":"rbx = src_pos = 0"},
+  {"op":"xor","dst":"ebp","src":[{"imm":0}],"comment":"rbp = out_pos = 0"},
+  {"op":"xor","dst":"r10d","src":["r10d"],"comment":"r10 = overflow_flag = 0"},
+
+  {"label":"main_loop","comment":"while src_pos < n"},
+  {"op":"cmp","dst":"rbx","src":["r13"]},
+  {"op":"jge","target":"done"},
+
+  {"comment":"read header byte h = src[src_pos] as signed"},
+  {"op":"movsx","dst":"rax","src":[{"mem":{"base":"r12","index":"rbx","scale":1,"disp":0,"size":1}}]},
+  {"op":"inc","dst":"rbx","comment":"src_pos++"},
+
+  {"comment":"check h == -128 (NOP)"},
+  {"op":"cmp","dst":"rax","src":[{"imm":-128}]},
+  {"op":"je","target":"main_loop"},
+
+  {"comment":"check h >= 0 (literal run)"},
+  {"op":"cmp","dst":"rax","src":[{"imm":0}]},
+  {"op":"jge","target":"literal_run"},
+
+  {"label":"repeat_run","comment":"h < 0, count = 1 - h, need 1 more src byte"},
+  {"comment":"check src has 1 more byte"},
+  {"op":"mov","dst":"rcx","src":["rbx"]},
+  {"op":"inc","dst":"rcx"},
+  {"op":"cmp","dst":"rcx","src":["r13"]},
+  {"op":"jg","target":"src_error","comment":"rbx+1 > n means not enough"},
+
+  {"comment":"load repeat byte"},
+  {"op":"movzx","dst":"rdx","src":[{"mem":{"base":"r12","index":"rbx","scale":1,"disp":0,"size":1}}]},
+  {"op":"inc","dst":"rbx","comment":"src_pos++"},
+
+  {"comment":"count = 1 - h (h is negative, so 1-h > 1)"},
+  {"op":"neg","dst":"rax"},
+  {"op":"inc","dst":"rax","comment":"count = 1 - h = 1 + (-h)"},
+
+  {"comment":"r11 = count"},
+  {"op":"mov","dst":"r11","src":["rax"]},
+
+  {"label":"repeat_loop"},
+  {"op":"cmp","dst":"r11","src":[{"imm":0}]},
+  {"op":"jle","target":"main_loop"},
+
+  {"comment":"check cap"},
+  {"op":"cmp","dst":"rbp","src":["r15"]},
+  {"op":"jge","target":"repeat_cap_hit"},
+
+  {"comment":"write byte"},
+  {"op":"mov","dst":{"mem":{"base":"r14","index":"rbp","scale":1,"disp":0,"size":1}},"src":["dl"]},
+  {"op":"inc","dst":"rbp"},
+  {"op":"dec","dst":"r11"},
+  {"op":"jmp","target":"repeat_loop"},
+
+  {"label":"repeat_cap_hit","comment":"cap exceeded during repeat"},
+  {"op":"mov","dst":"r10","src":[{"imm":1}],"comment":"set overflow flag"},
+  {"op":"jmp","target":"done"},
+
+  {"label":"literal_run","comment":"h >= 0, count = h+1 bytes to copy"},
+  {"op":"mov","dst":"rcx","src":["rax"]},
+  {"op":"inc","dst":"rcx","comment":"count = h+1"},
+
+  {"comment":"check src has count more bytes: rbx + count <= n"},
+  {"op":"mov","dst":"r11","src":["rbx"]},
+  {"op":"add","dst":"r11","src":["rcx"]},
+  {"op":"cmp","dst":"r11","src":["r13"]},
+  {"op":"jg","target":"src_error","comment":"not enough src bytes"},
+
+  {"comment":"r11 = count, save in r11"},
+  {"op":"mov","dst":"r11","src":["rcx"]},
+
+  {"label":"literal_loop"},
+  {"op":"cmp","dst":"r11","src":[{"imm":0}]},
+  {"op":"jle","target":"main_loop"},
+
+  {"comment":"check cap"},
+  {"op":"cmp","dst":"rbp","src":["r15"]},
+  {"op":"jge","target":"literal_cap_hit"},
+
+  {"comment":"copy one byte"},
+  {"op":"movzx","dst":"rax","src":[{"mem":{"base":"r12","index":"rbx","scale":1,"disp":0,"size":1}}]},
+  {"op":"mov","dst":{"mem":{"base":"r14","index":"rbp","scale":1,"disp":0,"size":1}},"src":["al"]},
+  {"op":"inc","dst":"rbx"},
+  {"op":"inc","dst":"rbp"},
+  {"op":"dec","dst":"r11"},
+  {"op":"jmp","target":"literal_loop"},
+
+  {"label":"literal_cap_hit","comment":"cap exceeded during literal copy"},
+  {"comment":"must skip remaining src bytes of this packet"},
+  {"op":"add","dst":"rbx","src":["r11"],"comment":"advance src past remaining bytes"},
+  {"op":"mov","dst":"r10","src":[{"imm":1}],"comment":"set overflow flag"},
+  {"op":"jmp","target":"main_loop","comment":"continue processing (but output full)"},
+
+  {"label":"src_error","comment":"return -2"},
+  {"op":"mov","dst":"rax","src":[{"imm":-2}]},
+  {"op":"jmp","target":"cleanup"},
+
+  {"label":"done"},
+  {"op":"cmp","dst":"r10","src":[{"imm":0}]},
+  {"op":"jne","target":"return_neg1"},
+  {"op":"mov","dst":"rax","src":["rbp"],"comment":"return out_pos"},
+  {"op":"jmp","target":"cleanup"},
+
+  {"label":"return_neg1"},
+  {"op":"mov","dst":"rax","src":[{"imm":-1}]},
+
+  {"label":"cleanup"},
+  {"op":"add","dst":"rsp","src":[{"imm":8}]},
+  {"op":"pop","dst":"r15"},
+  {"op":"pop","dst":"r14"},
+  {"op":"pop","dst":"r13"},
+  {"op":"pop","dst":"r12"},
+  {"op":"pop","dst":"rbp"},
+  {"op":"pop","dst":"rbx"},
+  {"op":"ret"}
+]}

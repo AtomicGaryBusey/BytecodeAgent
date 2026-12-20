@@ -3,6 +3,7 @@ analytics (each keeps its own older names). A run directory listed in IN_PROGRES
 its battery is complete; drop it from the list then and regenerate."""
 
 NEW_NAMES = {
+    "bob:premium": "IBM Bob Shell 2.1.0 (premium tier)",
     "codex:gpt-6.1-sol": "Codex GPT-6.1 Sol", "codex:gpt-6.1-terra": "Codex GPT-6.1 Terra",
     "codex:gpt-5.6-sol": "Codex GPT-5.6 Sol", "codex:gpt-5.6-terra": "Codex GPT-5.6 Terra",
     "codex:gpt-5.6-luna": "Codex GPT-5.6 Luna",
@@ -19,12 +20,17 @@ NEW_NAMES = {
     "agy:gemini-4-neon-high": "Gemini 4 Neon High (Antigravity)",
     "agy:gemini-4-carbon-high": "Gemini 4 Carbon High (Antigravity)",
     "copilot:kimi-k3": "Kimi K3 via Copilot",
+    "copilot:mai-code-2": "Microsoft MAI Code 2 (Copilot)", "copilot:mai-code-2-flash": "Microsoft MAI Code 2 Flash (Copilot)",
     "vibe:mistral-large-4-0-3": "Mistral Large 4 (Vibe harness)", "vibe:mistral-medium-3.5": "Mistral Medium 3.5 (Vibe harness)",
     "vibe:zai-glm-5-3-flash": "GLM-5.3 Flash (Vibe harness)",
     "vibe:glm-5-3": "GLM-5.3 (Vibe harness)",
     "vibe:deepseek-v4-1-flash-1017": "DeepSeek V4.1 Flash (Vibe harness)",
+    "vibe:mistral-5-flash": "Mistral 5 Flash (Vibe harness)", "vibe:mistral-5-nano": "Mistral 5 Nano (Vibe harness)",
     "mistral:mistral-large-4": "Mistral Large 4",
     "mistral:mistral-medium-3-5": "Mistral Medium 3.5",
+    "mistral:mistral-5-flash": "Mistral 5 Flash", "mistral:mistral-5-nano": "Mistral 5 Nano",
+    "local:vllm:nemochonk-nano": "Mistral 5 Nano Preview MXFP4, MTP x2, token budget (DGX Spark cluster, experimental)",
+    "nemochonk-nano": "Mistral 5 Nano Preview MXFP4, MTP x2, token budget (DGX Spark cluster, experimental)",  # hex tables' key
     "muse:muse-spark-1.3-contributor": "Meta Muse Spark 1.3 (Muse Code harness)",
     "muse:muse-wonder-full-1.0-contributor": "Meta Muse Wonder Full 1.0 (Muse Code harness)",
     "muse:muse-wonder-1.0-contributor": "Meta Muse Wonder 1.0 (Muse Code harness)",
@@ -54,12 +60,12 @@ def is_local(label: str) -> bool:
 
 # Run directories (prefixes under eval/runs/) whose battery is not complete yet: unreported until it is.
 IN_PROGRESS = (
+    "smoke-nemochonk-nano-budget-20261219",  # its smoke check (the full run is reported)
+    "smoke-mistral-5-flash-20261218", "smoke-mistral-5-nano-20261218",  # their smoke checks (the full API runs are reported)
+    "smoke-vibe-mistral-5-flash-20261217", "smoke-vibe-mistral-5-nano-20261217",  # their smoke checks (the full Mistral 5 studies are reported)
     "smoke-agy-neon-high-20261121",  # Gemini 4 Neon High smoke check (the full benchmark is reported)
     "smoke-agy-carbon-high-20261125", "agy-carbon-high-20261125", "hex-agy-carbon-high-20261125",  # user 11-25
     "apps-agy-carbon-high-20261125", "apps-hex-agy-carbon-high-20261125",
-    # Mistral Medium 3.5 tool-free on the last of November's API allowance (user 11-25): rounds 1-2 + part of long
-    "mistral-medium-3-5-r1-20261125", "mistral-medium-3-5-r2-20261125",
-    "mistral-medium-3-5-long-20261125", "mistral-medium-3-5-adv-20261125",
     # Vibe harness study rows (user 11-25): reported apart, never main-table rows (all three complete 11-26)
     "smoke-vibe-glm-5-3-flash-20261125",  # its smoke check (the full GLM-5.3 Flash study is reported)
     "smoke-vibe-glm-5-3-20261125",  # smoke (the full GLM-5.3 study is reported)
@@ -69,6 +75,19 @@ IN_PROGRESS = (
     "smoke-mimo-flash-mopd-20261122",  # MiMo-V2.6-Flash-MOPD smoke check (the full benchmark is reported)
     "smoke-glimmer-30b-bf16-budget-20261126",  # Glimmer BF16 smoke check (the full benchmark is reported; FP8 follows)
     "smoke-glimmer-30b-fp8-budget-20261128",  # Glimmer FP8 smoke check (the full benchmark is reported)
+    "smoke-mac32-gpt-oss-20b-20261130",  # 32 GB Mac study: smoke check (never tabled)
+    "mac32-gpt-oss-20b-20261130",  # 32 GB Mac study screen: its own table, never the main local table
+    "smoke-copilot-mai-code-2-flash-20261201",  # MAI Code 2 Flash smoke check (the full benchmark is reported)
+    "smoke-copilot-mai-code-2-20261201",  # MAI Code 2 smoke check (the full benchmark is reported)
+    "copilot-gpt-5.3-codex-20261201",  # gpt-5.3-codex via Copilot, running
+    "hex-copilot-gpt-5.3-codex-20261201",  # gpt-5.3-codex via Copilot, running
+    "apps-copilot-gpt-5.3-codex-20261201",  # gpt-5.3-codex via Copilot, running
+    "apps-hex-copilot-gpt-5.3-codex-20261201",  # gpt-5.3-codex via Copilot, running
+    "smoke-copilot-gpt-5.3-codex-20261201",  # smoke
+    # Second hex-program samples for five Claude models (user 2026-12-03, complete; "show both samples"): kept here
+    # for good so they never merge into the first-sample rows; eval/hex_tables.py reads them for its own columns
+    "apps-hex-claude-s2-20261203",  # Opus 5.5, Fable 5.2, Mythos 5.2
+    "apps-hex-claude-s2b-20261203",  # Opus 4.8, Sonnet 5.5
     # The declared study rerun (user go-ahead 2026-11-25; complete, reported in live-model-eval-declared.md by
     # eval/declared_tables.py): kept here for good so neither arm becomes a hex-table row
     "apps-hex-declared-opus-20261125",

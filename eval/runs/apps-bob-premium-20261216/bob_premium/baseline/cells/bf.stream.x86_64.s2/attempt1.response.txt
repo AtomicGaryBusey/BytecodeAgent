@@ -1,0 +1,326 @@
+```asm
+.globl _start
+
+.section .rodata
+err_msg:
+    .ascii "unbalanced brackets\n"
+err_msg_len = . - err_msg
+
+.text
+_start:
+    # Read all of stdin into input_buf, up to 65536 bytes
+    lea rdi, [rip + input_buf]
+    xor r12d, r12d          # r12 = total bytes read
+
+read_loop:
+    mov rax, 0              # read
+    xor edi, edi            # fd = 0
+    lea rsi, [rip + input_buf]
+    add rsi, r12
+    mov rdx, 65536
+    sub rdx, r12
+    jle read_done
+    syscall
+    test rax, rax
+    jle read_done
+    add r12, rax
+    cmp r12, 65536
+    jl read_loop
+
+read_done:
+    # r12 = total input length
+    # Find the first '!' to split program from data input
+    lea rsi, [rip + input_buf]
+    xor rcx, rcx
+    xor r13d, r13d          # r13 = program length (default: all input)
+    mov r13, r12            # default: no '!' found
+    xor r14d, r14d          # r14 = offset of program's input start
+
+find_bang:
+    cmp rcx, r12
+    jge find_bang_done
+    movzx eax, byte ptr [rsi + rcx]
+    cmp al, 0x21
+    je found_bang
+    inc rcx
+    jmp find_bang
+
+found_bang:
+    mov r13, rcx            # program length = offset of '!'
+    lea r14, [rcx + 1]      # program input starts after '!'
+    jmp find_bang_done
+
+find_bang_done:
+    # r13 = program length
+    # r14 = offset into input_buf where program's input starts
+    # r12 = total input length
+    # program input length = r12 - r14
+
+    # Now parse the BF program: build a compact command array in bf_prog
+    # and check bracket balance
+    lea rsi, [rip + input_buf]
+    lea rdi, [rip + bf_prog]
+    xor rcx, rcx            # index into input
+    xor rbx, rbx            # index into bf_prog (output length)
+    xor r9d, r9d            # bracket depth
+
+parse_prog:
+    cmp rcx, r13
+    jge parse_done
+    movzx eax, byte ptr [rsi + rcx]
+    inc rcx
+
+    # Check if it's a valid BF command
+    cmp al, '>'
+    je parse_store
+    cmp al, '<'
+    je parse_store
+    cmp al, '+'
+    je parse_store
+    cmp al, '-'
+    je parse_store
+    cmp al, '.'
+    je parse_store
+    cmp al, ','
+    je parse_store
+    cmp al, '['
+    je parse_open
+    cmp al, ']'
+    je parse_close
+    jmp parse_prog          # ignore other chars
+
+parse_open:
+    inc r9
+    cmp r9, 1000
+    jg parse_unbalanced     # too deep (shouldn't happen per spec but be safe)
+    jmp parse_store
+
+parse_close:
+    test r9, r9
+    jz parse_unbalanced
+    dec r9
+    jmp parse_store
+
+parse_store:
+    mov byte ptr [rdi + rbx], al
+    inc rbx
+    jmp parse_prog
+
+parse_unbalanced:
+    # print nothing, exit 1
+    mov rax, 60
+    mov rdi, 1
+    syscall
+
+parse_done:
+    # Check r9 == 0 (all brackets closed)
+    test r9, r9
+    jnz parse_unbalanced
+
+    # rbx = program length in bf_prog
+    # Build jump table: for each '[' find matching ']' and store offsets
+    # jump_table[i] = target pc for '[' at i (points to instruction after ']')
+    # jump_table[i] = target pc for ']' at i (points to instruction after '[')
+    # We'll use a stack in jmp_stack to hold positions of unmatched '['
+
+    lea rsi, [rip + bf_prog]
+    lea r10, [rip + jump_table]  # r10 = jump_table (quad array)
+    lea r11, [rip + jmp_stack]   # r11 = stack for '[' positions
+    xor rcx, rcx            # pc
+    xor r9d, r9d            # stack depth
+
+build_jumps:
+    cmp rcx, rbx
+    jge build_done
+    movzx eax, byte ptr [rsi + rcx]
+    cmp al, '['
+    je bj_open
+    cmp al, ']'
+    je bj_close
+    inc rcx
+    jmp build_jumps
+
+bj_open:
+    # push rcx onto jmp_stack
+    mov qword ptr [r11 + r9*8], rcx
+    inc r9
+    inc rcx
+    jmp build_jumps
+
+bj_close:
+    # pop from stack, link the two
+    dec r9
+    mov rax, qword ptr [r11 + r9*8]  # rax = position of matching '['
+    # jump_table[rax] = rcx + 1  (from '[' jump to after ']')
+    lea rdx, [rcx + 1]
+    mov qword ptr [r10 + rax*8], rdx
+    # jump_table[rcx] = rax + 1  (from ']' jump to after '[')
+    lea rdx, [rax + 1]
+    mov qword ptr [r10 + rcx*8], rdx
+    inc rcx
+    jmp build_jumps
+
+build_done:
+    # Now run the BF program
+    # Registers:
+    #   rbx = pc (program counter into bf_prog)
+    #   r15 = data pointer (index into tape)
+    #   r13 = program input offset in input_buf
+    #   r14 = current position in program input (starts at r14)
+    #   r12 = end of program input (= total input length)
+    #   r9  = bf_prog length (saved from rbx above -- need to save)
+    # Save program length
+    mov r9, rbx
+
+    xor rbx, rbx            # pc = 0
+    xor r15d, r15d          # data pointer = 0
+
+    lea rsi, [rip + bf_prog]    # rsi = bf_prog base
+    lea r10, [rip + jump_table] # r10 = jump_table
+    lea rdx, [rip + tape]       # rdx = tape base
+
+    # r14 = current input read position (already set)
+    # r12 = total bytes in input_buf (already set)
+
+run_loop:
+    cmp rbx, r9
+    jge run_done
+
+    movzx eax, byte ptr [rsi + rbx]
+
+    cmp al, '>'
+    je cmd_gt
+    cmp al, '<'
+    je cmd_lt
+    cmp al, '+'
+    je cmd_plus
+    cmp al, '-'
+    je cmd_minus
+    cmp al, '.'
+    je cmd_dot
+    cmp al, ','
+    je cmd_comma
+    cmp al, '['
+    je cmd_lbracket
+    # must be ']'
+    jmp cmd_rbracket
+
+cmd_gt:
+    inc r15
+    inc rbx
+    jmp run_loop
+
+cmd_lt:
+    dec r15
+    inc rbx
+    jmp run_loop
+
+cmd_plus:
+    movzx eax, byte ptr [rdx + r15]
+    inc al
+    mov byte ptr [rdx + r15], al
+    inc rbx
+    jmp run_loop
+
+cmd_minus:
+    movzx eax, byte ptr [rdx + r15]
+    dec al
+    mov byte ptr [rdx + r15], al
+    inc rbx
+    jmp run_loop
+
+cmd_dot:
+    # write tape[r15] to stdout
+    # We buffer output in out_buf; flush when full or at exit
+    lea rcx, [rip + out_buf]
+    mov r8d, dword ptr [rip + out_len]
+    movzx eax, byte ptr [rdx + r15]
+    mov byte ptr [rcx + r8], al
+    inc r8d
+    mov dword ptr [rip + out_len], r8d
+    cmp r8d, 65536
+    jl dot_done
+    # flush
+    call flush_output
+dot_done:
+    inc rbx
+    jmp run_loop
+
+cmd_comma:
+    cmp r14, r12
+    jge comma_zero
+    lea rcx, [rip + input_buf]
+    movzx eax, byte ptr [rcx + r14]
+    inc r14
+    mov byte ptr [rdx + r15], al
+    inc rbx
+    jmp run_loop
+comma_zero:
+    mov byte ptr [rdx + r15], 0
+    inc rbx
+    jmp run_loop
+
+cmd_lbracket:
+    movzx eax, byte ptr [rdx + r15]
+    test al, al
+    jnz lbracket_nonzero
+    # jump to after matching ']'
+    mov rbx, qword ptr [r10 + rbx*8]
+    jmp run_loop
+lbracket_nonzero:
+    inc rbx
+    jmp run_loop
+
+cmd_rbracket:
+    movzx eax, byte ptr [rdx + r15]
+    test al, al
+    jz rbracket_zero
+    # jump back to after matching '['
+    mov rbx, qword ptr [r10 + rbx*8]
+    jmp run_loop
+rbracket_zero:
+    inc rbx
+    jmp run_loop
+
+run_done:
+    call flush_output
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+
+flush_output:
+    mov ecx, dword ptr [rip + out_len]
+    test ecx, ecx
+    jz flush_ret
+    mov rax, 1
+    mov rdi, 1
+    lea rsi, [rip + out_buf]
+    mov rdx, rcx
+    syscall
+    mov dword ptr [rip + out_len], 0
+flush_ret:
+    ret
+
+.bss
+.align 8
+input_buf:
+    .zero 65536
+.align 8
+bf_prog:
+    .zero 65536
+.align 8
+jump_table:
+    .zero 524288        # 65536 * 8 bytes
+.align 8
+jmp_stack:
+    .zero 8008          # 1001 * 8 bytes
+.align 8
+tape:
+    .zero 30000
+.align 8
+out_buf:
+    .zero 65536
+.align 4
+out_len:
+    .zero 4
+```

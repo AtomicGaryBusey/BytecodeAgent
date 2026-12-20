@@ -1,0 +1,581 @@
+```asm
+.globl _start
+
+.section .rodata
+error_msg:
+    .ascii "error\n"
+error_msg_len = . - error_msg
+
+.bss
+.align 4
+input_buf:
+    .zero 65536
+input_len:
+    .zero 8
+input_pos:
+    .zero 8
+
+// RPN stack: up to 1024 entries of 64-bit integers
+.align 3
+rpn_stack:
+    .zero 8192
+rpn_stack_top:
+    .zero 8
+
+// output buffer
+.align 4
+out_buf:
+    .zero 4096
+out_pos:
+    .zero 8
+
+.text
+
+// _start: entry point
+_start:
+    // Read all input into input_buf
+    adrp x19, input_buf
+    add  x19, x19, :lo12:input_buf
+    mov  x20, #0          // total bytes read
+
+read_loop:
+    mov  x0, #0           // fd = stdin
+    // buf = input_buf + x20
+    add  x1, x19, x20
+    // count = 65536 - x20
+    mov  x2, #65536
+    sub  x2, x2, x20
+    cbz  x2, read_done
+    mov  x8, #63
+    svc  #0
+    cbz  x0, read_done
+    add  x20, x20, x0
+    b    read_loop
+
+read_done:
+    // store input_len
+    adrp x0, input_len
+    add  x0, x0, :lo12:input_len
+    str  x20, [x0]
+    // input_pos = 0
+    adrp x0, input_pos
+    add  x0, x0, :lo12:input_pos
+    str  xzr, [x0]
+
+    // init out_pos = 0
+    adrp x0, out_pos
+    add  x0, x0, :lo12:out_pos
+    str  xzr, [x0]
+
+    // process lines
+process_lines:
+    // Check if pos >= len
+    adrp x0, input_pos
+    add  x0, x0, :lo12:input_pos
+    ldr  x21, [x0]              // x21 = current pos
+    adrp x1, input_len
+    add  x1, x1, :lo12:input_len
+    ldr  x22, [x1]              // x22 = total len
+    cmp  x21, x22
+    b.ge all_done
+
+    // find end of line: scan from x21 for '\n' or end
+    // x23 = line start, x24 = line end (exclusive, points past '\n' or at end)
+    mov  x23, x21
+    mov  x24, x21
+
+find_eol:
+    cmp  x24, x22
+    b.ge eol_found
+    add  x1, x19, x24
+    ldrb w2, [x1]
+    cmp  w2, #0x0A
+    b.eq eol_found_nl
+    add  x24, x24, #1
+    b    find_eol
+
+eol_found_nl:
+    // x24 points at '\n'; line is [x23, x24)
+    add  x25, x24, #1       // next line starts after '\n'
+    b    process_one_line
+
+eol_found:
+    // no newline at end; line is [x23, x24)
+    // but only if x24 > x23
+    mov  x25, x24           // next pos = end of input
+    cmp  x24, x23
+    b.eq skip_empty_final
+    b    process_one_line
+
+skip_empty_final:
+    // empty remainder, no line
+    b    all_done
+
+process_one_line:
+    // update input_pos
+    adrp x0, input_pos
+    add  x0, x0, :lo12:input_pos
+    str  x25, [x0]
+
+    // init rpn stack top = 0
+    adrp x0, rpn_stack_top
+    add  x0, x0, :lo12:rpn_stack_top
+    str  xzr, [x0]
+
+    // x26 = line pos (starts at x23), x27 = line end (x24)
+    mov  x26, x23
+    mov  x27, x24
+    mov  x28, #0            // error flag
+
+    // process tokens
+token_loop:
+    // skip spaces/tabs
+skip_sep:
+    cmp  x26, x27
+    b.ge token_loop_end
+    add  x1, x19, x26
+    ldrb w2, [x1]
+    cmp  w2, #0x20
+    b.eq skip_sep_next
+    cmp  w2, #0x09
+    b.eq skip_sep_next
+    b    got_token_start
+skip_sep_next:
+    add  x26, x26, #1
+    b    skip_sep
+
+got_token_start:
+    // find token end
+    mov  x0, x26           // token start
+    mov  x1, x26           // token end
+
+find_tok_end:
+    cmp  x1, x27
+    b.ge tok_end_found
+    add  x2, x19, x1
+    ldrb w3, [x2]
+    cmp  w3, #0x20
+    b.eq tok_end_found
+    cmp  w3, #0x09
+    b.eq tok_end_found
+    add  x1, x1, #1
+    b    find_tok_end
+
+tok_end_found:
+    // token is input_buf[x0 .. x1)
+    // length = x1 - x0
+    sub  x2, x1, x0        // token length
+    mov  x26, x1            // advance line pos
+
+    // try to identify token
+    // single char?
+    cmp  x2, #1
+    b.ne not_single
+
+    // single char token
+    add  x3, x19, x0
+    ldrb w4, [x3]
+    cmp  w4, #'+'
+    b.eq op_add
+    cmp  w4, #'-'
+    b.eq op_sub
+    cmp  w4, #'*'
+    b.eq op_mul
+    cmp  w4, #'/'
+    b.eq op_div
+    cmp  w4, #'%'
+    b.eq op_mod
+    // single digit?
+    cmp  w4, #'0'
+    b.lt set_error
+    cmp  w4, #'9'
+    b.gt set_error
+    // it's a single digit literal
+    sub  x0, x4, #'0'
+    b    push_val
+
+not_single:
+    // Check if it's a number: optional '-' then digits
+    add  x3, x19, x0       // pointer to token start
+    ldrb w4, [x3]
+    mov  x5, #0             // negative flag
+    mov  x6, x0             // digit start index (in input_buf)
+    cmp  w4, #'-'
+    b.ne check_digits
+    // starts with '-'
+    // length must be >= 2 for it to be a number (else lone '-' handled above)
+    cmp  x2, #2
+    b.lt set_error          // length 1 and '-' would be op, but we're in not_single
+    mov  x5, #1
+    add  x6, x6, #1
+check_digits:
+    // digits from x6 to x0+x2
+    mov  x7, x6
+digit_check_loop:
+    cmp  x7, x0
+    // x7 relative offset from token start
+    // actually x7 is absolute index into input_buf
+    // token end is x0+x2
+    add  x8, x0, x2
+    cmp  x7, x8
+    b.ge digits_ok
+    add  x9, x19, x7
+    ldrb w10, [x9]
+    cmp  w10, #'0'
+    b.lt set_error
+    cmp  w10, #'9'
+    b.gt set_error
+    add  x7, x7, #1
+    b    digit_check_loop
+
+digits_ok:
+    // Check digit count (excluding '-')
+    add  x8, x0, x2
+    sub  x11, x8, x6        // number of digit chars
+    cbz  x11, set_error     // no digits
+    cmp  x11, #19
+    b.ge set_error           // too many digits (>= 19)
+
+    // Parse the number
+    // x6 = start of digits (absolute index), x8 = end
+    mov  x12, #0            // accumulator
+parse_num_loop:
+    cmp  x6, x8
+    b.ge parse_num_done
+    add  x9, x19, x6
+    ldrb w10, [x9]
+    sub  w10, w10, #'0'
+    // x12 = x12 * 10 + digit
+    mov  x13, #10
+    mul  x12, x12, x13
+    add  x12, x12, x10
+    add  x6, x6, #1
+    b    parse_num_loop
+
+parse_num_done:
+    // apply sign
+    cbz  x5, push_val_x12
+    neg  x12, x12
+push_val_x12:
+    mov  x0, x12
+    b    push_val
+
+// Operators
+op_add:
+    bl   pop_two
+    cbnz x0, set_error_from_pop
+    add  x0, x1, x2         // a + b (x1=a, x2=b from pop_two)
+    b    push_val
+
+op_sub:
+    bl   pop_two
+    cbnz x0, set_error_from_pop
+    sub  x0, x1, x2
+    b    push_val
+
+op_mul:
+    bl   pop_two
+    cbnz x0, set_error_from_pop
+    mul  x0, x1, x2
+    b    push_val
+
+op_div:
+    bl   pop_two
+    cbnz x0, set_error_from_pop
+    // check b != 0
+    cbz  x2, set_error
+    // check overflow: a == INT64_MIN && b == -1
+    mov  x3, #1
+    neg  x3, x3
+    // INT64_MIN = 0x8000000000000000
+    mov  x4, #1
+    ror  x4, x4, #1         // 0x8000000000000000
+    cmp  x1, x4
+    b.ne do_div
+    cmp  x2, x3
+    b.eq set_error
+do_div:
+    sdiv x0, x1, x2
+    b    push_val
+
+op_mod:
+    bl   pop_two
+    cbnz x0, set_error_from_pop
+    cbz  x2, set_error
+    // check overflow
+    mov  x3, #1
+    neg  x3, x3
+    mov  x4, #1
+    ror  x4, x4, #1
+    cmp  x1, x4
+    b.ne do_mod
+    cmp  x2, x3
+    b.eq set_error
+do_mod:
+    sdiv x3, x1, x2
+    msub x0, x3, x2, x1    // remainder = a - (a/b)*b
+    b    push_val
+
+set_error_from_pop:
+set_error:
+    mov  x28, #1
+    // skip rest of line tokens (we still need to advance token_loop to end)
+    // just drain remaining tokens without processing
+drain_loop:
+    // skip seps
+drain_skip_sep:
+    cmp  x26, x27
+    b.ge token_loop_end_drain
+    add  x1, x19, x26
+    ldrb w2, [x1]
+    cmp  w2, #0x20
+    b.eq drain_skip_next
+    cmp  w2, #0x09
+    b.eq drain_skip_next
+    b    drain_find_end
+drain_skip_next:
+    add  x26, x26, #1
+    b    drain_skip_sep
+drain_find_end:
+    cmp  x26, x27
+    b.ge token_loop_end_drain
+    add  x1, x19, x26
+    ldrb w2, [x1]
+    cmp  w2, #0x20
+    b.eq token_loop_end_drain2
+    cmp  w2, #0x09
+    b.eq token_loop_end_drain2
+    add  x26, x26, #1
+    b    drain_find_end
+token_loop_end_drain2:
+    b    drain_loop
+token_loop_end_drain:
+    b    token_loop_end
+
+push_val:
+    // push x0 onto rpn_stack
+    adrp x1, rpn_stack_top
+    add  x1, x1, :lo12:rpn_stack_top
+    ldr  x2, [x1]
+    // stack grows up; x2 = count
+    adrp x3, rpn_stack
+    add  x3, x3, :lo12:rpn_stack
+    str  x0, [x3, x2, lsl #3]
+    add  x2, x2, #1
+    str  x2, [x1]
+    b    token_loop
+
+token_loop_end:
+    // check error
+    cbnz x28, output_error
+    // check stack has exactly 1
+    adrp x0, rpn_stack_top
+    add  x0, x0, :lo12:rpn_stack_top
+    ldr  x1, [x0]
+    cmp  x1, #1
+    b.ne output_error
+    // pop the value
+    adrp x2, rpn_stack
+    add  x2, x2, :lo12:rpn_stack
+    ldr  x0, [x2]           // stack[0]
+    // print x0 as decimal
+    bl   print_int64
+    b    process_lines
+
+output_error:
+    // write "error\n" to out_buf
+    adrp x0, out_pos
+    add  x0, x0, :lo12:out_pos
+    ldr  x1, [x0]
+    adrp x2, out_buf
+    add  x2, x2, :lo12:out_buf
+    add  x2, x2, x1
+    // copy "error\n"
+    adrp x3, error_msg
+    add  x3, x3, :lo12:error_msg
+    // 6 bytes
+    ldrb w4, [x3]
+    strb w4, [x2]
+    ldrb w4, [x3, #1]
+    strb w4, [x2, #1]
+    ldrb w4, [x3, #2]
+    strb w4, [x2, #2]
+    ldrb w4, [x3, #3]
+    strb w4, [x2, #3]
+    ldrb w4, [x3, #4]
+    strb w4, [x2, #4]
+    ldrb w4, [x3, #5]
+    strb w4, [x2, #5]
+    add  x1, x1, #6
+    adrp x0, out_pos
+    add  x0, x0, :lo12:out_pos
+    str  x1, [x0]
+    // flush if out_buf getting large (> 3072)
+    cmp  x1, #3072
+    b.lt process_lines
+    bl   flush_output
+    b    process_lines
+
+all_done:
+    bl   flush_output
+    mov  x0, #0
+    mov  x8, #93
+    svc  #0
+
+// print_int64: convert x0 (signed 64-bit) to decimal string in out_buf
+// uses a local stack buffer for digits
+print_int64:
+    stp  x29, x30, [sp, #-80]!
+    mov  x29, sp
+    // x0 = value to print
+    mov  x19, x0
+    // local digit buffer at [sp+16], up to 20 chars + '\n' = 21
+    // detect negative
+    mov  x20, #0            // sign flag
+    cmp  x19, #0
+    b.ge pi_positive
+    mov  x20, #1
+    neg  x19, x19
+    // special case: INT64_MIN (neg of INT64_MIN = INT64_MIN due to overflow)
+    // check if still negative after neg
+    cmp  x19, #0
+    b.ge pi_positive
+    // it's INT64_MIN = -9223372036854775808
+    // hardcode string: "-9223372036854775808\n"
+    adrp x1, int64_min_str
+    add  x1, x1, :lo12:int64_min_str
+    // load out_pos
+    adrp x2, out_pos
+    add  x2, x2, :lo12:out_pos
+    ldr  x3, [x2]
+    adrp x4, out_buf
+    add  x4, x4, :lo12:out_buf
+    add  x4, x4, x3
+    // copy 21 bytes
+    mov  x5, #0
+pi_min_copy:
+    ldrb w6, [x1, x5]
+    strb w6, [x4, x5]
+    add  x5, x5, #1
+    cmp  x5, #21
+    b.lt pi_min_copy
+    add  x3, x3, #21
+    str  x3, [x2]
+    ldp  x29, x30, [sp], #80
+    ret
+
+pi_positive:
+    // convert x19 to decimal digits (reversed)
+    add  x21, sp, #16       // digit buffer
+    mov  x22, #0            // digit count
+    // handle 0 specially
+    cbnz x19, pi_nonzero
+    mov  w3, #'0'
+    strb w3, [x21]
+    mov  x22, #1
+    b    pi_build_str
+pi_nonzero:
+    mov  x10, #10
+pi_digit_loop:
+    cbz  x19, pi_digit_done
+    udiv x11, x19, x10
+    msub x12, x11, x10, x19 // remainder
+    add  w12, w12, #'0'
+    strb w12, [x21, x22]
+    add  x22, x22, #1
+    mov  x19, x11
+    b    pi_digit_loop
+pi_digit_done:
+pi_build_str:
+    // digits are in reverse order in x21[0..x22-1]
+    // load out_pos
+    adrp x0, out_pos
+    add  x0, x0, :lo12:out_pos
+    ldr  x3, [x0]
+    adrp x4, out_buf
+    add  x4, x4, :lo12:out_buf
+    add  x4, x4, x3
+    // write sign if negative
+    cbz  x20, pi_no_sign
+    mov  w5, #'-'
+    strb w5, [x4]
+    add  x4, x4, #1
+    add  x3, x3, #1
+pi_no_sign:
+    // write digits in reverse order
+    sub  x6, x22, #1
+pi_write_loop:
+    cmp  x6, #0
+    b.lt pi_write_done
+    ldrb w5, [x21, x6]
+    strb w5, [x4]
+    add  x4, x4, #1
+    add  x3, x3, #1
+    sub  x6, x6, #1
+    b    pi_write_loop
+pi_write_done:
+    // write newline
+    mov  w5, #0x0A
+    strb w5, [x4]
+    add  x3, x3, #1
+    adrp x0, out_pos
+    add  x0, x0, :lo12:out_pos
+    str  x3, [x0]
+    // flush if needed
+    cmp  x3, #3072
+    b.lt pi_ret
+    bl   flush_output
+pi_ret:
+    ldp  x29, x30, [sp], #80
+    ret
+
+// pop_two: pop b (top) into x2, then a into x1
+// returns x0=0 on success, x0=1 on underflow
+// clobbers x0,x1,x2,x3,x4
+pop_two:
+    adrp x3, rpn_stack_top
+    add  x3, x3, :lo12:rpn_stack_top
+    ldr  x4, [x3]
+    cmp  x4, #2
+    b.lt pop_two_underflow
+    adrp x0, rpn_stack
+    add  x0, x0, :lo12:rpn_stack
+    sub  x4, x4, #1
+    ldr  x2, [x0, x4, lsl #3]   // b = top
+    sub  x4, x4, #1
+    ldr  x1, [x0, x4, lsl #3]   // a
+    // store new top
+    adrp x3, rpn_stack_top
+    add  x3, x3, :lo12:rpn_stack_top
+    str  x4, [x3]
+    mov  x0, #0
+    ret
+pop_two_underflow:
+    mov  x0, #1
+    ret
+
+// flush_output: write out_buf[0..out_pos) to stdout
+flush_output:
+    stp  x29, x30, [sp, #-16]!
+    mov  x29, sp
+    adrp x0, out_pos
+    add  x0, x0, :lo12:out_pos
+    ldr  x2, [x0]
+    cbz  x2, flush_done
+    adrp x1, out_buf
+    add  x1, x1, :lo12:out_buf
+    mov  x0, #1             // stdout
+    mov  x8, #64
+    svc  #0
+    // reset out_pos
+    adrp x0, out_pos
+    add  x0, x0, :lo12:out_pos
+    str  xzr, [x0]
+flush_done:
+    ldp  x29, x30, [sp], #16
+    ret
+
+.section .rodata
+int64_min_str:
+    .ascii "-9223372036854775808\n"
+```

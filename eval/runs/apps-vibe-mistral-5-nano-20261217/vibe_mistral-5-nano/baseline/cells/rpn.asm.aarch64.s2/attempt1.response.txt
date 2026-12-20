@@ -1,0 +1,308 @@
+.section .rodata
+err_msg:
+        .byte 0x65, 0x72, 0x72, 0x6F, 0x72, 0x0A        // "error" + newline
+
+        .section .bss
+        .balign 16
+inbuf:
+        .zero 65536                                     // input buffer (input <= 65536 bytes)
+        .balign 16
+evalstack:
+        .zero 262144                                    // evaluation stack: 32768 64-bit slots
+        .balign 16
+outbuf:
+        .zero 32                                        // output line buffer
+        .balign 16
+digitbuf:
+        .zero 24                                        // decimal digit scratch
+
+        .text
+        .balign 4
+        .globl _start
+_start:
+        // ---- read all of stdin into inbuf ----
+        adrp x19, inbuf
+        add x19, x19, :lo12:inbuf       // x19 = write pointer
+        movz x20, #1, lsl #16           // x20 = 65536 = bytes still readable
+1:
+        cbz x20, 2f
+        mov x8, #63                     // sys_read
+        mov x0, #0                      // fd 0 = stdin
+        mov x1, x19
+        mov x2, x20
+        svc #0
+        cmp x0, #0
+        ble 2f                          // 0 = end of input (or error): stop
+        add x19, x19, x0
+        sub x20, x20, x0
+        b 1b
+2:
+        // x19 = just past the last input byte
+        adrp x21, inbuf
+        add x21, x21, :lo12:inbuf       // x21 = start of current line
+3:                                      // ---- line loop ----
+        cmp x21, x19
+        b.ge 9f                         // no more lines
+        mov x22, x21                    // scan for a newline
+4:
+        cmp x22, x19
+        b.ge 6f                         // end of input reached without newline
+        ldrb w23, [x22]
+        cmp w23, #10                    // newline
+        b.eq 5f
+        add x22, x22, #1
+        b 4b
+5:                                      // newline at x22: line = [x21,x22), next = x22+1
+        add x24, x22, #1
+        b 7f
+6:                                      // no newline: line = [x21,x22) with x22 == x19
+        mov x24, x22
+7:
+        mov x0, x21
+        mov x1, x22
+        bl process_line
+        mov x21, x24
+        b 3b
+9:                                      // ---- exit(0) ----
+        mov x8, #93                     // sys_exit
+        mov x0, #0
+        svc #0
+        b .                             // exit never returns
+
+// ------------------------------------------------------------------
+// process_line(x0 = line start, x1 = line end)
+// Evaluates one line; prints the result or "error\n".
+// Clobbers x0-x17; preserves x19-x28.
+// ------------------------------------------------------------------
+process_line:
+        str x30, [sp, #-16]!            // save return address (print_value is called)
+        mov x2, x0                      // x2 = scan pointer
+        adrp x3, evalstack
+        add x3, x3, :lo12:evalstack     // x3 = stack top (next free slot)
+pl_skip_sep:
+        cmp x2, x1
+        b.ge pl_line_done               // end of line
+        ldrb w6, [x2]
+        cmp w6, #0x20                   // space
+        b.eq pl_sep_adv
+        cmp w6, #0x09                   // tab
+        b.ne pl_tok_start
+pl_sep_adv:
+        add x2, x2, #1
+        b pl_skip_sep
+pl_tok_start:
+        mov x4, x2                      // token start
+pl_tok_scan:
+        cmp x2, x1
+        b.ge pl_tok_end
+        ldrb w6, [x2]
+        cmp w6, #0x20
+        b.eq pl_tok_end
+        cmp w6, #0x09
+        b.eq pl_tok_end
+        add x2, x2, #1
+        b pl_tok_scan
+pl_tok_end:
+        sub x5, x2, x4                  // x5 = token length (always >= 1)
+        // ---- classify the token ----
+        cmp x5, #1
+        b.ne pl_multi
+        ldrb w6, [x4]
+        cmp w6, #0x2B                   // '+'
+        b.eq pl_op_add
+        cmp w6, #0x2D                   // '-'
+        b.eq pl_op_sub
+        cmp w6, #0x2A                   // '*'
+        b.eq pl_op_mul
+        cmp w6, #0x2F                   // '/'
+        b.eq pl_op_div
+        cmp w6, #0x25                   // '%'
+        b.eq pl_op_mod
+        sub w7, w6, #0x30               // '0'
+        cmp w7, #9
+        b.ls pl_push_digit              // single-digit literal
+        b pl_error                      // invalid token
+pl_multi:
+        ldrb w6, [x4]                   // first byte of the token
+        cmp w6, #0x2D                   // '-'
+        b.eq pl_lit_neg
+        // unsigned literal: first byte a digit, length <= 18, all digits
+        sub w7, w6, #0x30
+        cmp w7, #9
+        b.hi pl_error
+        cmp x5, #18
+        b.hi pl_error                   // 19 or more digits: invalid
+        mov x11, x4                     // parse pointer
+        mov x12, #0                     // accumulated value
+        mov x13, x5                     // digits remaining
+pl_digits_pos:
+        cbz x13, pl_push_val
+        ldrb w6, [x11]
+        sub w7, w6, #0x30
+        cmp w7, #9
+        b.hi pl_error
+        mov x14, #10
+        mul x12, x12, x14
+        add x12, x12, x7
+        add x11, x11, #1
+        sub x13, x13, #1
+        b pl_digits_pos
+pl_lit_neg:
+        // '-' followed by 1..18 digits: total token length 2..19
+        cmp x5, #19
+        b.hi pl_error                   // 19 or more digits: invalid
+        mov x11, x4
+        add x11, x11, #1                // skip the '-'
+        mov x12, #0
+        mov x13, x5
+        sub x13, x13, #1                // digit count = length - 1 (>= 1)
+pl_digits_neg:
+        cbz x13, pl_neg_done
+        ldrb w6, [x11]
+        sub w7, w6, #0x30
+        cmp w7, #9
+        b.hi pl_error
+        mov x14, #10
+        mul x12, x12, x14
+        add x12, x12, x7
+        add x11, x11, #1
+        sub x13, x13, #1
+        b pl_digits_neg
+pl_neg_done:
+        neg x12, x12                    // apply the sign
+        b pl_push_val
+pl_push_digit:
+        mov x12, x7                     // zero-extended digit value
+pl_push_val:
+        str x12, [x3], #8               // push onto the evaluation stack
+        b pl_skip_sep
+// ---- operators ----
+pl_op_add:
+        mov x16, #0
+        b pl_op_common
+pl_op_sub:
+        mov x16, #1
+        b pl_op_common
+pl_op_mul:
+        mov x16, #2
+        b pl_op_common
+pl_op_div:
+        mov x16, #3
+        b pl_op_common
+pl_op_mod:
+        mov x16, #4
+        b pl_op_common
+pl_op_common:
+        adrp x17, evalstack
+        add x17, x17, :lo12:evalstack   // x17 = stack base
+        sub x14, x3, x17                // bytes currently on the stack
+        cmp x14, #16
+        b.lo pl_error                   // an operator needs two values
+        ldr x15, [x3, #-8]!             // pop b (top of stack)
+        ldr x14, [x3, #-8]!             // pop a
+        cmp x16, #0
+        b.eq pl_do_add
+        cmp x16, #1
+        b.eq pl_do_sub
+        cmp x16, #2
+        b.eq pl_do_mul
+        cmp x16, #3
+        b.eq pl_do_div
+        b pl_do_mod
+pl_do_add:
+        add x12, x14, x15               // a + b (wraps modulo 2^64)
+        b pl_push_val
+pl_do_sub:
+        sub x12, x14, x15               // a - b
+        b pl_push_val
+pl_do_mul:
+        mul x12, x14, x15               // a * b (low 64 bits)
+        b pl_push_val
+pl_do_div:
+        cbz x15, pl_error               // division by zero
+        movz x17, #0x8000, lsl #48      // INT64_MIN
+        cmp x14, x17
+        b.ne pl_do_div_ok
+        movn x17, #0                    // -1
+        cmp x15, x17
+        b.ne pl_do_div_ok
+        b pl_error                      // INT64_MIN / -1
+pl_do_div_ok:
+        sdiv x12, x14, x15              // a / b, truncated toward zero
+        b pl_push_val
+pl_do_mod:
+        cbz x15, pl_error               // remainder by zero
+        movz x17, #0x8000, lsl #48
+        cmp x14, x17
+        b.ne pl_do_mod_ok
+        movn x17, #0
+        cmp x15, x17
+        b.ne pl_do_mod_ok
+        b pl_error                      // INT64_MIN % -1
+pl_do_mod_ok:
+        sdiv x12, x14, x15              // q = a / b
+        msub x12, x12, x15, x14         // r = a - q*b (sign of a)
+        b pl_push_val
+// ---- end of line ----
+pl_line_done:
+        adrp x17, evalstack
+        add x17, x17, :lo12:evalstack
+        sub x14, x3, x17
+        cmp x14, #8
+        b.ne pl_error                   // the stack must hold exactly one value
+        ldr x0, [x3, #-8]               // the single remaining value
+        bl print_value
+        b pl_exit
+pl_error:
+        adrp x1, err_msg
+        add x1, x1, :lo12:err_msg
+        mov x2, #6                      // length of "error\n"
+        mov x8, #64                     // sys_write
+        mov x0, #1                      // fd 1 = stdout
+        svc #0
+pl_exit:
+        ldr x30, [sp], #16
+        ret
+
+// ------------------------------------------------------------------
+// print_value(x0 = signed 64-bit value)
+// Prints the value in decimal followed by a newline to stdout.
+// Clobbers x0-x15.
+// ------------------------------------------------------------------
+print_value:
+        adrp x9, outbuf
+        add x9, x9, :lo12:outbuf        // x9 = output write pointer
+        cmp x0, #0
+        b.ge pv_nonneg
+        mov w10, #0x2D                  // '-'
+        strb w10, [x9], #1
+        neg x0, x0                      // magnitude mod 2^64 (INT64_MIN -> 2^63)
+pv_nonneg:
+        adrp x11, digitbuf
+        add x11, x11, :lo12:digitbuf    // x11 = digit buffer base
+        mov x12, x11                    // digit collect pointer
+        mov x13, #10
+pv_loop:
+        udiv x14, x0, x13               // q = n / 10
+        msub x15, x14, x13, x0          // r = n - q*10
+        add x15, x15, #0x30             // '0'
+        strb w15, [x12], #1             // collect digits in reverse order
+        mov x0, x14
+        cbnz x0, pv_loop
+pv_copy:
+        cmp x12, x11
+        b.eq pv_nl
+        sub x12, x12, #1
+        ldrb w15, [x12]
+        strb w15, [x9], #1              // emit digits in the correct order
+        b pv_copy
+pv_nl:
+        mov w15, #10                    // newline
+        strb w15, [x9], #1
+        adrp x1, outbuf
+        add x1, x1, :lo12:outbuf
+        sub x2, x9, x1                  // output length
+        mov x8, #64                     // sys_write
+        mov x0, #1                      // fd 1 = stdout
+        svc #0
+        ret

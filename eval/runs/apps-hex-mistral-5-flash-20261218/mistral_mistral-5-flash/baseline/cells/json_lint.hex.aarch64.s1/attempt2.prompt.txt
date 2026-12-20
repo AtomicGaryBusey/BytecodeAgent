@@ -1,0 +1,886 @@
+Write the complete program `json_lint`: a static Linux executable for AArch64 (ARMv8-A, little-endian), written directly as machine code. There is no assembler, no linker, no C library, no C runtime and no helper code: you write every instruction, every table and string, and make the system calls yourself.
+
+Entry state (as the Linux kernel sets it up): execution starts at the first instruction of your code, address 0x400000. sp is 16-byte aligned and points at argc = 0, followed by the NULL terminators of an empty argv, an empty envp and an empty auxiliary vector: the program gets no arguments. Every other general-purpose register (x0-x30) is zero; x30 is not a return address; the program ends only through the exit system call.
+
+System calls: the `svc #0` instruction, with the system call number in x8 and the arguments in x0, x1, x2; the result comes back in x0. Every other register is preserved. Exactly these four are available:
+- read = 63: read(fd = 0, buf, count) reads up to count bytes of standard input into buf; returns the number of bytes read, 0 at end of input.
+- write = 64: write(fd, buf, count) with fd 1 (standard output) or 2 (standard error); returns count.
+- exit = 93: exit(status) ends the program; the exit status is the low 8 bits of status.
+- exit_group = 94: the same as exit.
+Any other system call number or file descriptor stops the program with an error, and so does a buffer that is not entirely inside the program's memory.
+
+Memory: the code, data and zero-initialised areas below, plus a stack of 1 MiB below the entry sp. There is no heap (no brk, no mmap, no malloc). Code is not writable. Any access outside these areas stops the program. Each test run may execute at most 50,000,000 instructions.
+
+Output format: the whole program as raw machine code and data bytes, which you encode yourself: there is no assembler, no linker and no encoder, and your bytes are loaded exactly as you write them. The memory layout is fixed:
+- code (read and execute): your instruction lines, from address 0x400000; the entry point is the first instruction; at most 1 MiB.
+- data (read and write): the data bytes you give, from address 0x500000, at most 1 MiB; your strings and tables go here, at offsets you choose and keep track of (the byte you write at position k of the data section is at address 0x500000 + k).
+- a zero-initialised work area (read and write) of 1 MiB from address 0x600000.
+- the stack (above).
+Write a line `.text` followed by the instruction lines, then optionally a line `.data` followed by the data lines. These two markers are the only directives: no labels, no symbols, no other directive, so every address and offset is a number you compute.
+Instructions: one per line as its 32-bit instruction word in hexadecimal, exactly 8 hex digits (an optional 0x prefix is allowed), e.g. `8b010000` is `add x0, x0, x1` and `d4000001` is `svc #0`. The words are stored little-endian one after another: the first instruction line is at 0x400000, the next at 0x400004, and so on. Every branch and PC-relative field (b, b.cond, bl, cbz, cbnz, tbz, tbnz, adr, adrp) holds an offset from the address of that instruction itself, encoded as the architecture specifies (b/bl/b.cond/cbz/tbz: byte offset / 4; adr: byte offset; adrp: (target page - this instruction's page) / 4096, pages being addresses with the low 12 bits cleared), which you compute. Because the addresses below are fixed, you can also build an address with movz/movk (e.g. `d2a00a01` is `movz x1, #0x50, lsl #16`, i.e. x1 = 0x500000).
+Data: bytes in memory order as pairs of hex digits, separated by spaces or not, any number per line (e.g. `68 65 6c 6c 6f 0a` or `68656c6c6f0a` is "hello\n").
+You may end any line with a comment starting with `//` or `;` (e.g. `d4000001 // svc #0`); comments and blank lines are ignored.
+Instruction set: ARMv8.0-A with floating point and Advanced SIMD (NEON). Not supported (rejected): CRC32, LSE atomics, dot product, half-precision, crypto (AES/SHA/PMULL) and SVE.
+Output ONLY the program text: no Markdown fences, no prose before or after it.
+
+Specification: Task `json_lint`: check that standard input is exactly one valid JSON document (RFC 8259 grammar) and report
+the byte offset of the first error.
+
+Grammar (byte-level):
+- document = ws value ws, and nothing else. ws = any number of the bytes space 0x20, tab 0x09, newline 0x0A,
+  carriage return 0x0D (only these four).
+- value = object | array | string | number | `true` | `false` | `null` (lowercase only).
+- object = `{` ws `}`, or `{` ws member (ws `,` ws member)* ws `}`, where member = string ws `:` ws value.
+  array = `[` ws `]`, or `[` ws value (ws `,` ws value)* ws `]`. No trailing commas.
+- string = `"` chars `"`. A char is any byte 0x20-0xFF except `"` (0x22) and `\` (0x5C) (bytes >= 0x80 are
+  accepted as they are; no UTF-8 validation), or an escape: `\` followed by one of `"` `\` `/` `b` `f` `n` `r`
+  `t`, or `\u` followed by exactly 4 hex digits (`0-9a-fA-F`; any code unit, surrogates are not checked).
+  Bytes 0x00-0x1F inside a string are errors.
+- number = `-`? int frac? exp?, where int = `0` | a digit `1`-`9` followed by any digits; frac = `.` and one or
+  more digits; exp = `e` or `E`, an optional `+` or `-`, and one or more digits. (So `01`, `+1`, `.5`, `1.`,
+  `1e`, `-` are not valid numbers.)
+
+Output: if the input is valid, print `ok\n` and exit with status 0. Otherwise print `error at N\n` (N in
+decimal, no padding) and exit with status 1, where N is the 0-based offset of the first byte at which the input
+stops being the beginning of some valid document: the first byte that no valid document could have at that
+position given all the bytes before it. If every byte of the input is such a valid beginning but the document is
+incomplete (this includes empty and whitespace-only input), N is the length of the input.
+
+Examples: `[1, 2]` ok; empty input `error at 0`; `[1,]` `error at 3`; `{"a" 1}` `error at 5`; `01` `error at 1`;
+`tru` `error at 3`; `trux` `error at 3`; `[1] x` `error at 4`; `"a<TAB>b"` (a raw tab byte) `error at 2`;
+`-` `error at 1`; `1.e5` `error at 2`.
+
+Limits: the input is at most 65536 bytes; arrays and objects are nested at most 1000 deep. These limits
+describe the inputs you will be given; you do not need to detect or report inputs that exceed them.
+
+Input and output (applies to this whole task):
+- The input is the complete contents of standard input (file descriptor 0). Read it with `read` until `read`
+  returns 0 (end of input). A `read` may return FEWER bytes than requested, at any position (in the middle of a
+  line, a token or a group of bytes), so keep calling it; only a return value of 0 means end of input.
+- Write the output to standard output (file descriptor 1). Only the bytes this task describes may appear on
+  standard output (standard error is ignored). Every output byte must be written before the program exits.
+- Finish with `exit` (or `exit_group`) and the exit status this task gives. The program must not run off the end
+  of its code or crash.
+
+Your previous attempt was:
+<previous>
+.text
+d2a00c13
+d2800015
+d2800000
+8b150261
+d2a00022
+d28007e8
+d4000001
+f100001f
+54000060
+8b0002b5
+17fffff8
+d2800014
+9400003e
+94000105
+b40001c0
+9400003b
+eb15029f
+54000141
+d2800020
+d2a00a01
+91003421
+d2800062
+d2800808
+d4000001
+d2800000
+d2800ba8
+d4000001
+aa1403f6
+d2800020
+d2a00a01
+91004021
+d2800122
+d2800808
+d4000001
+d2a00c21
+aa0103ea
+d2a00a03
+91008063
+d28000a4
+d2800007
+f9400065
+91002063
+d2800006
+eb0502df
+54000083
+cb0502d6
+910004c6
+17fffffc
+f10000df
+540000a1
+f10000ff
+54000061
+f100049f
+540000a1
+9100c0c9
+39000029
+91000421
+d2800027
+d1000484
+b5fffda4
+cb0a0022
+aa0a03e1
+d2800020
+d2800808
+d4000001
+d2800020
+d2a00a01
+91006421
+d2800022
+d2800808
+d4000001
+d2800020
+d2800ba8
+d4000001
+
+eb15029f
+540001a0
+8b140261
+39400022
+7100805f
+540000e0
+7100245f
+540000a0
+7100285f
+54000060
+7100345f
+54000061
+91000694
+17fffff3
+d65f03c0
+
+b4000182
+eb15029f
+54000180
+8b140265
+394000a3
+39400024
+91000421
+6b04007f
+54000121
+91000694
+d1000442
+17fffff5
+d2800020
+d65f03c0
+aa1503f6
+d2800000
+d65f03c0
+aa1403f6
+d2800000
+d65f03c0
+
+eb15029f
+54000840
+8b140263
+39400061
+7100883f
+54000821
+91000694
+eb15029f
+54000760
+8b140263
+39400061
+7100883f
+540000e0
+7101703f
+54000100
+7100803f
+540006c3
+91000694
+17fffff5
+91000694
+d2800020
+d65f03c0
+91000694
+eb15029f
+54000560
+8b140263
+39400061
+7100883f
+540004a0
+7101703f
+54000460
+7100bc3f
+54000420
+7101883f
+540003e0
+7101983f
+540003a0
+7101b83f
+54000360
+7101c83f
+54000320
+7101d03f
+540002e0
+7101d43f
+54000341
+91000694
+d2800084
+eb15029f
+54000260
+8b140263
+39400061
+5100c022
+7100245f
+54000109
+51010422
+7100145f
+540000a9
+51018422
+7100145f
+54000049
+1400000a
+91000694
+d1000484
+b5fffe04
+17ffffc7
+91000694
+17ffffc5
+aa1503f6
+d2800000
+d65f03c0
+aa1403f6
+d2800000
+d65f03c0
+
+8b140263
+39400061
+7100b43f
+540000c1
+91000694
+eb15029f
+54000a00
+8b140263
+39400061
+7100c03f
+540001c0
+5100c422
+7100205f
+54000988
+91000694
+eb15029f
+54000120
+8b140263
+39400061
+5100c022
+7100245f
+54000088
+91000694
+17fffff8
+91000694
+eb15029f
+54000740
+8b140263
+39400061
+7100b83f
+54000261
+91000694
+eb15029f
+540006a0
+8b140263
+39400061
+5100c022
+7100245f
+54000668
+91000694
+eb15029f
+54000100
+8b140263
+39400061
+5100c022
+7100245f
+54000068
+91000694
+17fffff8
+eb15029f
+54000440
+8b140263
+39400061
+7101943f
+54000060
+7101143f
+54000381
+91000694
+eb15029f
+54000360
+8b140263
+39400061
+7100ac3f
+54000060
+7100b43f
+540000c1
+91000694
+eb15029f
+54000240
+8b140263
+39400061
+5100c022
+7100245f
+54000208
+91000694
+eb15029f
+54000100
+8b140263
+39400061
+5100c022
+7100245f
+54000068
+91000694
+17fffff8
+d2800020
+d65f03c0
+aa1503f6
+d2800000
+d65f03c0
+aa1403f6
+d2800000
+d65f03c0
+
+eb15029f
+54000400
+8b140263
+39400061
+7101ec3f
+54000440
+71016c3f
+540009e0
+7100883f
+54ffea40
+7100b43f
+54fff320
+5100c022
+7100245f
+54fff2c9
+7101d03f
+540000c0
+7101983f
+540000e0
+7101b83f
+54000120
+1400000f
+d2a00a01
+d2800082
+17ffff2f
+d2a00a01
+91001021
+d28000a2
+17ffff2b
+d2a00a01
+91002421
+d2800082
+17ffff27
+aa1503f6
+d2800000
+d65f03c0
+aa1403f6
+d2800000
+d65f03c0
+
+d10043ff
+f90003fe
+91000694
+97ffff0e
+eb15029f
+540004a0
+8b140261
+39400022
+7101f45f
+54000360
+97ffff2a
+b4000420
+97ffff06
+eb15029f
+54000380
+8b140261
+39400022
+7100e85f
+540002a1
+91000694
+97fffefd
+97ffffc4
+b40002c0
+97fffefa
+eb15029f
+54000220
+8b140261
+39400022
+7100b05f
+54000080
+7101f45f
+540000a0
+14000007
+91000694
+97fffeef
+17ffffe7
+91000694
+d2800020
+14000006
+aa1403f6
+d2800000
+14000003
+aa1503f6
+d2800000
+f94003fe
+910043ff
+d65f03c0
+
+d10043ff
+f90003fe
+91000694
+97fffedf
+eb15029f
+54000340
+8b140261
+39400022
+7101745f
+54000200
+97ffffa0
+b40002c0
+97fffed6
+eb15029f
+54000220
+8b140261
+39400022
+7100b05f
+54000080
+7101745f
+540000a0
+14000007
+91000694
+97fffecb
+17fffff2
+91000694
+d2800020
+14000006
+aa1403f6
+d2800000
+14000003
+aa1503f6
+d2800000
+f94003fe
+910043ff
+d65f03c0
+
+.data
+74 72 75 65 66 61 6c 73 65 6e 75 6c 6c 6f 6b 0a
+65 72 72 6f 72 20 61 74 20 0a 00 00 00 00 00 00
+10 27 00 00 00 00 00 00 e8 03 00 00 00 00 00 00
+64 00 00 00 00 00 00 00 0a 00 00 00 00 00 00 00
+01 00 00 00 00 00 00 00
+</previous>
+It failed:
+<failure>
+Test `missing_colon` failed (stdin delivered whole; test run 6 of 80; the runs before it passed).
+stdin (7 bytes): "{\"a\" 1}"
+exit status: expected 1, got 1
+stdout differs from byte 9 on (line 1, column 10 of the expected output); expected 11 bytes in total, got 11
+  expected from byte 9: "5\n"
+  actual from byte 9:   "4\n"
+
+Your machine code, as written, decodes as (address, your line, the hex, the disassembly; the entry point is the first line):
+  0x400000 line    2: d2a00c13                 mov x19, #0x600000
+  0x400004 line    3: d2800015                 mov x21, #0
+  0x400008 line    4: d2800000                 mov x0, #0
+  0x40000c line    5: 8b150261                 add x1, x19, x21
+  0x400010 line    6: d2a00022                 mov x2, #0x10000
+  0x400014 line    7: d28007e8                 mov x8, #0x3f
+  0x400018 line    8: d4000001                 svc #0
+  0x40001c line    9: f100001f                 cmp x0, #0
+  0x400020 line   10: 54000060                 b.eq #0x40002c
+  0x400024 line   11: 8b0002b5                 add x21, x21, x0
+  0x400028 line   12: 17fffff8                 b #0x400008
+  0x40002c line   13: d2800014                 mov x20, #0
+  0x400030 line   14: 9400003e                 bl #0x400128
+  0x400034 line   15: 94000105                 bl #0x400448
+  0x400038 line   16: b40001c0                 cbz x0, #0x400070
+  0x40003c line   17: 9400003b                 bl #0x400128
+  0x400040 line   18: eb15029f                 cmp x20, x21
+  0x400044 line   19: 54000141                 b.ne #0x40006c
+  0x400048 line   20: d2800020                 mov x0, #1
+  0x40004c line   21: d2a00a01                 mov x1, #0x500000
+  0x400050 line   22: 91003421                 add x1, x1, #0xd
+  0x400054 line   23: d2800062                 mov x2, #3
+  0x400058 line   24: d2800808                 mov x8, #0x40
+  0x40005c line   25: d4000001                 svc #0
+  0x400060 line   26: d2800000                 mov x0, #0
+  0x400064 line   27: d2800ba8                 mov x8, #0x5d
+  0x400068 line   28: d4000001                 svc #0
+  0x40006c line   29: aa1403f6                 mov x22, x20
+  0x400070 line   30: d2800020                 mov x0, #1
+  0x400074 line   31: d2a00a01                 mov x1, #0x500000
+  0x400078 line   32: 91004021                 add x1, x1, #0x10
+  0x40007c line   33: d2800122                 mov x2, #9
+  0x400080 line   34: d2800808                 mov x8, #0x40
+  0x400084 line   35: d4000001                 svc #0
+  0x400088 line   36: d2a00c21                 mov x1, #0x610000
+  0x40008c line   37: aa0103ea                 mov x10, x1
+  0x400090 line   38: d2a00a03                 mov x3, #0x500000
+  0x400094 line   39: 91008063                 add x3, x3, #0x20
+  0x400098 line   40: d28000a4                 mov x4, #5
+  0x40009c line   41: d2800007                 mov x7, #0
+  0x4000a0 line   42: f9400065                 ldr x5, [x3]
+  0x4000a4 line   43: 91002063                 add x3, x3, #8
+  0x4000a8 line   44: d2800006                 mov x6, #0
+  0x4000ac line   45: eb0502df                 cmp x22, x5
+  0x4000b0 line   46: 54000083                 b.lo #0x4000c0
+  0x4000b4 line   47: cb0502d6                 sub x22, x22, x5
+  0x4000b8 line   48: 910004c6                 add x6, x6, #1
+  0x4000bc line   49: 17fffffc                 b #0x4000ac
+  0x4000c0 line   50: f10000df                 cmp x6, #0
+  0x4000c4 line   51: 540000a1                 b.ne #0x4000d8
+  0x4000c8 line   52: f10000ff                 cmp x7, #0
+  0x4000cc line   53: 54000061                 b.ne #0x4000d8
+  0x4000d0 line   54: f100049f                 cmp x4, #1
+  0x4000d4 line   55: 540000a1                 b.ne #0x4000e8
+  0x4000d8 line   56: 9100c0c9                 add x9, x6, #0x30
+  0x4000dc line   57: 39000029                 strb w9, [x1]
+  0x4000e0 line   58: 91000421                 add x1, x1, #1
+  0x4000e4 line   59: d2800027                 mov x7, #1
+  0x4000e8 line   60: d1000484                 sub x4, x4, #1
+  0x4000ec line   61: b5fffda4                 cbnz x4, #0x4000a0
+  0x4000f0 line   62: cb0a0022                 sub x2, x1, x10
+  0x4000f4 line   63: aa0a03e1                 mov x1, x10
+  0x4000f8 line   64: d2800020                 mov x0, #1
+  0x4000fc line   65: d2800808                 mov x8, #0x40
+  0x400100 line   66: d4000001                 svc #0
+  0x400104 line   67: d2800020                 mov x0, #1
+  0x400108 line   68: d2a00a01                 mov x1, #0x500000
+  0x40010c line   69: 91006421                 add x1, x1, #0x19
+  0x400110 line   70: d2800022                 mov x2, #1
+  0x400114 line   71: d2800808                 mov x8, #0x40
+  0x400118 line   72: d4000001                 svc #0
+  0x40011c line   73: d2800020                 mov x0, #1
+  0x400120 line   74: d2800ba8                 mov x8, #0x5d
+  0x400124 line   75: d4000001                 svc #0
+  0x400128 line   77: eb15029f                 cmp x20, x21
+  0x40012c line   78: 540001a0                 b.eq #0x400160
+  0x400130 line   79: 8b140261                 add x1, x19, x20
+  0x400134 line   80: 39400022                 ldrb w2, [x1]
+  0x400138 line   81: 7100805f                 cmp w2, #0x20
+  0x40013c line   82: 540000e0                 b.eq #0x400158
+  0x400140 line   83: 7100245f                 cmp w2, #9
+  0x400144 line   84: 540000a0                 b.eq #0x400158
+  0x400148 line   85: 7100285f                 cmp w2, #0xa
+  0x40014c line   86: 54000060                 b.eq #0x400158
+  0x400150 line   87: 7100345f                 cmp w2, #0xd
+  0x400154 line   88: 54000061                 b.ne #0x400160
+  0x400158 line   89: 91000694                 add x20, x20, #1
+  0x40015c line   90: 17fffff3                 b #0x400128
+  0x400160 line   91: d65f03c0                 ret
+  0x400164 line   93: b4000182                 cbz x2, #0x400194
+  0x400168 line   94: eb15029f                 cmp x20, x21
+  0x40016c line   95: 54000180                 b.eq #0x40019c
+  0x400170 line   96: 8b140265                 add x5, x19, x20
+  0x400174 line   97: 394000a3                 ldrb w3, [x5]
+  0x400178 line   98: 39400024                 ldrb w4, [x1]
+  0x40017c line   99: 91000421                 add x1, x1, #1
+  0x400180 line  100: 6b04007f                 cmp w3, w4
+  0x400184 line  101: 54000121                 b.ne #0x4001a8
+  0x400188 line  102: 91000694                 add x20, x20, #1
+  0x40018c line  103: d1000442                 sub x2, x2, #1
+  0x400190 line  104: 17fffff5                 b #0x400164
+  0x400194 line  105: d2800020                 mov x0, #1
+  0x400198 line  106: d65f03c0                 ret
+  0x40019c line  107: aa1503f6                 mov x22, x21
+  0x4001a0 line  108: d2800000                 mov x0, #0
+  0x4001a4 line  109: d65f03c0                 ret
+  0x4001a8 line  110: aa1403f6                 mov x22, x20
+  0x4001ac line  111: d2800000                 mov x0, #0
+  0x4001b0 line  112: d65f03c0                 ret
+  0x4001b4 line  114: eb15029f                 cmp x20, x21
+  0x4001b8 line  115: 54000840                 b.eq #0x4002c0
+  0x4001bc line  116: 8b140263                 add x3, x19, x20
+  0x4001c0 line  117: 39400061                 ldrb w1, [x3]
+  0x4001c4 line  118: 7100883f                 cmp w1, #0x22
+  0x4001c8 line  119: 54000821                 b.ne #0x4002cc
+  0x4001cc line  120: 91000694                 add x20, x20, #1
+  0x4001d0 line  121: eb15029f                 cmp x20, x21
+  0x4001d4 line  122: 54000760                 b.eq #0x4002c0
+  0x4001d8 line  123: 8b140263                 add x3, x19, x20
+  0x4001dc line  124: 39400061                 ldrb w1, [x3]
+  0x4001e0 line  125: 7100883f                 cmp w1, #0x22
+  0x4001e4 line  126: 540000e0                 b.eq #0x400200
+  0x4001e8 line  127: 7101703f                 cmp w1, #0x5c
+  0x4001ec line  128: 54000100                 b.eq #0x40020c
+  0x4001f0 line  129: 7100803f                 cmp w1, #0x20
+  0x4001f4 line  130: 540006c3                 b.lo #0x4002cc
+  0x4001f8 line  131: 91000694                 add x20, x20, #1
+  0x4001fc line  132: 17fffff5                 b #0x4001d0
+  0x400200 line  133: 91000694                 add x20, x20, #1
+  0x400204 line  134: d2800020                 mov x0, #1
+  0x400208 line  135: d65f03c0                 ret
+  0x40020c line  136: 91000694                 add x20, x20, #1
+  0x400210 line  137: eb15029f                 cmp x20, x21
+  0x400214 line  138: 54000560                 b.eq #0x4002c0
+  0x400218 line  139: 8b140263                 add x3, x19, x20
+  0x40021c line  140: 39400061                 ldrb w1, [x3]
+  0x400220 line  141: 7100883f                 cmp w1, #0x22
+  0x400224 line  142: 540004a0                 b.eq #0x4002b8
+  0x400228 line  143: 7101703f                 cmp w1, #0x5c
+  0x40022c line  144: 54000460                 b.eq #0x4002b8
+  0x400230 line  145: 7100bc3f                 cmp w1, #0x2f
+  0x400234 line  146: 54000420                 b.eq #0x4002b8
+  0x400238 line  147: 7101883f                 cmp w1, #0x62
+  0x40023c line  148: 540003e0                 b.eq #0x4002b8
+  0x400240 line  149: 7101983f                 cmp w1, #0x66
+  0x400244 line  150: 540003a0                 b.eq #0x4002b8
+  0x400248 line  151: 7101b83f                 cmp w1, #0x6e
+  0x40024c line  152: 54000360                 b.eq #0x4002b8
+  0x400250 line  153: 7101c83f                 cmp w1, #0x72
+  0x400254 line  154: 54000320                 b.eq #0x4002b8
+  0x400258 line  155: 7101d03f                 cmp w1, #0x74
+  0x40025c line  156: 540002e0                 b.eq #0x4002b8
+  0x400260 line  157: 7101d43f                 cmp w1, #0x75
+  0x400264 line  158: 54000341                 b.ne #0x4002cc
+  0x400268 line  159: 91000694                 add x20, x20, #1
+  0x40026c line  160: d2800084                 mov x4, #4
+  0x400270 line  161: eb15029f                 cmp x20, x21
+  0x400274 line  162: 54000260                 b.eq #0x4002c0
+  0x400278 line  163: 8b140263                 add x3, x19, x20
+  0x40027c line  164: 39400061                 ldrb w1, [x3]
+  0x400280 line  165: 5100c022                 sub w2, w1, #0x30
+  0x400284 line  166: 7100245f                 cmp w2, #9
+  0x400288 line  167: 54000109                 b.ls #0x4002a8
+  0x40028c line  168: 51010422                 sub w2, w1, #0x41
+  0x400290 line  169: 7100145f                 cmp w2, #5
+  0x400294 line  170: 540000a9                 b.ls #0x4002a8
+  0x400298 line  171: 51018422                 sub w2, w1, #0x61
+  0x40029c line  172: 7100145f                 cmp w2, #5
+  0x4002a0 line  173: 54000049                 b.ls #0x4002a8
+  0x4002a4 line  174: 1400000a                 b #0x4002cc
+  0x4002a8 line  175: 91000694                 add x20, x20, #1
+  0x4002ac line  176: d1000484                 sub x4, x4, #1
+  0x4002b0 line  177: b5fffe04                 cbnz x4, #0x400270
+  0x4002b4 line  178: 17ffffc7                 b #0x4001d0
+  0x4002b8 line  179: 91000694                 add x20, x20, #1
+  0x4002bc line  180: 17ffffc5                 b #0x4001d0
+  0x4002c0 line  181: aa1503f6                 mov x22, x21
+  0x4002c4 line  182: d2800000                 mov x0, #0
+  0x4002c8 line  183: d65f03c0                 ret
+  0x4002cc line  184: aa1403f6                 mov x22, x20
+  0x4002d0 line  185: d2800000                 mov x0, #0
+  0x4002d4 line  186: d65f03c0                 ret
+  0x4002d8 line  188: 8b140263                 add x3, x19, x20
+  0x4002dc line  189: 39400061                 ldrb w1, [x3]
+  0x4002e0 line  190: 7100b43f                 cmp w1, #0x2d
+  0x4002e4 line  191: 540000c1                 b.ne #0x4002fc
+  0x4002e8 line  192: 91000694                 add x20, x20, #1
+  0x4002ec line  193: eb15029f                 cmp x20, x21
+  0x4002f0 line  194: 54000a00                 b.eq #0x400430
+  0x4002f4 line  195: 8b140263                 add x3, x19, x20
+  0x4002f8 line  196: 39400061                 ldrb w1, [x3]
+  0x4002fc line  197: 7100c03f                 cmp w1, #0x30
+  0x400300 line  198: 540001c0                 b.eq #0x400338
+  0x400304 line  199: 5100c422                 sub w2, w1, #0x31
+  0x400308 line  200: 7100205f                 cmp w2, #8
+  0x40030c line  201: 54000988                 b.hi #0x40043c
+  0x400310 line  202: 91000694                 add x20, x20, #1
+  0x400314 line  203: eb15029f                 cmp x20, x21
+  0x400318 line  204: 54000120                 b.eq #0x40033c
+  0x40031c line  205: 8b140263                 add x3, x19, x20
+  0x400320 line  206: 39400061                 ldrb w1, [x3]
+  0x400324 line  207: 5100c022                 sub w2, w1, #0x30
+  0x400328 line  208: 7100245f                 cmp w2, #9
+  0x40032c line  209: 54000088                 b.hi #0x40033c
+  0x400330 line  210: 91000694                 add x20, x20, #1
+  0x400334 line  211: 17fffff8                 b #0x400314
+  0x400338 line  212: 91000694                 add x20, x20, #1
+  0x40033c line  213: eb15029f                 cmp x20, x21
+  0x400340 line  214: 54000740                 b.eq #0x400428
+  0x400344 line  215: 8b140263                 add x3, x19, x20
+  0x400348 line  216: 39400061                 ldrb w1, [x3]
+  0x40034c line  217: 7100b83f                 cmp w1, #0x2e
+  0x400350 line  218: 54000261                 b.ne #0x40039c
+  0x400354 line  219: 91000694                 add x20, x20, #1
+  0x400358 line  220: eb15029f                 cmp x20, x21
+  0x40035c line  221: 540006a0                 b.eq #0x400430
+  0x400360 line  222: 8b140263                 add x3, x19, x20
+  0x400364 line  223: 39400061                 ldrb w1, [x3]
+  0x400368 line  224: 5100c022                 sub w2, w1, #0x30
+  0x40036c line  225: 7100245f                 cmp w2, #9
+  0x400370 line  226: 54000668                 b.hi #0x40043c
+  0x400374 line  227: 91000694                 add x20, x20, #1
+  0x400378 line  228: eb15029f                 cmp x20, x21
+  0x40037c line  229: 54000100                 b.eq #0x40039c
+  0x400380 line  230: 8b140263                 add x3, x19, x20
+  0x400384 line  231: 39400061                 ldrb w1, [x3]
+  0x400388 line  232: 5100c022                 sub w2, w1, #0x30
+  0x40038c line  233: 7100245f                 cmp w2, #9
+  0x400390 line  234: 54000068                 b.hi #0x40039c
+  0x400394 line  235: 91000694                 add x20, x20, #1
+  0x400398 line  236: 17fffff8                 b #0x400378
+  0x40039c line  237: eb15029f                 cmp x20, x21
+  0x4003a0 line  238: 54000440                 b.eq #0x400428
+  0x4003a4 line  239: 8b140263                 add x3, x19, x20
+  0x4003a8 line  240: 39400061                 ldrb w1, [x3]
+  0x4003ac line  241: 7101943f                 cmp w1, #0x65
+  0x4003b0 line  242: 54000060                 b.eq #0x4003bc
+  0x4003b4 line  243: 7101143f                 cmp w1, #0x45
+  0x4003b8 line  244: 54000381                 b.ne #0x400428
+  0x4003bc line  245: 91000694                 add x20, x20, #1
+  0x4003c0 line  246: eb15029f                 cmp x20, x21
+  0x4003c4 line  247: 54000360                 b.eq #0x400430
+  0x4003c8 line  248: 8b140263                 add x3, x19, x20
+  0x4003cc line  249: 39400061                 ldrb w1, [x3]
+  0x4003d0 line  250: 7100ac3f                 cmp w1, #0x2b
+  0x4003d4 line  251: 54000060                 b.eq #0x4003e0
+  0x4003d8 line  252: 7100b43f                 cmp w1, #0x2d
+  0x4003dc line  253: 540000c1                 b.ne #0x4003f4
+  0x4003e0 line  254: 91000694                 add x20, x20, #1
+  0x4003e4 line  255: eb15029f                 cmp x20, x21
+  0x4003e8 line  256: 54000240                 b.eq #0x400430
+  0x4003ec line  257: 8b140263                 add x3, x19, x20
+  0x4003f0 line  258: 39400061                 ldrb w1, [x3]
+  0x4003f4 line  259: 5100c022                 sub w2, w1, #0x30
+  0x4003f8 line  260: 7100245f                 cmp w2, #9
+  0x4003fc line  261: 54000208                 b.hi #0x40043c
+  0x400400 line  262: 91000694                 add x20, x20, #1
+  0x400404 line  263: eb15029f                 cmp x20, x21
+  0x400408 line  264: 54000100                 b.eq #0x400428
+  0x40040c line  265: 8b140263                 add x3, x19, x20
+  0x400410 line  266: 39400061                 ldrb w1, [x3]
+  0x400414 line  267: 5100c022                 sub w2, w1, #0x30
+  0x400418 line  268: 7100245f                 cmp w2, #9
+  0x40041c line  269: 54000068                 b.hi #0x400428
+  0x400420 line  270: 91000694                 add x20, x20, #1
+  0x400424 line  271: 17fffff8                 b #0x400404
+  0x400428 line  272: d2800020                 mov x0, #1
+  0x40042c line  273: d65f03c0                 ret
+  0x400430 line  274: aa1503f6                 mov x22, x21
+  0x400434 line  275: d2800000                 mov x0, #0
+  0x400438 line  276: d65f03c0                 ret
+  0x40043c line  277: aa1403f6                 mov x22, x20
+  0x400440 line  278: d2800000                 mov x0, #0
+  0x400444 line  279: d65f03c0                 ret
+  0x400448 line  281: eb15029f                 cmp x20, x21
+  0x40044c line  282: 54000400                 b.eq #0x4004cc
+  0x400450 line  283: 8b140263                 add x3, x19, x20
+  0x400454 line  284: 39400061                 ldrb w1, [x3]
+  0x400458 line  285: 7101ec3f                 cmp w1, #0x7b
+  0x40045c line  286: 54000440                 b.eq #0x4004e4
+  0x400460 line  287: 71016c3f                 cmp w1, #0x5b
+  0x400464 line  288: 540009e0                 b.eq #0x4005a0
+  0x400468 line  289: 7100883f                 cmp w1, #0x22
+  0x40046c line  290: 54ffea40                 b.eq #0x4001b4
+  0x400470 line  291: 7100b43f                 cmp w1, #0x2d
+  0x400474 line  292: 54fff320                 b.eq #0x4002d8
+  0x400478 line  293: 5100c022                 sub w2, w1, #0x30
+  0x40047c line  294: 7100245f                 cmp w2, #9
+  0x400480 line  295: 54fff2c9                 b.ls #0x4002d8
+  0x400484 line  296: 7101d03f                 cmp w1, #0x74
+  0x400488 line  297: 540000c0                 b.eq #0x4004a0
+  0x40048c line  298: 7101983f                 cmp w1, #0x66
+  0x400490 line  299: 540000e0                 b.eq #0x4004ac
+  0x400494 line  300: 7101b83f                 cmp w1, #0x6e
+  0x400498 line  301: 54000120                 b.eq #0x4004bc
+  0x40049c line  302: 1400000f                 b #0x4004d8
+  0x4004a0 line  303: d2a00a01                 mov x1, #0x500000
+  0x4004a4 line  304: d2800082                 mov x2, #4
+  0x4004a8 line  305: 17ffff2f                 b #0x400164
+  0x4004ac line  306: d2a00a01                 mov x1, #0x500000
+  0x4004b0 line  307: 91001021                 add x1, x1, #4
+  0x4004b4 line  308: d28000a2                 mov x2, #5
+  0x4004b8 line  309: 17ffff2b                 b #0x400164
+  0x4004bc line  310: d2a00a01                 mov x1, #0x500000
+  0x4004c0 line  311: 91002421                 add x1, x1, #9
+  0x4004c4 line  312: d2800082                 mov x2, #4
+  0x4004c8 line  313: 17ffff27                 b #0x400164
+  0x4004cc line  314: aa1503f6                 mov x22, x21
+  0x4004d0 line  315: d2800000                 mov x0, #0
+  0x4004d4 line  316: d65f03c0                 ret
+  0x4004d8 line  317: aa1403f6                 mov x22, x20
+  0x4004dc line  318: d2800000                 mov x0, #0
+  0x4004e0 line  319: d65f03c0                 ret
+  0x4004e4 line  321: d10043ff                 sub sp, sp, #0x10
+  0x4004e8 line  322: f90003fe                 str x30, [sp]
+  0x4004ec line  323: 91000694                 add x20, x20, #1
+  0x4004f0 line  324: 97ffff0e                 bl #0x400128
+  0x4004f4 line  325: eb15029f                 cmp x20, x21
+  0x4004f8 line  326: 540004a0                 b.eq #0x40058c
+  0x4004fc line  327: 8b140261                 add x1, x19, x20
+  0x400500 line  328: 39400022                 ldrb w2, [x1]
+  0x400504 line  329: 7101f45f                 cmp w2, #0x7d
+  0x400508 line  330: 54000360                 b.eq #0x400574
+  0x40050c line  331: 97ffff2a                 bl #0x4001b4
+  0x400510 line  332: b4000420                 cbz x0, #0x400594
+  0x400514 line  333: 97ffff06                 bl #0x40012c
+  0x400518 line  334: eb15029f                 cmp x20, x21
+  0x40051c line  335: 54000380                 b.eq #0x40058c
+  0x400520 line  336: 8b140261                 add x1, x19, x20
+  0x400524 line  337: 39400022                 ldrb w2, [x1]
+  0x400528 line  338: 7100e85f                 cmp w2, #0x3a
+  0x40052c line  339: 540002a1                 b.ne #0x400580
+  0x400530 line  340: 91000694                 add x20, x20, #1
+  0x400534 line  341: 97fffefd                 bl #0x400128
+  0x400538 line  342: 97ffffc4                 bl #0x400448
+  0x40053c line  343: b40002c0                 cbz x0, #0x400594
+  0x400540 line  344: 97fffefa                 bl #0x400128
+  0x400544 line  345: eb15029f                 cmp x20, x21
+  0x400548 line  346: 54000220                 b.eq #0x40058c
+  0x40054c line  347: 8b140261                 add x1, x19, x20
+  0x400550 line  348: 39400022                 ldrb w2, [x1]
+  0x400554 line  349: 7100b05f                 cmp w2, #0x2c
+  0x400558 line  350: 54000080                 b.eq #0x400568
+  0x40055c line  351: 7101f45f                 cmp w2, #0x7d
+  0x400560 line  352: 540000a0                 b.eq #0x400574
+  0x400564 line  353: 14000007                 b #0x400580
+  0x400568 line  354: 91000694                 add x20, x20, #1
+  0x40056c line  355: 97fffeef                 bl #0x400128
+  0x400570 line  356: 17ffffe7                 b #0x40050c
+  0x400574 line  357: 91000694                 add x20, x20, #1
+  0x400578 line  358: d2800020                 mov x0, #1
+  0x40057c line  359: 14000006                 b #0x400594
+  0x400580 line  360: aa1403f6                 mov x22, x20
+  0x400584 line  361: d2800000                 mov x0, #0
+  0x400588 line  362: 14000003                 b #0x400594
+  0x40058c line  363: aa1503f6                 mov x22, x21
+  0x400590 line  364: d2800000                 mov x0, #0
+  0x400594 line  365: f94003fe                 ldr x30, [sp]
+  0x400598 line  366: 910043ff                 add sp, sp, #0x10
+  0x40059c line  367: d65f03c0                 ret
+  0x4005a0 line  369: d10043ff                 sub sp, sp, #0x10
+  0x4005a4 line  370: f90003fe                 str x30, [sp]
+  0x4005a8 line  371: 91000694                 add x20, x20, #1
+  0x4005ac line  372: 97fffedf                 bl #0x400128
+  0x4005b0 line  373: eb15029f                 cmp x20, x21
+  0x4005b4 line  374: 54000340                 b.eq #0x40061c
+  0x4005b8 line  375: 8b140261                 add x1, x19, x20
+  0x4005bc line  376: 39400022                 ldrb w2, [x1]
+  0x4005c0 line  377: 7101745f                 cmp w2, #0x5d
+  0x4005c4 line  378: 54000200                 b.eq #0x400604
+  0x4005c8 line  379: 97ffffa0                 bl #0x400448
+  0x4005cc line  380: b40002c0                 cbz x0, #0x400624
+  0x4005d0 line  381: 97fffed6                 bl #0x400128
+  0x4005d4 line  382: eb15029f                 cmp x20, x21
+  0x4005d8 line  383: 54000220                 b.eq #0x40061c
+  0x4005dc line  384: 8b140261                 add x1, x19, x20
+  0x4005e0 line  385: 39400022                 ldrb w2, [x1]
+  0x4005e4 line  386: 7100b05f                 cmp w2, #0x2c
+  0x4005e8 line  387: 54000080                 b.eq #0x4005f8
+  0x4005ec line  388: 7101745f                 cmp w2, #0x5d
+  0x4005f0 line  389: 540000a0                 b.eq #0x400604
+  0x4005f4 line  390: 14000007                 b #0x400610
+  0x4005f8 line  391: 91000694                 add x20, x20, #1
+  0x4005fc line  392: 97fffecb                 bl #0x400128
+  0x400600 line  393: 17fffff2                 b #0x4005c8
+  0x400604 line  394: 91000694                 add x20, x20, #1
+  0x400608 line  395: d2800020                 mov x0, #1
+  0x40060c line  396: 14000006                 b #0x400624
+  0x400610 line  397: aa1403f6                 mov x22, x20
+  0x400614 line  398: d2800000                 mov x0, #0
+  0x400618 line  399: 14000003                 b #0x400624
+  0x40061c line  400: aa1503f6                 mov x22, x21
+  0x400620 line  401: d2800000                 mov x0, #0
+  0x400624 line  402: f94003fe                 ldr x30, [sp]
+  0x400628 line  403: 910043ff                 add sp, sp, #0x10
+  0x40062c line  404: d65f03c0                 ret
+</failure>
+Write a corrected, complete version. Same output format; output only the program text.

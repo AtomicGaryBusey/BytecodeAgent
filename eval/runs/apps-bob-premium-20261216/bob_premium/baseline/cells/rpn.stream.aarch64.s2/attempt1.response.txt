@@ -1,0 +1,458 @@
+```asm
+.globl _start
+
+.section .rodata
+error_msg:
+    .ascii "error\n"
+error_msg_len = . - error_msg
+
+.bss
+.align 4
+input_buf:
+    .zero 65536
+.align 4
+stack_buf:
+    .zero 800   // up to 100 int64 values (100*8=800)
+.align 4
+out_buf:
+    .zero 32    // enough for int64 decimal + newline
+
+.text
+
+// ============================================================
+// _start
+// ============================================================
+_start:
+    // Read all input into input_buf
+    adrp    x19, input_buf
+    add     x19, x19, :lo12:input_buf
+    mov     x20, #0          // total bytes read
+
+read_loop:
+    mov     x8, #63          // sys_read
+    mov     x0, #0           // fd=stdin
+    add     x1, x19, x20     // buf pointer
+    mov     x2, #65536
+    sub     x2, x2, x20      // remaining space
+    svc     #0
+    cbz     x0, read_done
+    add     x20, x20, x0
+    cmp     x20, #65536
+    blt     read_loop
+
+read_done:
+    // x19 = input_buf base, x20 = total length
+    // Process line by line
+    mov     x21, #0          // current position in input
+
+process_lines:
+    cmp     x21, x20
+    bge     all_done
+
+    // Find end of line (newline or end of input)
+    mov     x22, x21         // line start
+find_eol:
+    cmp     x21, x20
+    bge     eol_found
+    add     x0, x19, x21
+    ldrb    w1, [x0]
+    cmp     w1, #0x0A
+    beq     eol_found
+    add     x21, x21, #1
+    b       find_eol
+
+eol_found:
+    // line is input_buf[x22 .. x21-1]
+    // if x21 == x20 and no newline, still process line
+    // if x21 == x22 and we hit newline, empty line -> error
+    // Check if this is empty remainder after final newline:
+    // If we got here via newline (x21 < x20 or we hit newline):
+    //   - if x21 == x22 it's empty line
+    // If we got here via end-of-input (x21 == x20 and no newline at x21):
+    //   - if x21 == x22 it's empty remainder, skip
+
+    cmp     x21, x20
+    blt     1f
+    // end of input reached
+    cmp     x21, x22
+    beq     all_done         // empty remainder after final newline
+1:
+    // evaluate line [x22, x21)
+    // save registers
+    stp     x19, x20, [sp, #-48]!
+    stp     x21, x22, [sp, #16]
+    str     x30, [sp, #32]
+
+    // x22 = line start offset, x21 = line end offset
+    // compute actual pointers
+    add     x0, x19, x22     // line ptr
+    sub     x1, x21, x22     // line length
+    bl      eval_line
+
+    ldr     x30, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp, #48]!
+
+    // advance past newline if we stopped at one
+    cmp     x21, x20
+    bge     process_lines
+    add     x21, x21, #1     // skip the newline
+    b       process_lines
+
+all_done:
+    mov     x8, #93
+    mov     x0, #0
+    svc     #0
+
+// ============================================================
+// eval_line(x0=line_ptr, x1=line_len)
+// ============================================================
+eval_line:
+    stp     x29, x30, [sp, #-80]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    str     x25, [sp, #64]
+
+    mov     x19, x0          // line_ptr
+    mov     x20, x1          // line_len
+    mov     x21, #0          // position
+    mov     x22, #0          // stack depth (count of int64s)
+
+    // stack_buf is our RPN stack
+    adrp    x23, stack_buf
+    add     x23, x23, :lo12:stack_buf
+
+token_loop:
+    // skip spaces/tabs
+skip_sep:
+    cmp     x21, x20
+    bge     end_tokens
+    add     x0, x19, x21
+    ldrb    w1, [x0]
+    cmp     w1, #0x20
+    beq     1f
+    cmp     w1, #0x09
+    beq     1f
+    b       got_token_start
+1:
+    add     x21, x21, #1
+    b       skip_sep
+
+end_tokens:
+    // check stack has exactly 1 value
+    cmp     x22, #1
+    bne     line_error
+    // pop top value
+    sub     x22, x22, #1
+    ldr     x0, [x23, x22, lsl #3]
+    // print decimal
+    bl      print_int64
+    b       eval_line_done
+
+got_token_start:
+    // find token end
+    mov     x24, x21         // token start
+find_tok_end:
+    cmp     x21, x20
+    bge     tok_end_found
+    add     x0, x19, x21
+    ldrb    w1, [x0]
+    cmp     w1, #0x20
+    beq     tok_end_found
+    cmp     w1, #0x09
+    beq     tok_end_found
+    add     x21, x21, #1
+    b       find_tok_end
+
+tok_end_found:
+    // token is line[x24..x21)
+    sub     x25, x21, x24    // token length
+    add     x0, x19, x24     // token ptr
+    mov     x1, x25          // token len
+
+    // Check if operator (single char)
+    cmp     x1, #1
+    bne     not_single_char
+
+    ldrb    w2, [x0]
+    cmp     w2, #'+'
+    beq     op_add
+    cmp     w2, #'-'
+    beq     op_sub_or_neg    // need to check if it's lone '-'
+    cmp     w2, #'*'
+    beq     op_mul
+    cmp     w2, #'/'
+    beq     op_div
+    cmp     w2, #'%'
+    beq     op_mod
+    b       try_parse_int
+
+not_single_char:
+    b       try_parse_int
+
+op_sub_or_neg:
+    // lone '-' is subtraction operator
+    b       op_sub
+
+op_add:
+    cmp     x22, #2
+    blt     line_error
+    sub     x22, x22, #1
+    ldr     x1, [x23, x22, lsl #3]      // b = top
+    sub     x22, x22, #1
+    ldr     x0, [x23, x22, lsl #3]      // a
+    add     x0, x0, x1
+    str     x0, [x23, x22, lsl #3]
+    add     x22, x22, #1
+    b       token_loop
+
+op_sub:
+    cmp     x22, #2
+    blt     line_error
+    sub     x22, x22, #1
+    ldr     x1, [x23, x22, lsl #3]      // b
+    sub     x22, x22, #1
+    ldr     x0, [x23, x22, lsl #3]      // a
+    sub     x0, x0, x1
+    str     x0, [x23, x22, lsl #3]
+    add     x22, x22, #1
+    b       token_loop
+
+op_mul:
+    cmp     x22, #2
+    blt     line_error
+    sub     x22, x22, #1
+    ldr     x1, [x23, x22, lsl #3]      // b
+    sub     x22, x22, #1
+    ldr     x0, [x23, x22, lsl #3]      // a
+    mul     x0, x0, x1
+    str     x0, [x23, x22, lsl #3]
+    add     x22, x22, #1
+    b       token_loop
+
+op_div:
+    cmp     x22, #2
+    blt     line_error
+    sub     x22, x22, #1
+    ldr     x1, [x23, x22, lsl #3]      // b
+    cbz     x1, line_error               // div by zero
+    sub     x22, x22, #1
+    ldr     x0, [x23, x22, lsl #3]      // a
+    // check overflow: a=INT64_MIN, b=-1
+    mov     x2, #1
+    neg     x2, x2
+    cmp     x1, x2
+    bne     2f
+    mov     x2, #1
+    ror     x2, x2, #1       // 0x8000000000000000 = INT64_MIN
+    cmp     x0, x2
+    beq     line_error
+2:
+    sdiv    x0, x0, x1
+    str     x0, [x23, x22, lsl #3]
+    add     x22, x22, #1
+    b       token_loop
+
+op_mod:
+    cmp     x22, #2
+    blt     line_error
+    sub     x22, x22, #1
+    ldr     x1, [x23, x22, lsl #3]      // b
+    cbz     x1, line_error
+    sub     x22, x22, #1
+    ldr     x0, [x23, x22, lsl #3]      // a
+    // check overflow
+    mov     x2, #1
+    neg     x2, x2
+    cmp     x1, x2
+    bne     3f
+    mov     x2, #1
+    ror     x2, x2, #1
+    cmp     x0, x2
+    beq     line_error
+3:
+    sdiv    x2, x0, x1
+    msub    x0, x2, x1, x0  // a - (a/b)*b
+    str     x0, [x23, x22, lsl #3]
+    add     x22, x22, #1
+    b       token_loop
+
+try_parse_int:
+    // x0 = token ptr, x1 = token len (x25)
+    // parse signed decimal integer, 1-18 digits (optional leading -)
+    // returns value in x2, sets x3=1 on success, x3=0 on fail
+    bl      parse_int
+    cbz     x3, line_error
+    // push onto stack
+    // stack_buf can hold up to 100 entries; no overflow check needed per spec
+    str     x2, [x23, x22, lsl #3]
+    add     x22, x22, #1
+    b       token_loop
+
+line_error:
+    // print "error\n"
+    mov     x8, #64
+    mov     x0, #1
+    adrp    x1, error_msg
+    add     x1, x1, :lo12:error_msg
+    mov     x2, #6
+    svc     #0
+
+eval_line_done:
+    ldr     x25, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+
+// ============================================================
+// parse_int(x0=ptr, x1=len) -> x2=value, x3=1 success/0 fail
+// Parses optional '-' followed by 1..18 decimal digits
+// ============================================================
+parse_int:
+    stp     x29, x30, [sp, #-48]!
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+
+    mov     x19, x0          // ptr
+    mov     x20, x1          // len
+    mov     x21, #0          // pos
+    mov     x22, #0          // negative flag
+
+    cbz     x20, parse_fail
+
+    // check for '-'
+    ldrb    w0, [x19]
+    cmp     w0, #'-'
+    bne     no_minus
+    mov     x22, #1
+    add     x21, x21, #1
+    // if only '-', it's the subtraction operator not an int
+    // but we only call parse_int for multi-char tokens or single non-operator
+    // A lone '-' is handled before this call; still check
+    cmp     x21, x20
+    bge     parse_fail       // lone '-'
+
+no_minus:
+    // remaining length
+    sub     x0, x20, x21     // digit count
+    cbz     x0, parse_fail
+    cmp     x0, #19
+    bge     parse_fail       // 19+ digits invalid
+
+    mov     x2, #0           // accumulator
+digit_loop:
+    cmp     x21, x20
+    bge     parse_digit_done
+    add     x0, x19, x21
+    ldrb    w0, [x0]
+    sub     w0, w0, #'0'
+    cmp     w0, #9
+    bhi     parse_fail       // not a digit
+    // acc = acc*10 + digit
+    mov     x3, #10
+    mul     x2, x2, x3
+    uxtb    x0, w0
+    add     x2, x2, x0
+    add     x21, x21, #1
+    b       digit_loop
+
+parse_digit_done:
+    // apply sign
+    cbz     x22, parse_ok
+    neg     x2, x2
+
+parse_ok:
+    mov     x3, #1
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #48
+    ret
+
+parse_fail:
+    mov     x3, #0
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #48
+    ret
+
+// ============================================================
+// print_int64(x0 = signed 64-bit integer)
+// prints decimal followed by newline to stdout
+// ============================================================
+print_int64:
+    stp     x29, x30, [sp, #-32]!
+    stp     x19, x20, [sp, #16]
+
+    adrp    x19, out_buf
+    add     x19, x19, :lo12:out_buf
+
+    mov     x20, #31         // position in buf (write backwards)
+    // put newline at end
+    mov     w2, #0x0A
+    strb    w2, [x19, #30]
+    mov     x20, #30         // next pos
+
+    // handle INT64_MIN specially: -9223372036854775808
+    // which cannot be negated
+    mov     x1, #1
+    ror     x1, x1, #1       // 0x8000000000000000
+    cmp     x0, x1
+    bne     not_min
+
+    // write "8085774586302733228" ... easier: just hardcode the string
+    // INT64_MIN = -9223372036854775808
+    // write digits in reverse
+    // digits: 8,0,8,5,7,7,4,5,8,6,3,0,2,7,3,3,2,2,9
+    // actually let's just do it properly with unsigned arithmetic
+    // use x1 as unsigned magnitude = 9223372036854775808
+    mov     x1, #1
+    ror     x1, x1, #1       // 2^63
+    mov     x0, x1
+    mov     x2, #1           // negative
+    b       do_digits
+
+not_min:
+    // check sign
+    mov     x2, #0
+    tst     x0, x0
+    bge     1f
+    neg     x0, x0
+    mov     x2, #1
+1:
+
+do_digits:
+    // x0 = unsigned magnitude, x2 = negative flag, x20 = buf write pos
+    // write digits right to left
+    mov     x3, #10
+digit_print_loop:
+    sub     x20, x20, #1
+    udiv    x4, x0, x3
+    msub    x5, x4, x3, x0  // remainder
+    add     w5, w5, #'0'
+    strb    w5, [x19, x20]
+    mov     x0, x4
+    cbnz    x0, digit_print_loop
+
+    // write '-' if negative
+    cbz     x2, no_neg_sign
+    sub     x20, x20, #1
+    mov     w5, #'-'
+    strb    w5, [x19, x20]
+no_neg_sign:
+
+    // write from x19+x20 for (31-x20) bytes
+    mov     x8, #64
+    mov     x0, #1
+    add     x1, x19, x20
+    mov     x2, #31
+    sub     x2, x2, x20
+    svc     #0
+
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+```

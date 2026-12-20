@@ -1,0 +1,448 @@
+```asm
+.globl _start
+
+.section .rodata
+error_msg:
+    .ascii "error\n"
+error_msg_len = . - error_msg
+
+.bss
+.align 4
+input_buf:
+    .zero 65536
+input_len:
+    .zero 8
+// stack: up to 1000 tokens, each 8 bytes
+rpn_stack:
+    .zero 8008
+// output buffer
+out_buf:
+    .zero 64
+
+.text
+
+// -------------------------------------------------------
+// _start
+// -------------------------------------------------------
+_start:
+    // Read all input into input_buf
+    adrp    x19, input_buf
+    add     x19, x19, :lo12:input_buf
+    mov     x20, #0        // bytes read so far
+
+read_loop:
+    mov     x8, #63        // read
+    mov     x0, #0         // fd=stdin
+    add     x1, x19, x20   // buf + offset
+    mov     x2, #65536
+    sub     x2, x2, x20    // remaining space
+    svc     #0
+    cbz     x0, read_done
+    add     x20, x20, x0
+    cmp     x20, #65536
+    blt     read_loop
+
+read_done:
+    // x19 = input_buf, x20 = total bytes
+    // Store input_len
+    adrp    x0, input_len
+    add     x0, x0, :lo12:input_len
+    str     x20, [x0]
+
+    // Process lines
+    // x21 = current position in input_buf
+    // x22 = end pointer
+    mov     x21, x19
+    add     x22, x19, x20
+
+process_lines:
+    cmp     x21, x22
+    bge     all_done
+
+    // Find end of line (newline or end of input)
+    mov     x23, x21   // line start
+    // scan for newline
+scan_line:
+    cmp     x21, x22
+    bge     line_found   // end of input = end of line
+    ldrb    w0, [x21]
+    cmp     w0, #0x0A
+    beq     line_end_found
+    add     x21, x21, #1
+    b       scan_line
+
+line_end_found:
+    // x21 points at newline
+    mov     x24, x21   // line_end (exclusive, points at '\n')
+    add     x21, x21, #1  // advance past newline
+    b       eval_line
+
+line_found:
+    // end of input without newline
+    // check if there are any bytes (non-empty remainder)
+    cmp     x23, x22
+    beq     all_done   // empty remainder, no line
+    mov     x24, x22   // line_end = end of input
+    mov     x21, x22   // done after this
+
+eval_line:
+    // Evaluate line from x23 to x24
+    // x23 = line start, x24 = line end
+    // Use rpn_stack
+    adrp    x25, rpn_stack
+    add     x25, x25, :lo12:rpn_stack
+    mov     x26, #0    // stack depth
+
+    mov     x27, x23   // current token pointer
+
+next_token:
+    // Skip separators (space 0x20, tab 0x09)
+    cmp     x27, x24
+    bge     end_of_tokens
+
+skip_sep:
+    cmp     x27, x24
+    bge     end_of_tokens
+    ldrb    w0, [x27]
+    cmp     w0, #0x20
+    beq     skip_sep_adv
+    cmp     w0, #0x09
+    beq     skip_sep_adv
+    b       parse_token
+skip_sep_adv:
+    add     x27, x27, #1
+    b       skip_sep
+
+parse_token:
+    // Find token end
+    mov     x28, x27   // token start
+find_token_end:
+    cmp     x27, x24
+    bge     token_end_found
+    ldrb    w0, [x27]
+    cmp     w0, #0x20
+    beq     token_end_found
+    cmp     w0, #0x09
+    beq     token_end_found
+    add     x27, x27, #1
+    b       find_token_end
+token_end_found:
+    // token: [x28, x27)
+    sub     x0, x27, x28   // token length
+    cbz     x0, next_token // empty token (shouldn't happen)
+
+    // Check if single char operator
+    cmp     x0, #1
+    bne     check_neg_or_number
+
+    ldrb    w1, [x28]
+    // Check for operators + * / %
+    cmp     w1, #'+'
+    beq     do_op_add
+    cmp     w1, #'*'
+    beq     do_op_mul
+    cmp     w1, #'/'
+    beq     do_op_div
+    cmp     w1, #'%'
+    beq     do_op_mod
+    // '-' alone is subtraction operator
+    cmp     w1, #'-'
+    beq     do_op_sub
+    // single char that is a digit?
+    cmp     w1, #'0'
+    blt     line_error
+    cmp     w1, #'9'
+    bgt     line_error
+    // it's a single digit literal
+    b       parse_number
+
+check_neg_or_number:
+    // Could be negative number or multi-char token
+    // A number: optional '-' then 1-18 digits
+    ldrb    w1, [x28]
+    cmp     w1, #'-'
+    beq     check_neg_literal
+    // must be digit sequence (all digits)
+    // check length <= 18+... wait, up to 18 digits (no sign)
+    // length > 18 digits? invalid if length > 18
+    // but first verify all chars are digits
+    b       parse_number
+
+check_neg_literal:
+    // starts with '-', rest must be digits, length 2 to 19 (1 sign + 1-18 digits)
+    sub     x0, x27, x28   // token length
+    cmp     x0, #2         // at least '-' + 1 digit
+    blt     line_error
+    cmp     x0, #19        // '-' + 18 digits max = 19
+    bgt     line_error
+    // fall through to parse_number
+
+parse_number:
+    // Validate and parse number at [x28, x27)
+    // Returns value in x0 or jumps to line_error
+    mov     x0, x28
+    mov     x1, x27
+    bl      parse_integer
+    // x0 = parsed value, x1 = 0 success, 1 error
+    cbnz    x1, line_error
+    // push x0 onto rpn_stack
+    cmp     x26, #1000     // max stack depth
+    bge     line_error
+    str     x0, [x25, x26, lsl #3]
+    add     x26, x26, #1
+    b       next_token
+
+do_op_add:
+    cmp     x26, #2
+    blt     line_error
+    sub     x26, x26, #1
+    ldr     x1, [x25, x26, lsl #3]   // b = top
+    sub     x26, x26, #1
+    ldr     x0, [x25, x26, lsl #3]   // a
+    add     x0, x0, x1
+    str     x0, [x25, x26, lsl #3]
+    add     x26, x26, #1
+    b       next_token
+
+do_op_sub:
+    cmp     x26, #2
+    blt     line_error
+    sub     x26, x26, #1
+    ldr     x1, [x25, x26, lsl #3]   // b
+    sub     x26, x26, #1
+    ldr     x0, [x25, x26, lsl #3]   // a
+    sub     x0, x0, x1
+    str     x0, [x25, x26, lsl #3]
+    add     x26, x26, #1
+    b       next_token
+
+do_op_mul:
+    cmp     x26, #2
+    blt     line_error
+    sub     x26, x26, #1
+    ldr     x1, [x25, x26, lsl #3]   // b
+    sub     x26, x26, #1
+    ldr     x0, [x25, x26, lsl #3]   // a
+    mul     x0, x0, x1
+    str     x0, [x25, x26, lsl #3]
+    add     x26, x26, #1
+    b       next_token
+
+do_op_div:
+    cmp     x26, #2
+    blt     line_error
+    sub     x26, x26, #1
+    ldr     x1, [x25, x26, lsl #3]   // b
+    sub     x26, x26, #1
+    ldr     x0, [x25, x26, lsl #3]   // a
+    cbz     x1, line_error            // div by zero
+    // Check overflow: a == INT64_MIN and b == -1
+    mov     x2, #1
+    neg     x2, x2                    // x2 = -1 (all bits set)
+    cmp     x1, x2
+    bne     do_div_ok
+    // b == -1, check a
+    mov     x3, #1
+    movk    x3, #0, lsl #0
+    // INT64_MIN = 0x8000000000000000
+    mov     x3, #0
+    movk    x3, #0x8000, lsl #48
+    cmp     x0, x3
+    beq     line_error
+do_div_ok:
+    sdiv    x0, x0, x1
+    str     x0, [x25, x26, lsl #3]
+    add     x26, x26, #1
+    b       next_token
+
+do_op_mod:
+    cmp     x26, #2
+    blt     line_error
+    sub     x26, x26, #1
+    ldr     x1, [x25, x26, lsl #3]   // b
+    sub     x26, x26, #1
+    ldr     x0, [x25, x26, lsl #3]   // a
+    cbz     x1, line_error
+    // Check overflow
+    mov     x2, #1
+    neg     x2, x2
+    cmp     x1, x2
+    bne     do_mod_ok
+    mov     x3, #0
+    movk    x3, #0x8000, lsl #48
+    cmp     x0, x3
+    beq     line_error
+do_mod_ok:
+    sdiv    x2, x0, x1    // quotient
+    msub    x0, x2, x1, x0 // remainder = a - (a/b)*b
+    str     x0, [x25, x26, lsl #3]
+    add     x26, x26, #1
+    b       next_token
+
+end_of_tokens:
+    // Stack must have exactly 1 value
+    cmp     x26, #1
+    bne     line_error
+    // Print the value
+    ldr     x0, [x25]
+    bl      print_int64
+    b       process_lines
+
+line_error:
+    // Print "error\n"
+    mov     x8, #64        // write
+    mov     x0, #1         // stdout
+    adrp    x1, error_msg
+    add     x1, x1, :lo12:error_msg
+    mov     x2, #6
+    svc     #0
+    b       process_lines
+
+all_done:
+    mov     x8, #93
+    mov     x0, #0
+    svc     #0
+
+// -------------------------------------------------------
+// parse_integer: parse signed integer from [x0, x1)
+// Returns: x0 = value, x1 = 0 (ok) or 1 (error)
+// Clobbers: x2, x3, x4, x5
+// -------------------------------------------------------
+parse_integer:
+    // x0 = start, x1 = end
+    sub     x2, x1, x0    // length
+    cbz     x2, pi_error   // empty
+
+    mov     x4, x0         // current ptr
+    mov     x5, #0         // negative flag
+
+    // Check for leading minus
+    ldrb    w3, [x4]
+    cmp     w3, #'-'
+    bne     pi_digits
+    // negative
+    mov     x5, #1
+    add     x4, x4, #1
+    sub     x2, x2, #1
+    cbz     x2, pi_error   // just '-'
+
+pi_digits:
+    // Check digit count: 1 to 18
+    cmp     x2, #1
+    blt     pi_error
+    cmp     x2, #18
+    bgt     pi_error
+
+    // Parse digits
+    mov     x0, #0         // accumulator
+pi_loop:
+    cmp     x4, x1
+    bge     pi_done
+    ldrb    w3, [x4]
+    add     x4, x4, #1
+    cmp     w3, #'0'
+    blt     pi_error
+    cmp     w3, #'9'
+    bgt     pi_error
+    sub     w3, w3, #'0'
+    // acc = acc * 10 + digit
+    // use multiply: x0 = x0*10 + x3
+    mov     x6, #10
+    mul     x0, x0, x6
+    add     x0, x0, x3
+    b       pi_loop
+
+pi_done:
+    cbz     x5, pi_positive
+    neg     x0, x0
+pi_positive:
+    mov     x1, #0
+    ret
+
+pi_error:
+    mov     x1, #1
+    ret
+
+// -------------------------------------------------------
+// print_int64: print x0 as decimal + newline to stdout
+// Clobbers: x0-x7, x8
+// -------------------------------------------------------
+print_int64:
+    adrp    x6, out_buf
+    add     x6, x6, :lo12:out_buf
+    // x6 = output buffer
+    // We'll build string right-to-left in a local buffer
+    // out_buf has 64 bytes
+    // Start at end of buffer
+    add     x5, x6, #63
+    strb    wzr, [x5]      // null terminator (not needed but safe)
+    sub     x5, x5, #1
+    // Store newline at position 62
+    mov     w7, #0x0A
+    strb    w7, [x5]
+    sub     x5, x5, #1
+
+    mov     x1, x0         // value
+    // Handle zero specially? No, let the loop handle it
+    // Handle negative
+    mov     x4, #0         // negative flag
+    cmp     x1, #0
+    bge     pi64_pos
+    mov     x4, #1
+    neg     x1, x1
+    // Special case: INT64_MIN (neg of INT64_MIN = INT64_MIN)
+    // If x1 is still negative after neg, it was INT64_MIN
+    cmp     x1, #0
+    bge     pi64_pos
+    // x1 == INT64_MIN = 0x8000000000000000
+    // We need to handle this: use unsigned arithmetic
+    // 9223372036854775808
+    // last digit is 8
+    mov     w2, #'8'
+    strb    w2, [x5]
+    sub     x5, x5, #1
+    // x1 = 0x8000000000000000 / 10 = 0x0CCCCCCCCCCCCCCC = 922337203685477580
+    // We can do: x1 = 922337203685477580, then continue
+    mov     x1, #0xCCCC
+    movk    x1, #0xCCCC, lsl #16
+    movk    x1, #0xCCCC, lsl #32
+    movk    x1, #0x0CCC, lsl #48
+    b       pi64_loop
+
+pi64_pos:
+    cbz     x1, pi64_zero
+
+pi64_loop:
+    cbz     x1, pi64_sign
+    mov     x2, #10
+    udiv    x3, x1, x2    // quotient
+    msub    x2, x3, x2, x1 // remainder = x1 - q*10
+    add     w2, w2, #'0'
+    strb    w2, [x5]
+    sub     x5, x5, #1
+    mov     x1, x3
+    b       pi64_loop
+
+pi64_zero:
+    mov     w2, #'0'
+    strb    w2, [x5]
+    sub     x5, x5, #1
+    b       pi64_sign
+
+pi64_sign:
+    cbz     x4, pi64_write
+    mov     w2, #'-'
+    strb    w2, [x5]
+    sub     x5, x5, #1
+
+pi64_write:
+    add     x5, x5, #1   // point to first char
+    // length = (x6 + 63) - x5 + 1  ... newline is at x6+62
+    add     x2, x6, #63   // points at byte after newline
+    sub     x2, x2, x5    // length including newline
+    mov     x8, #64
+    mov     x0, #1
+    mov     x1, x5
+    svc     #0
+    ret
+```

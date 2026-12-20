@@ -1,0 +1,282 @@
+I'll analyze the specification carefully before implementing.
+
+Key points:
+- n×n matrix, n in [1,6], k in [0,64]
+- Wrapping 64-bit arithmetic
+- `out` and `tmp` must be zeroed on return (both start as garbage, must end as 0 after storing result... wait, re-reading: "on return every one of those 2*n*n elements must be 0")
+- Wait, `out` must also be 0 on return? That can't be right for the result. Let me re-read.
+
+"on return every one of those 2*n*n elements must be 0 (the whole of out and tmp is checked; both start out as garbage)"
+
+Hmm, that says both `out` AND `tmp` must be 0 on return. But then where is the result? Let me re-read more carefully.
+
+"Compute the matrix power a^k into out (n*n elements, row-major) and return 0. ... but on return every one of those 2*n*n elements must be 0"
+
+The "2*n*n elements" refers to `tmp` only - "tmp points to 2*n*n elements of scratch space... but on return every one of those 2*n*n elements must be 0". So only `tmp`'s 2*n*n elements must be zeroed. `out` holds the result.
+
+Strategy: square-and-multiply. Use `tmp[0..n*n-1]` as base copy, `tmp[n*n..2*n*n-1]` as product buffer. Must zero tmp before returning.
+
+I'll implement this with loops unrolled via actual loop instructions. Since n≤6 and no calls allowed, I need to implement matrix multiply inline. This is complex - I'll use a loop-based approach with the stack for intermediate values.
+
+Let me think about the register layout and stack frame carefully, then implement.
+<br>
+
+```
+mat_pow:
+    # Prologue: save callee-saved registers, build frame
+    # Entry: rdi=a, rsi=n, rdx=k, rcx=out, r8=tmp
+    push    rbp
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 56
+    # rsp now 16-byte aligned (was 8 mod 16 at entry, pushed 6*8+56=104 bytes total, 104 mod 16=8, so rsp is now 16-byte aligned... wait:
+    # at entry rsp is 8 mod 16. After 6 pushes: 6*8=48, rsp is (8+48) mod 16 = 56 mod 16 = 8 mod 16. sub rsp,56: rsp is (8+56) mod 16 = 64 mod 16 = 0. Good.
+    # Stack layout (from rsp):
+    #   [rsp+0]  : local var: n (int64)
+    #   [rsp+8]  : local var: k (int64)
+    #   [rsp+16] : local var: a pointer
+    #   [rsp+24] : local var: out pointer
+    #   [rsp+32] : local var: tmp pointer (base = tmp, prod = tmp+n*n*8)
+    #   [rsp+40] : local var: n*n (count)
+    #   [rsp+48] : (padding, keeps alignment)
+    mov     qword ptr [rsp+0], rsi      # save n
+    mov     qword ptr [rsp+8], rdx      # save k
+    mov     qword ptr [rsp+16], rdi     # save a
+    mov     qword ptr [rsp+24], rcx     # save out
+    mov     qword ptr [rsp+32], r8      # save tmp
+    # compute n*n
+    imul    rsi, rsi
+    mov     qword ptr [rsp+40], rsi     # save n*n
+
+    # Initialize out = identity matrix
+    # out[i*n+j] = (i==j) ? 1 : 0
+    # We need to zero out first, then set diagonal
+    # Zero out: n*n elements
+    mov     rcx, qword ptr [rsp+24]     # out
+    mov     r9, qword ptr [rsp+40]      # n*n
+    xor     eax, eax
+.Lzero_out:
+    mov     qword ptr [rcx], 0
+    add     rcx, 8
+    dec     r9
+    jnz     .Lzero_out
+    # Set diagonal: out[i*n+i] = 1, for i in [0, n)
+    mov     rcx, qword ptr [rsp+24]     # out
+    mov     r9, qword ptr [rsp+0]       # n
+    xor     r10, r10                    # i = 0
+    mov     r11, qword ptr [rsp+0]      # n (stride)
+.Lset_diag:
+    cmp     r10, r9
+    jge     .Lset_diag_done
+    # out[i*n+i] = 1: offset = i*n+i = i*(n+1)
+    # r10 = i, r11 = n
+    mov     rax, r10
+    imul    rax, r11
+    add     rax, r10                    # rax = i*(n+1)
+    lea     rbx, [rcx + rax*8]
+    mov     qword ptr [rbx], 1
+    inc     r10
+    jmp     .Lset_diag
+.Lset_diag_done:
+
+    # Copy a into tmp[0..n*n-1] (base matrix)
+    mov     rdi, qword ptr [rsp+16]     # a
+    mov     rsi, qword ptr [rsp+32]     # tmp (base slot)
+    mov     r9, qword ptr [rsp+40]      # n*n
+.Lcopy_a:
+    mov     rax, qword ptr [rdi]
+    mov     qword ptr [rsi], rax
+    add     rdi, 8
+    add     rsi, 8
+    dec     r9
+    jnz     .Lcopy_a
+
+    # Zero tmp[n*n..2*n*n-1] (prod slot)
+    mov     rsi, qword ptr [rsp+32]     # tmp
+    mov     r9, qword ptr [rsp+40]      # n*n
+    lea     rsi, [rsi + r9*8]           # tmp + n*n*8
+.Lzero_prod:
+    mov     qword ptr [rsi], 0
+    add     rsi, 8
+    dec     r9
+    jnz     .Lzero_prod
+
+    # Square-and-multiply loop
+    # r12 = k (bit index from 0)
+    mov     r12, qword ptr [rsp+8]      # k
+    cmp     r12, 0
+    je      .Ldone_loop
+
+.Lbit_loop:
+    # test bit 0 of r12
+    test    r12, 1
+    jz      .Lno_multiply
+
+    # out = out * base  (store in prod slot, then copy back to out)
+    # prod = out * base
+    # Pointers: out=qword[rsp+24], base=qword[rsp+32], prod=base+n*n*8
+    # We'll zero prod first, then compute
+    mov     rdi, qword ptr [rsp+32]     # base = tmp
+    mov     r9, qword ptr [rsp+40]      # n*n
+    lea     r13, [rdi + r9*8]           # prod = tmp + n*n*8
+    # Zero prod
+    mov     rcx, r9
+.Lzero_prod2:
+    mov     qword ptr [r13 + rcx*8 - 8], 0
+    dec     rcx
+    jnz     .Lzero_prod2
+
+    # Compute prod = out * base
+    # prod[i*n+j] = sum_t out[i*n+t] * base[t*n+j]
+    mov     r14, qword ptr [rsp+0]      # n
+    mov     r15, qword ptr [rsp+24]     # out
+    # i loop
+    xor     rbx, rbx                    # i = 0
+.Lmul1_i:
+    cmp     rbx, r14
+    jge     .Lmul1_i_done
+    # j loop
+    xor     rbp, rbp                    # j = 0
+.Lmul1_j:
+    cmp     rbp, r14
+    jge     .Lmul1_j_done
+    # t loop: accumulate into prod[i*n+j]
+    xor     rcx, rcx                    # accumulator = 0
+    xor     r11, r11                    # t = 0
+.Lmul1_t:
+    cmp     r11, r14
+    jge     .Lmul1_t_done
+    # out[i*n+t]: r15 + (rbx*r14 + r11)*8
+    mov     rax, rbx
+    imul    rax, r14
+    add     rax, r11
+    mov     rax, qword ptr [r15 + rax*8]       # out[i*n+t]
+    # base[t*n+j]: rdi + (r11*r14 + rbp)*8
+    mov     r10, r11
+    imul    r10, r14
+    add     r10, rbp
+    mov     r10, qword ptr [rdi + r10*8]        # base[t*n+j]
+    imul    rax, r10
+    add     rcx, rax
+    inc     r11
+    jmp     .Lmul1_t
+.Lmul1_t_done:
+    # prod[i*n+j] += rcx (already zeroed, so just store)
+    mov     rax, rbx
+    imul    rax, r14
+    add     rax, rbp
+    mov     qword ptr [r13 + rax*8], rcx
+    inc     rbp
+    jmp     .Lmul1_j
+.Lmul1_j_done:
+    inc     rbx
+    jmp     .Lmul1_i
+.Lmul1_i_done:
+    # Copy prod back to out
+    mov     rdi, qword ptr [rsp+24]     # out
+    mov     r9, qword ptr [rsp+40]      # n*n
+    xor     rcx, rcx
+.Lcopy_prod_to_out:
+    mov     rax, qword ptr [r13 + rcx*8]
+    mov     qword ptr [rdi + rcx*8], rax
+    inc     rcx
+    cmp     rcx, r9
+    jl      .Lcopy_prod_to_out
+    # Zero prod slot after copying
+    xor     rcx, rcx
+.Lzero_prod3:
+    mov     qword ptr [r13 + rcx*8], 0
+    inc     rcx
+    cmp     rcx, r9
+    jl      .Lzero_prod3
+
+.Lno_multiply:
+    shr     r12, 1
+    jz      .Ldone_loop
+
+    # base = base * base  (compute in prod slot, then copy back to base)
+    mov     rdi, qword ptr [rsp+32]     # base = tmp
+    mov     r9, qword ptr [rsp+40]      # n*n
+    lea     r13, [rdi + r9*8]           # prod = tmp + n*n*8
+    # Zero prod
+    mov     rcx, r9
+.Lzero_prod4:
+    mov     qword ptr [r13 + rcx*8 - 8], 0
+    dec     rcx
+    jnz     .Lzero_prod4
+
+    # Compute prod = base * base
+    mov     r14, qword ptr [rsp+0]      # n
+    xor     rbx, rbx                    # i = 0
+.Lmul2_i:
+    cmp     rbx, r14
+    jge     .Lmul2_i_done
+    xor     rbp, rbp                    # j = 0
+.Lmul2_j:
+    cmp     rbp, r14
+    jge     .Lmul2_j_done
+    xor     rcx, rcx                    # accumulator = 0
+    xor     r11, r11                    # t = 0
+.Lmul2_t:
+    cmp     r11, r14
+    jge     .Lmul2_t_done
+    mov     rax, rbx
+    imul    rax, r14
+    add     rax, r11
+    mov     rax, qword ptr [rdi + rax*8]        # base[i*n+t]
+    mov     r10, r11
+    imul    r10, r14
+    add     r10, rbp
+    mov     r10, qword ptr [rdi + r10*8]        # base[t*n+j]
+    imul    rax, r10
+    add     rcx, rax
+    inc     r11
+    jmp     .Lmul2_t
+.Lmul2_t_done:
+    mov     rax, rbx
+    imul    rax, r14
+    add     rax, rbp
+    mov     qword ptr [r13 + rax*8], rcx
+    inc     rbp
+    jmp     .Lmul2_j
+.Lmul2_j_done:
+    inc     rbx
+    jmp     .Lmul2_i
+.Lmul2_i_done:
+    # Copy prod back to base, zeroing prod
+    mov     r9, qword ptr [rsp+40]      # n*n
+    xor     rcx, rcx
+.Lcopy_prod_to_base:
+    mov     rax, qword ptr [r13 + rcx*8]
+    mov     qword ptr [rdi + rcx*8], rax
+    mov     qword ptr [r13 + rcx*8], 0
+    inc     rcx
+    cmp     rcx, r9
+    jl      .Lcopy_prod_to_base
+
+    jmp     .Lbit_loop
+
+.Ldone_loop:
+    # Zero tmp (base slot: n*n elements, prod slot already 0)
+    mov     rdi, qword ptr [rsp+32]     # tmp
+    mov     r9, qword ptr [rsp+40]      # n*n
+    xor     rcx, rcx
+.Lzero_tmp_final:
+    mov     qword ptr [rdi + rcx*8], 0
+    inc     rcx
+    cmp     rcx, r9
+    jl      .Lzero_tmp_final
+
+    xor     eax, eax
+    add     rsp, 56
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    pop     rbp
+    ret
+```

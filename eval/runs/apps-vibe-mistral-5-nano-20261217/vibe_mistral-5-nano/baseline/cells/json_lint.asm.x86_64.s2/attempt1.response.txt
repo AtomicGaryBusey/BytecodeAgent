@@ -1,0 +1,483 @@
+.globl _start
+
+.text
+.equ S_VALUE, 0
+.equ S_AFTER_VALUE, 1
+.equ S_ARR_FIRST, 2
+.equ S_OBJ_FIRST, 3
+.equ S_OBJ_KEY, 4
+.equ S_OBJ_COLON, 5
+.equ SYS_read, 0
+.equ SYS_write, 1
+.equ SYS_exit, 60
+
+_start:
+    lea r14, [rip + buffer]      # r14 = input buffer base
+    lea rbp, [rip + stack]       # rbp = container stack base
+    xor r13d, r13d               # r13 = bytes read so far
+read_loop:
+    mov eax, SYS_read
+    xor edi, edi                 # fd 0
+    lea rsi, [r14 + r13]
+    mov edx, 65536
+    sub rdx, r13                 # count = 65536 - total
+    syscall
+    test rax, rax
+    jle read_done
+    add r13, rax
+    cmp r13, 65536
+    jb read_loop
+read_done:
+    xor r12d, r12d               # r12 = current position
+    mov ebx, S_VALUE             # parser state
+    xor r15d, r15d               # r15 = container stack depth
+parse_loop:
+    cmp ebx, S_VALUE
+    je do_value
+    cmp ebx, S_AFTER_VALUE
+    je do_after_value
+    cmp ebx, S_ARR_FIRST
+    je do_arr_first
+    cmp ebx, S_OBJ_FIRST
+    je do_obj_first
+    cmp ebx, S_OBJ_KEY
+    je do_obj_key
+    jmp do_obj_colon
+
+# advance r12 past whitespace (0x20, 0x09, 0x0A, 0x0D)
+skip_ws:
+sw_loop:
+    cmp r12, r13
+    jae sw_done
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x20
+    je sw_next
+    cmp al, 0x09
+    je sw_next
+    cmp al, 0x0A
+    je sw_next
+    cmp al, 0x0D
+    jne sw_done
+sw_next:
+    inc r12
+    jmp sw_loop
+sw_done:
+    ret
+
+# parse a string; r12 must point at the opening quote.
+# success: returns with r12 just past the closing quote; error: jumps to error_at
+parse_string:
+    inc r12
+ps_loop:
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x22                 # "
+    je ps_end
+    cmp al, 0x5C                 # backslash
+    je ps_escape
+    cmp al, 0x20
+    jb error_at                  # control byte inside string
+    inc r12
+    jmp ps_loop
+ps_end:
+    inc r12
+    ret
+ps_escape:
+    inc r12
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x22
+    je ps_esc_ok
+    cmp al, 0x5C
+    je ps_esc_ok
+    cmp al, 0x2F                 # /
+    je ps_esc_ok
+    cmp al, 0x62                 # b
+    je ps_esc_ok
+    cmp al, 0x66                 # f
+    je ps_esc_ok
+    cmp al, 0x6E                 # n
+    je ps_esc_ok
+    cmp al, 0x72                 # r
+    je ps_esc_ok
+    cmp al, 0x74                 # t
+    je ps_esc_ok
+    cmp al, 0x75                 # u
+    je ps_unicode
+    jmp error_at
+ps_esc_ok:
+    inc r12
+    jmp ps_loop
+ps_unicode:
+    inc r12
+    mov ecx, 4
+ps_u_loop:
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x30                 # 0
+    jb error_at
+    cmp al, 0x39                 # 9
+    jbe ps_u_ok
+    cmp al, 0x41                 # A
+    jb error_at
+    cmp al, 0x46                 # F
+    jbe ps_u_ok
+    cmp al, 0x61                 # a
+    jb error_at
+    cmp al, 0x66                 # f
+    jbe ps_u_ok
+    jmp error_at
+ps_u_ok:
+    inc r12
+    dec ecx
+    jnz ps_u_loop
+    jmp ps_loop
+
+# match a literal: rdx -> literal bytes, rcx = length, r12 at first char
+match_literal:
+ml_loop:
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, byte ptr [rdx]
+    jne error_at
+    inc r12
+    inc rdx
+    dec rcx
+    jnz ml_loop
+    ret
+
+# state S_VALUE: expect a value
+do_value:
+    call skip_ws
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x7B                 # {
+    je v_object
+    cmp al, 0x5B                 # [
+    je v_array
+    cmp al, 0x22                 # "
+    je v_string
+    cmp al, 0x74                 # t
+    je v_true
+    cmp al, 0x66                 # f
+    je v_false
+    cmp al, 0x6E                 # n
+    je v_null
+    cmp al, 0x2D                 # -
+    je v_number
+    cmp al, 0x30                 # 0
+    jb error_at
+    cmp al, 0x39                 # 9
+    jbe v_number
+    jmp error_at
+
+v_object:
+    inc r12
+    mov byte ptr [rbp + r15], 1  # object frame
+    inc r15
+    mov ebx, S_OBJ_FIRST
+    jmp parse_loop
+
+v_array:
+    inc r12
+    mov byte ptr [rbp + r15], 0  # array frame
+    inc r15
+    mov ebx, S_ARR_FIRST
+    jmp parse_loop
+
+v_string:
+    call parse_string
+    mov ebx, S_AFTER_VALUE
+    jmp parse_loop
+
+v_true:
+    lea rdx, [rip + lit_true]
+    mov ecx, 4
+    call match_literal
+    mov ebx, S_AFTER_VALUE
+    jmp parse_loop
+
+v_false:
+    lea rdx, [rip + lit_false]
+    mov ecx, 5
+    call match_literal
+    mov ebx, S_AFTER_VALUE
+    jmp parse_loop
+
+v_null:
+    lea rdx, [rip + lit_null]
+    mov ecx, 4
+    call match_literal
+    mov ebx, S_AFTER_VALUE
+    jmp parse_loop
+
+v_number:
+    cmp al, 0x2D                 # -
+    jne num_int
+    inc r12
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x30
+    jb error_at
+    cmp al, 0x39
+    ja error_at
+    jmp num_int
+num_int:
+    cmp al, 0x30                 # 0
+    jne num_nonzero
+    inc r12                      # consume leading 0
+    cmp r12, r13
+    jae num_frac
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x30
+    jb num_frac
+    cmp al, 0x39
+    jbe error_at                 # digit after leading 0
+    jmp num_frac
+num_nonzero:
+    inc r12                      # consume first digit 1-9
+num_digits:
+    cmp r12, r13
+    jae num_frac
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x30
+    jb num_frac
+    cmp al, 0x39
+    jbe num_adv
+    jmp num_frac
+num_adv:
+    inc r12
+    jmp num_digits
+num_frac:
+    cmp r12, r13
+    jae num_done
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x2E                 # .
+    jne num_exp
+    inc r12
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x30
+    jb error_at
+    cmp al, 0x39
+    ja error_at                  # need at least one frac digit
+num_frac_digits:
+    inc r12
+    cmp r12, r13
+    jae num_exp
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x30
+    jb num_exp
+    cmp al, 0x39
+    jbe num_frac_digits
+num_exp:
+    cmp r12, r13
+    jae num_done
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x65                 # e
+    je num_exp_mark
+    cmp al, 0x45                 # E
+    jne num_done
+num_exp_mark:
+    inc r12
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x2B                 # +
+    je num_exp_sign
+    cmp al, 0x2D                 # -
+    jne num_exp_digit
+num_exp_sign:
+    inc r12
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+num_exp_digit:
+    cmp al, 0x30
+    jb error_at
+    cmp al, 0x39
+    ja error_at                  # need at least one exp digit
+num_exp_digits:
+    inc r12
+    cmp r12, r13
+    jae num_done
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x30
+    jb num_done
+    cmp al, 0x39
+    jbe num_exp_digits
+num_done:
+    mov ebx, S_AFTER_VALUE
+    jmp parse_loop
+
+# state S_AFTER_VALUE: a value just completed
+do_after_value:
+    test r15, r15
+    jnz av_nested
+    call skip_ws
+    cmp r12, r13
+    je ok                        # top level: only whitespace left
+    jmp error_at
+av_nested:
+    movzx eax, byte ptr [rbp + r15 - 1]
+    test eax, eax
+    jnz av_obj
+    call skip_ws                 # array: expect ',' or ']'
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x2C                 # ,
+    je av_arr_comma
+    cmp al, 0x5D                 # ]
+    je av_arr_close
+    jmp error_at
+av_arr_comma:
+    inc r12
+    mov ebx, S_VALUE
+    jmp parse_loop
+av_arr_close:
+    inc r12
+    dec r15
+    mov ebx, S_AFTER_VALUE
+    jmp parse_loop
+av_obj:
+    call skip_ws                 # object: expect ',' or '}'
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x2C                 # ,
+    je av_obj_comma
+    cmp al, 0x7D                 # }
+    je av_obj_close
+    jmp error_at
+av_obj_comma:
+    inc r12
+    mov ebx, S_OBJ_KEY
+    jmp parse_loop
+av_obj_close:
+    inc r12
+    dec r15
+    mov ebx, S_AFTER_VALUE
+    jmp parse_loop
+
+# state S_ARR_FIRST: just after '['
+do_arr_first:
+    call skip_ws
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x5D                 # ]
+    je af_close
+    mov ebx, S_VALUE
+    jmp parse_loop
+af_close:
+    inc r12
+    dec r15
+    mov ebx, S_AFTER_VALUE
+    jmp parse_loop
+
+# state S_OBJ_FIRST: just after '{'
+do_obj_first:
+    call skip_ws
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x7D                 # }
+    je of_close
+    cmp al, 0x22                 # "
+    jne error_at
+    call parse_string
+    mov ebx, S_OBJ_COLON
+    jmp parse_loop
+of_close:
+    inc r12
+    dec r15
+    mov ebx, S_AFTER_VALUE
+    jmp parse_loop
+
+# state S_OBJ_KEY: expect a member key string (after ',')
+do_obj_key:
+    call skip_ws
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x22                 # "
+    jne error_at
+    call parse_string
+    mov ebx, S_OBJ_COLON
+    jmp parse_loop
+
+# state S_OBJ_COLON: expect ':'
+do_obj_colon:
+    call skip_ws
+    cmp r12, r13
+    jae error_at
+    movzx eax, byte ptr [r14 + r12]
+    cmp al, 0x3A                 # :
+    jne error_at
+    inc r12
+    mov ebx, S_VALUE
+    jmp parse_loop
+
+ok:
+    mov eax, SYS_write
+    mov edi, 1
+    lea rsi, [rip + msg_ok]
+    mov edx, 3
+    syscall
+    mov eax, SYS_exit
+    xor edi, edi
+    syscall
+
+# r12 = error offset N
+error_at:
+    mov eax, SYS_write
+    mov edi, 1
+    lea rsi, [rip + msg_err]
+    mov edx, 9
+    syscall
+    mov rax, r12
+    lea r8, [rip + outbuf + 32]
+    mov ecx, 10
+ed_loop:
+    xor edx, edx
+    div rcx
+    add dl, 0x30
+    dec r8
+    mov byte ptr [r8], dl
+    test rax, rax
+    jnz ed_loop
+    mov eax, SYS_write
+    mov edi, 1
+    mov rsi, r8
+    lea rdx, [rip + outbuf + 32]
+    sub rdx, r8
+    syscall
+    mov eax, SYS_write
+    mov edi, 1
+    lea rsi, [rip + msg_nl]
+    mov edx, 1
+    syscall
+    mov eax, SYS_exit
+    mov edi, 1
+    syscall
+
+.section .rodata
+msg_ok:   .byte 0x6F, 0x6B, 0x0A
+msg_err:  .ascii "error at "
+msg_nl:   .byte 0x0A
+lit_true:  .ascii "true"
+lit_false: .ascii "false"
+lit_null:  .ascii "null"
+
+.bss
+buffer: .zero 65536
+stack:  .zero 2048
+outbuf: .zero 32
